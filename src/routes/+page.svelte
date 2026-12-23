@@ -1,156 +1,146 @@
 <script>
-  import { invoke } from "@tauri-apps/api/core";
+    import { onMount } from 'svelte';
+    import StatusBar from '$lib/components/StatusBar.svelte';
+    import ChatPanel from '$lib/components/ChatPanel.svelte';
+    import SystemMonitor from '$lib/components/SystemMonitor.svelte';
+    import ServerPanel from '$lib/components/ServerPanel.svelte';
+    import GitPanel from '$lib/components/GitPanel.svelte';
+    import { api } from '$lib/api/tauri.js';
+    import { state } from '$lib/stores/app.svelte.js';
 
-  let name = $state("");
-  let greetMsg = $state("");
+    onMount(async () => {
+        try {
+            const stats = await api.getSystemStats();
+            state.systemStats = stats;
+        } catch (e) { console.error(e); }
 
-  async function greet(event) {
-    event.preventDefault();
-    // Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
-    greetMsg = await invoke("greet", { name });
-  }
+        try {
+            const models = await api.listModels();
+            state.models = models;
+        } catch (e) { console.error(e); }
+
+        state.servers = [
+            { name: 'Basalt', running: false, url: 'http://127.0.0.1:8080', pid: null, status_message: '' },
+            { name: 'Ollama', running: false, url: 'http://127.0.0.1:11434', pid: null, status_message: '' },
+        ];
+    });
 </script>
 
-<main class="container">
-  <h1>Welcome to Tauri + Svelte</h1>
+<div class="app">
+    <StatusBar />
 
-  <div class="row">
-    <a href="https://vite.dev" target="_blank">
-      <img src="/vite.svg" class="logo vite" alt="Vite Logo" />
-    </a>
-    <a href="https://tauri.app" target="_blank">
-      <img src="/tauri.svg" class="logo tauri" alt="Tauri Logo" />
-    </a>
-    <a href="https://svelte.dev" target="_blank">
-      <img src="/svelte.svg" class="logo svelte-kit" alt="SvelteKit Logo" />
-    </a>
-  </div>
-  <p>Click on the Tauri, Vite, and SvelteKit logos to learn more.</p>
+    <div class="main-layout">
+        <div class="sidebar">
+            <div class="sidebar-section">
+                <ServerPanel />
+            </div>
+            <div class="sidebar-section">
+                <GitPanel />
+            </div>
+        </div>
 
-  <form class="row" onsubmit={greet}>
-    <input id="greet-input" placeholder="Enter a name..." bind:value={name} />
-    <button type="submit">Greet</button>
-  </form>
-  <p>{greetMsg}</p>
-</main>
+        <div class="content">
+            <div class="panel-tabs">
+                <button
+                    class:active={state.activePanel === 'chat'}
+                    onclick={() => state.activePanel = 'chat'}
+                >Chat</button>
+                <button
+                    class:active={state.activePanel === 'monitor'}
+                    onclick={() => state.activePanel = 'monitor'}
+                >Monitor</button>
+            </div>
+
+            <div class="panel-content">
+                {#if state.activePanel === 'chat'}
+                    <ChatPanel />
+                {:else if state.activePanel === 'monitor'}
+                    <SystemMonitor />
+                {/if}
+            </div>
+        </div>
+    </div>
+</div>
 
 <style>
-.logo.vite:hover {
-  filter: drop-shadow(0 0 2em #747bff);
-}
+    :global(*) {
+        box-sizing: border-box;
+        margin: 0;
+        padding: 0;
+    }
 
-.logo.svelte-kit:hover {
-  filter: drop-shadow(0 0 2em #ff3e00);
-}
+    :global(:root) {
+        --bg: #1a1b26;
+        --bg-secondary: #16161e;
+        --bg-tertiary: #24283b;
+        --text: #c0caf5;
+        --text-muted: #565f89;
+        --border: #2a2e3f;
+        --accent: #7aa2f7;
+        --success: #9ece6a;
+        --warning: #e0af68;
+        --error: #f7768e;
+        font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+        font-size: 14px;
+        color: var(--text);
+        background: var(--bg);
+    }
 
-:root {
-  font-family: Inter, Avenir, Helvetica, Arial, sans-serif;
-  font-size: 16px;
-  line-height: 24px;
-  font-weight: 400;
+    .app {
+        display: flex;
+        flex-direction: column;
+        height: 100vh;
+        overflow: hidden;
+    }
 
-  color: #0f0f0f;
-  background-color: #f6f6f6;
+    .main-layout {
+        display: flex;
+        flex: 1;
+        overflow: hidden;
+    }
 
-  font-synthesis: none;
-  text-rendering: optimizeLegibility;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
-  -webkit-text-size-adjust: 100%;
-}
+    .sidebar {
+        width: 280px;
+        border-right: 1px solid var(--border);
+        overflow-y: auto;
+        background: var(--bg-secondary);
+    }
 
-.container {
-  margin: 0;
-  padding-top: 10vh;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  text-align: center;
-}
+    .sidebar-section {
+        border-bottom: 1px solid var(--border);
+    }
 
-.logo {
-  height: 6em;
-  padding: 1.5em;
-  will-change: filter;
-  transition: 0.75s;
-}
+    .content {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+    }
 
-.logo.tauri:hover {
-  filter: drop-shadow(0 0 2em #24c8db);
-}
+    .panel-tabs {
+        display: flex;
+        gap: 0;
+        border-bottom: 1px solid var(--border);
+        background: var(--bg-secondary);
+    }
 
-.row {
-  display: flex;
-  justify-content: center;
-}
+    .panel-tabs button {
+        padding: 8px 16px;
+        border: none;
+        background: transparent;
+        color: var(--text-muted);
+        cursor: pointer;
+        font-size: 13px;
+        border-bottom: 2px solid transparent;
+    }
 
-a {
-  font-weight: 500;
-  color: #646cff;
-  text-decoration: inherit;
-}
+    .panel-tabs button.active {
+        color: var(--text);
+        border-bottom-color: var(--accent);
+    }
 
-a:hover {
-  color: #535bf2;
-}
-
-h1 {
-  text-align: center;
-}
-
-input,
-button {
-  border-radius: 8px;
-  border: 1px solid transparent;
-  padding: 0.6em 1.2em;
-  font-size: 1em;
-  font-weight: 500;
-  font-family: inherit;
-  color: #0f0f0f;
-  background-color: #ffffff;
-  transition: border-color 0.25s;
-  box-shadow: 0 2px 2px rgba(0, 0, 0, 0.2);
-}
-
-button {
-  cursor: pointer;
-}
-
-button:hover {
-  border-color: #396cd8;
-}
-button:active {
-  border-color: #396cd8;
-  background-color: #e8e8e8;
-}
-
-input,
-button {
-  outline: none;
-}
-
-#greet-input {
-  margin-right: 5px;
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    color: #f6f6f6;
-    background-color: #2f2f2f;
-  }
-
-  a:hover {
-    color: #24c8db;
-  }
-
-  input,
-  button {
-    color: #ffffff;
-    background-color: #0f0f0f98;
-  }
-  button:active {
-    background-color: #0f0f0f69;
-  }
-}
-
+    .panel-content {
+        flex: 1;
+        overflow: hidden;
+    }
 </style>
