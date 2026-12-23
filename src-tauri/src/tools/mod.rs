@@ -1,0 +1,5 @@
+// Tool engine: terminal commands, web search, file ops, agent spawning
+pub mod terminal;
+pub mod web;
+pub mod files;
+pub mod agents;
