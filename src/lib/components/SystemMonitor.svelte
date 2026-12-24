@@ -1,5 +1,5 @@
 <script>
-    import { state } from '$lib/stores/app.svelte.js';
+    import { state as app } from '$lib/stores/app.svelte.js';
     import { api } from '$lib/api/tauri.js';
     import { onMount } from 'svelte';
 
@@ -7,7 +7,7 @@
         const interval = setInterval(async () => {
             try {
                 const stats = await api.getSystemStats();
-                state.systemStats = stats;
+                app.systemStats = stats;
             } catch (e) { /* ignore */ }
         }, 2000);
         return () => clearInterval(interval);
@@ -32,42 +32,42 @@
     <div class="stat-group">
         <div class="stat-label">CPU</div>
         <div class="stat-bar">
-            <div class="stat-fill" style="width: {state.systemStats?.cpu_usage || 0}%"></div>
+            <div class="stat-fill" style="width: {app.systemStats?.cpu_usage || 0}%"></div>
         </div>
         <div class="stat-value">
-            {state.systemStats?.cpu_usage.toFixed(0) || 0}% · {state.systemStats?.cpu_cores || 0} cores
+            {app.systemStats?.cpu_usage.toFixed(0) || 0}% · {app.systemStats?.cpu_cores || 0} cores
         </div>
-        <div class="stat-detail">{state.systemStats?.cpu_name || ''}</div>
+        <div class="stat-detail">{app.systemStats?.cpu_name || ''}</div>
     </div>
 
     <div class="stat-group">
         <div class="stat-label">Memory</div>
         <div class="stat-bar">
-            <div class="stat-fill" style="width: {state.systemStats ? usagePercent(state.systemStats.memory_used, state.systemStats.memory_total) : 0}%"></div>
+            <div class="stat-fill" style="width: {app.systemStats ? usagePercent(app.systemStats.memory_used, app.systemStats.memory_total) : 0}%"></div>
         </div>
         <div class="stat-value">
-            {state.systemStats ? formatBytes(state.systemStats.memory_used) + ' / ' + formatBytes(state.systemStats.memory_total) : '--'}
+            {app.systemStats ? formatBytes(app.systemStats.memory_used) + ' / ' + formatBytes(app.systemStats.memory_total) : '--'}
         </div>
     </div>
 
     <div class="stat-group">
         <div class="stat-label">Disk</div>
         <div class="stat-bar">
-            <div class="stat-fill" style="width: {state.systemStats ? usagePercent(state.systemStats.disk_used, state.systemStats.disk_total) : 0}%"></div>
+            <div class="stat-fill" style="width: {app.systemStats ? usagePercent(app.systemStats.disk_used, app.systemStats.disk_total) : 0}%"></div>
         </div>
         <div class="stat-value">
-            {state.systemStats ? formatBytes(state.systemStats.disk_used) + ' / ' + formatBytes(state.systemStats.disk_total) : '--'}
+            {app.systemStats ? formatBytes(app.systemStats.disk_used) + ' / ' + formatBytes(app.systemStats.disk_total) : '--'}
         </div>
     </div>
 
-    {#if state.systemStats?.gpu_name}
+    {#if app.systemStats?.gpu_name}
         <div class="stat-group">
-            <div class="stat-label">GPU: {state.systemStats.gpu_name}</div>
+            <div class="stat-label">GPU: {app.systemStats.gpu_name}</div>
             <div class="stat-bar">
-                <div class="stat-fill" style="width: {state.systemStats.gpu_usage || 0}%"></div>
+                <div class="stat-fill" style="width: {app.systemStats.gpu_usage || 0}%"></div>
             </div>
             <div class="stat-value">
-                {state.systemStats.gpu_vram_used ? formatBytes(state.systemStats.gpu_vram_used) + ' / ' + formatBytes(state.systemStats.gpu_vram_total) : '--'}
+                {app.systemStats.gpu_vram_used ? formatBytes(app.systemStats.gpu_vram_used) + ' / ' + formatBytes(app.systemStats.gpu_vram_total) : '--'}
             </div>
         </div>
     {/if}

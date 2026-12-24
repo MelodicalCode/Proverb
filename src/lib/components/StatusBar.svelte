@@ -1,32 +1,16 @@
 <script>
-    import { state } from '$lib/stores/app.svelte.js';
+    import { state as app } from '$lib/stores/app.svelte.js';
 
-    function formatBytes(bytes) {
-        if (bytes === 0) return '0 B';
-        const k = 1024;
-        const sizes = ['B', 'KB', 'MB', 'GB', 'TB'];
-        const i = Math.floor(Math.log(bytes) / Math.log(k));
-        return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
-    }
+    let { onSettingsClick } = $props();
 </script>
 
 <div class="status-bar">
     <div class="status-item">
         <span class="label">Model:</span>
-        <span class="value">{state.activeModel || 'None'}</span>
+        <span class="value">{app.activeModel || 'None'}</span>
     </div>
-    <div class="status-item">
-        <span class="label">CPU:</span>
-        <span class="value">{state.systemStats ? state.systemStats.cpu_usage.toFixed(0) + '%' : '--'}</span>
-    </div>
-    <div class="status-item">
-        <span class="label">RAM:</span>
-        <span class="value">{state.systemStats ? formatBytes(state.systemStats.memory_used) + ' / ' + formatBytes(state.systemStats.memory_total) : '--'}</span>
-    </div>
-    <div class="status-item">
-        <span class="label">Disk:</span>
-        <span class="value">{state.systemStats ? formatBytes(state.systemStats.disk_used) + ' / ' + formatBytes(state.systemStats.disk_total) : '--'}</span>
-    </div>
+    <div style="flex: 1;"></div>
+    <button class="settings-btn" onclick={onSettingsClick} title="Settings">⚙</button>
 </div>
 
 <style>
@@ -49,5 +33,18 @@
     .value {
         color: var(--text);
         font-weight: 500;
+    }
+    .settings-btn {
+        background: transparent;
+        border: none;
+        color: var(--text-muted);
+        font-size: 14px;
+        cursor: pointer;
+        padding: 2px 6px;
+        border-radius: 4px;
+    }
+    .settings-btn:hover {
+        color: var(--text);
+        background: var(--bg-tertiary);
     }
 </style>

@@ -1,50 +1,643 @@
 <script>
-    import { state } from '$lib/stores/app.svelte.js';
+    import { state as app } from '$lib/stores/app.svelte.js';
     import { api } from '$lib/api/tauri.js';
+    import { onMount, onDestroy } from 'svelte';
+    import { listen } from '@tauri-apps/api/event';
 
     let starting = $state({});
+    let pollTimer = null;
+    let expanded = $state({});
+    let modelDetails = $state({});
+    let serverLogs = $state({});
+    let logTimers = {};
+    let logEl = $state(null);
+    let availableModels = $state({});
+    let activeModel = $state({});
+    let switching = $state({});
+    let modelModal = $state(null); // { name, selected } or null
+    let downloadInput = $state('');
+    let downloading = $state(false);
+    let downloadStatus = $state('');
+    let downloadSelected = $state('');
+    let downloadCatalog = $state([]);
+    let catalogLoading = $state(false);
+    let downloadSearch = $state('');
+    let capFilters = $state([]);
+    let downloadProgress = $state({ phase: '', message: '', total: 0, downloaded: 0 });
+    let configModal = $state(null); // { name, config: {...} } or null
+    let configLoading = $state(false);
+    let colWidths = $state([28, 8, 10, 10, 10, 10, 12]);
+    let draggingCol = $state(null);
+    let dragStartX = 0;
+    let dragStartWidths = [0, 0, 0, 0, 0, 0, 0];
+    let tableEl = $state(null);
+
+    function startColDrag(e, colIndex) {
+        e.preventDefault();
+        e.stopPropagation();
+        draggingCol = colIndex;
+        dragStartX = e.clientX;
+        dragStartWidths = [...colWidths];
+        window.addEventListener('mousemove', onColDrag);
+        window.addEventListener('mouseup', stopColDrag);
+    }
+
+    function onColDrag(e) {
+        if (draggingCol === null || !tableEl) return;
+        const tableWidth = tableEl.offsetWidth;
+        const dx = e.clientX - dragStartX;
+        const dpct = (dx / tableWidth) * 100;
+        const newWidths = [...dragStartWidths];
+        newWidths[draggingCol] = Math.max(6, dragStartWidths[draggingCol] + dpct);
+        newWidths[draggingCol + 1] = Math.max(6, dragStartWidths[draggingCol + 1] - dpct);
+        colWidths = newWidths;
+    }
+
+    function stopColDrag() {
+        draggingCol = null;
+        window.removeEventListener('mousemove', onColDrag);
+        window.removeEventListener('mouseup', stopColDrag);
+    }
+
+    let filteredCatalog = $derived(
+        downloadCatalog.filter(m => {
+            const matchesSearch = !downloadSearch.trim() || m.name.toLowerCase().includes(downloadSearch.toLowerCase());
+            let matchesCap = true;
+            if (capFilters.length > 0) {
+                const filter = capFilters[0];
+                if (filter === 'uncensored') {
+                    const name = m.name.toLowerCase();
+                    matchesCap = name.includes('uncens') || name.includes('abliterat') || name.includes('heretic') || name.includes('unbound') || name.includes('dolphin') || name.includes('openbmx');
+                } else {
+                    matchesCap = getModelCapabilities(m.name).includes(filter);
+                }
+            }
+            return matchesSearch && matchesCap;
+        })
+    );
+
+    function getModelCapabilities(modelName) {
+        const name = modelName.toLowerCase();
+        const caps = [];
+        if (name.includes('vl') || name.includes('vision') || name.includes('llava') || name.includes('gemma3') || name.includes('gemma-4')) caps.push('image');
+        if (name.includes('code') || name.includes('codellama') || name.includes('deepseek-coder') || name.includes('starcoder') || name.includes('phi4')) caps.push('code');
+        if (name.includes('video') || name.includes('omni')) caps.push('video');
+        if (name.includes('audio') || name.includes('whisper') || name.includes('speech')) caps.push('audio');
+        if (name.includes('embed')) caps.push('embed');
+        if (caps.length === 0) caps.push('text');
+        return caps;
+    }
+
+    async function loadCatalog(serverName) {
+        catalogLoading = true;
+        downloadCatalog = [];
+        try {
+            downloadCatalog = await api.fetchAvailableModels(serverName);
+        } catch (e) {
+            downloadStatus = 'Failed to load catalog: ' + e;
+        }
+        catalogLoading = false;
+    }
+
+    let stickToBottom = $state(true);
+
+    async function fetchLog(name) {
+        try {
+            serverLogs[name] = await api.serverLog(name, 50);
+        } catch {
+            serverLogs[name] = '';
+        }
+        if (stickToBottom) {
+            requestAnimationFrame(() => {
+                if (logEl) logEl.scrollTop = logEl.scrollHeight;
+            });
+        }
+    }
+
+    function onLogScroll() {
+        if (!logEl) return;
+        const threshold = 30; // px from bottom to consider "at bottom"
+        stickToBottom = logEl.scrollHeight - logEl.scrollTop - logEl.clientHeight < threshold;
+    }
+
+    function startLogStream(name) {
+        if (logTimers[name]) return;
+        fetchLog(name);
+        logTimers[name] = setInterval(() => fetchLog(name), 1500);
+    }
+
+    function stopLogStream(name) {
+        if (logTimers[name]) {
+            clearInterval(logTimers[name]);
+            delete logTimers[name];
+        }
+    }
+
+    function formatTokens(n) {
+        if (n >= 1_000_000) {
+            const m = n / 1_000_000;
+            return (m % 1 === 0 ? m.toFixed(0) : m.toFixed(1)) + 'M';
+        }
+        if (n >= 1_000) {
+            const k = Math.round(n / 1_000);
+            return k + 'K';
+        }
+        return String(n);
+    }
+
+    async function loadModelDetails(name, url) {
+        try {
+            if (url.includes('11434')) {
+                const resp = await fetch(url + '/api/tags');
+                const data = await resp.json();
+                modelDetails[name] = { model: (data.models || []).map(m => m.name).join(', ') || 'unknown', ctx: '' };
+            } else if (url.includes('8178')) {
+                // Whisper: no model API; report the model file from the process cmdline
+                const details = await api.probeServerModels(url);
+                modelDetails[name] = details;
+            } else {
+                const resp = await fetch(url + '/v1/models');
+                const data = await resp.json();
+                const m = (data.data || [])[0];
+                if (m) {
+                    const ctx = m.meta?.n_ctx ? formatTokens(m.meta.n_ctx) : '';
+                    modelDetails[name] = { model: m.id, ctx };
+                } else {
+                    modelDetails[name] = { model: 'unknown', ctx: '' };
+                }
+            }
+        } catch (e) {
+            // WebKit may block cross-origin fetch; fall back to backend proxy
+            try {
+                const details = await api.probeServerModels(url);
+                modelDetails[name] = details;
+            } catch (e2) {
+                modelDetails[name] = { model: 'unavailable', ctx: '' };
+            }
+        }
+    }
+
+    function toggleExpand(name, url) {
+        expanded[name] = !expanded[name];
+        if (expanded[name]) {
+            loadModelDetails(name, url);
+            startLogStream(name);
+            loadModels(name);
+        } else {
+            stopLogStream(name);
+        }
+    }
+
+    async function loadModels(name) {
+        try {
+            availableModels[name] = await api.listServerModels(name);
+            activeModel[name] = await api.getServerModel(name);
+        } catch {
+            availableModels[name] = [];
+            activeModel[name] = null;
+        }
+    }
+
+    async function openModelModal(name) {
+        if (!availableModels[name]?.length) await loadModels(name);
+        modelModal = { name, selected: activeModel[name] || availableModels[name]?.[0] || '' };
+        // Reset download state for this server
+        downloadCatalog = [];
+        downloadSearch = '';
+        downloadSelected = '';
+        downloadStatus = '';
+        capFilters = [];
+    }
+
+    function closeModelModal() {
+        modelModal = null;
+        downloadInput = '';
+        downloading = false;
+        downloadStatus = '';
+        downloadSelected = '';
+        downloadSearch = '';
+        capFilters = [];
+    }
+
+    async function downloadModel() {
+        if (!modelModal || !downloadSelected) return;
+        downloading = true;
+        downloadStatus = '';
+        downloadProgress = { phase: '', message: '', total: 0, downloaded: 0 };
+        try {
+            const result = await api.downloadServerModel(modelModal.name, downloadSelected);
+            downloadStatus = result;
+            downloadSelected = '';
+            downloadSearch = '';
+            await loadModels(modelModal.name);
+        } catch (e) {
+            downloadStatus = 'Failed: ' + e;
+        }
+        downloadProgress = { phase: '', message: '', total: 0, downloaded: 0 };
+        downloading = false;
+    }
+
+    async function openConfigModal(name) {
+        configLoading = true;
+        try {
+            const config = await api.getServerConfig(name);
+            configModal = { name, config };
+        } catch (e) {
+            alert('Failed to load config: ' + e);
+        }
+        configLoading = false;
+    }
+
+    function closeConfigModal() {
+        configModal = null;
+    }
+
+    async function saveConfig() {
+        if (!configModal) return;
+        try {
+            await api.saveServerConfig(configModal.name, configModal.config);
+            configModal = null;
+        } catch (e) {
+            alert('Failed to save config: ' + e);
+        }
+    }
+
+    async function confirmModelSwitch() {
+        if (!modelModal) return;
+        const { name, selected } = modelModal;
+        if (!selected || selected === activeModel[name]) {
+            closeModelModal();
+            return;
+        }
+        closeModelModal();
+        switching[name] = true;
+        try {
+            await api.switchServerModel(name, selected);
+            activeModel[name] = selected;
+            const server = app.servers.find(s => s.name === name);
+            if (server) {
+                loading[name] = true;
+                await waitForReady(name, server.url);
+                loading[name] = false;
+            }
+            await refresh();
+            loadModels(name);
+        } catch (e) {
+            alert('Failed to switch model: ' + e);
+        }
+        switching[name] = false;
+    }
+
+    // Preload model details for running servers so the header can show model · ctx
+    $effect(() => {
+        for (const s of app.servers) {
+            if (s.running && !modelDetails[s.name]) {
+                loadModelDetails(s.name, s.url);
+            }
+        }
+    });
+
+    async function refresh() {
+        try {
+            app.servers = await api.listServers();
+        } catch (e) { /* ignore */ }
+    }
+
+    let unlistenProgress = null;
+
+    onMount(() => {
+        refresh().then(() => {
+            for (const s of app.servers) loadModels(s.name);
+        });
+        pollTimer = setInterval(refresh, 5000);
+        listen('download-progress', (event) => {
+            downloadProgress = event.payload;
+        }).then(fn => { unlistenProgress = fn; });
+    });
+
+    onDestroy(() => {
+        if (pollTimer) clearInterval(pollTimer);
+        for (const t of Object.values(logTimers)) clearInterval(t);
+        if (unlistenProgress) unlistenProgress();
+    });
+
+    let loading = $state({});
 
     async function toggleServer(name) {
-        const server = state.servers.find(s => s.name === name);
+        const server = app.servers.find(s => s.name === name);
         if (!server) return;
 
         starting[name] = true;
+        app.serverStarting[name] = true;
         try {
             if (server.running) {
                 await api.stopServer(name);
             } else {
                 await api.startServer(name);
+                // Show loading bar until the server actually responds
+                loading[name] = true;
+                await waitForReady(name, server.url);
+                loading[name] = false;
             }
         } catch (e) {
             console.error('Server toggle failed:', e);
+            alert(String(e));
+            loading[name] = false;
         }
         starting[name] = false;
+        app.serverStarting[name] = false;
+        await refresh();
+    }
+
+    async function waitForReady(name, url, timeoutMs = 60000) {
+        const start = Date.now();
+        while (Date.now() - start < timeoutMs) {
+            try {
+                const resp = await fetch(url, { method: 'GET', signal: AbortSignal.timeout(1500) });
+                if (resp.ok || resp.status < 500) return true;
+            } catch (e) { /* not up yet */ }
+            await new Promise(r => setTimeout(r, 500));
+        }
+        return false;
     }
 </script>
 
 <div class="server-panel">
     <h3>Servers</h3>
-    {#each state.servers as server}
-        <div class="server-item">
-            <div class="server-info">
-                <span class="server-name">{server.name}</span>
-                <span class="server-status {server.running ? 'running' : 'stopped'}">
-                    {server.running ? '● Running' : '○ Stopped'}
-                </span>
+    {#each app.servers as server}
+        <div class="server-card">
+            <div class="server-item" onclick={() => toggleExpand(server.name, server.url)}>
+                <div class="server-info">
+                    <span class="server-name">
+                        {server.name}
+                        {#if modelDetails[server.name]?.model && modelDetails[server.name].model !== 'unknown' && modelDetails[server.name].model !== 'unavailable'}
+                            <span class="server-ctx">
+                                {modelDetails[server.name].model}
+                                {#if modelDetails[server.name].ctx} · {modelDetails[server.name].ctx}{/if}
+                            </span>
+                        {/if}
+                    </span>
+                    <span class="server-status {loading[server.name] ? 'starting' : server.running ? 'running' : 'stopped'}">
+                        {loading[server.name] ? '◐ Starting' : server.running ? '● ' + server.status_message : '○ Stopped'}
+                    </span>
+                </div>
+                <div class="server-actions">
+                    <button
+                        class="swap-btn"
+                        title="Switch model"
+                        disabled={switching[server.name]}
+                        onclick={(e) => { e.stopPropagation(); openModelModal(server.name); }}
+                    >
+                        ⇄
+                    </button>
+                    <button
+                        onclick={(e) => { e.stopPropagation(); toggleServer(server.name); }}
+                        disabled={starting[server.name]}
+                        class={server.running ? 'stop' : 'start'}
+                    >
+                        {starting[server.name] ? '...' : server.running ? 'Stop' : 'Start'}
+                    </button>
+                </div>
             </div>
-            <button
-                onclick={() => toggleServer(server.name)}
-                disabled={starting[server.name]}
-                class={server.running ? 'stop' : 'start'}
-            >
-                {starting[server.name] ? '...' : server.running ? 'Stop' : 'Start'}
-            </button>
+            {#if loading[server.name]}
+                <div class="loading-bar">
+                    <div class="loading-fill"></div>
+                    <span class="loading-text">Starting {server.name}...</span>
+                </div>
+            {/if}
+            {#if expanded[server.name]}
+                <div class="server-details">
+                    <div class="detail-row">
+                        <span class="detail-label">URL</span>
+                        <span class="detail-value">{server.url}</span>
+                    </div>
+                    <div class="detail-row">
+                        <span class="detail-label">Model</span>
+                        <span class="detail-value">{modelDetails[server.name]?.model ?? 'loading...'}</span>
+                    </div>
+                    {#if modelDetails[server.name]?.ctx}
+                        <div class="detail-row">
+                            <span class="detail-label">Context</span>
+                            <span class="detail-value">{modelDetails[server.name].ctx} tokens</span>
+                        </div>
+                    {/if}
+                    {#if server.running && server.started_by}
+                        <div class="detail-row">
+                            <span class="detail-label">Started by</span>
+                            <span class="detail-value">{server.started_by === 'proverb' ? 'Proverb' : 'External'}</span>
+                        </div>
+                    {/if}
+                    {#if server.pid}
+                        <div class="detail-row">
+                            <span class="detail-label">PID</span>
+                            <span class="detail-value">{server.pid}</span>
+                        </div>
+                    {/if}
+                    {#if serverLogs[server.name] !== undefined}
+                        <div class="server-terminal" bind:this={logEl} onscroll={onLogScroll}>
+                            <pre>{serverLogs[server.name] || 'Restart the server from Proverb to enable live log output.'}</pre>
+                        </div>
+                    {/if}
+                </div>
+            {/if}
         </div>
     {/each}
-    {#if state.servers.length === 0}
+    {#if app.servers.length === 0}
         <p class="empty">No servers configured</p>
     {/if}
 </div>
+
+{#if modelModal}
+    <div class="modal-overlay" onclick={closeModelModal} role="presentation">
+        <div class="modal" onclick={(e) => e.stopPropagation()} role="dialog" aria-label="Switch model">
+            <h4>Switch model — {modelModal.name}</h4>
+            <div class="modal-models">
+                {#each availableModels[modelModal.name] || [] as model}
+                    <label class="modal-radio">
+                        <input
+                            type="radio"
+                            name="model-choice"
+                            value={model}
+                            checked={modelModal.selected === model}
+                            onchange={() => { modelModal.selected = model; }}
+                        />
+                        <span class="radio-label">{model}</span>
+                        <span class="cap-tags">
+                            {#each getModelCapabilities(model) as cap}
+                                <span class="cap-tag">{cap}</span>
+                            {/each}
+                        </span>
+                    </label>
+                {/each}
+            </div>
+            {#if downloading}
+                <div class="download-section">
+                    {#if catalogLoading}
+                        <div class="download-status">Loading catalog...</div>
+                    {:else}
+                        <input
+                            class="download-search"
+                            type="text"
+                            placeholder="Search models..."
+                            bind:value={downloadSearch}
+                        />
+                        <div class="cap-filter-row">
+                            {#each ['text', 'image', 'code', 'video', 'audio', 'embed', 'uncensored'] as cap}
+                                <button
+                                    class="cap-filter-btn"
+                                    class:active={capFilters.includes(cap)}
+                                    onclick={() => {
+                                        if (capFilters.includes(cap)) {
+                                            capFilters = [];
+                                        } else {
+                                            capFilters = [cap];
+                                        }
+                                    }}
+                                >{cap}</button>
+                            {/each}
+                        </div>
+                        <div class="download-table" bind:this={tableEl}>
+                            <div class="download-table-header">
+                                <span class="col-name" style="flex: {colWidths[0]} 0 0" title="Model name">Model</span>
+                                <span class="col-resize" onmousedown={(e) => startColDrag(e, 0)}></span>
+                                <span class="col-caps" style="flex: {colWidths[1]} 0 0" title="Capabilities: text, image, code, video, audio, embed">Caps</span>
+                                <span class="col-resize" onmousedown={(e) => startColDrag(e, 1)}></span>
+                                <span class="col-quant" style="flex: {colWidths[2]} 0 0" title="Quantization format — how much the model weights are compressed. Lower bits = smaller but less accurate.">Quant</span>
+                                <span class="col-resize" onmousedown={(e) => startColDrag(e, 2)}></span>
+                                <span class="col-size" style="flex: {colWidths[3]} 0 0" title="Download file size">Size</span>
+                                <span class="col-resize" onmousedown={(e) => startColDrag(e, 3)}></span>
+                                <span class="col-vram" style="flex: {colWidths[4]} 0 0" title="Estimated VRAM/RAM needed to run the model">VRAM</span>
+                                <span class="col-resize" onmousedown={(e) => startColDrag(e, 4)}></span>
+                                <span class="col-dl" style="flex: {colWidths[5]} 0 0" title="Number of downloads (popularity)">DLs</span>
+                                <span class="col-resize" onmousedown={(e) => startColDrag(e, 5)}></span>
+                                <span class="col-source" style="flex: {colWidths[6]} 0 0" title="Where the model is downloaded from">Source</span>
+                            </div>
+                            <div class="download-table-body">
+                                {#each filteredCatalog as item}
+                                    <div
+                                        class="download-table-row"
+                                        class:selected={downloadSelected === item.name}
+                                        onclick={() => { downloadSelected = item.name; }}
+                                        ondblclick={() => { downloadSelected = item.name; downloadInput = item.name; downloadModel(); }}
+                                    >
+                                        <span class="col-name" style="flex: {colWidths[0]} 0 0">{item.name || '?'}</span>
+                                        <span class="col-caps" style="flex: {colWidths[1]} 0 0">
+                                            {#each getModelCapabilities(item.name) as cap}
+                                                <span class="cap-tag">{cap}</span>
+                                            {/each}
+                                        </span>
+                                        <span class="col-quant" style="flex: {colWidths[2]} 0 0">{item.quant || '?'}</span>
+                                        <span class="col-size" style="flex: {colWidths[3]} 0 0">{item.size || '?'}</span>
+                                        <span class="col-vram" style="flex: {colWidths[4]} 0 0">{item.vram || '?'}</span>
+                                        <span class="col-dl" style="flex: {colWidths[5]} 0 0">{item.downloads || '?'}</span>
+                                        <span class="col-source" style="flex: {colWidths[6]} 0 0">{item.source || '?'}</span>
+                                    </div>
+                                {/each}
+                                {#if filteredCatalog.length === 0 && downloadSearch}
+                                    <div class="download-no-results">No models match "{downloadSearch}"</div>
+                                {/if}
+                            </div>
+                        </div>
+                        <div class="download-get-row">
+                            <button class="modal-confirm" disabled={!downloadSelected} onclick={downloadModel}>Get Selected</button>
+                        </div>
+                    {/if}
+                </div>
+            {/if}
+            {#if downloadProgress.phase && downloadProgress.phase !== 'done'}
+                <div class="download-progress">
+                    <div class="download-progress-msg">{downloadProgress.message}</div>
+                    {#if downloadProgress.total > 0}
+                        <div class="download-progress-bar">
+                            <div class="download-progress-fill" style="width: {Math.round((downloadProgress.downloaded / downloadProgress.total) * 100)}%"></div>
+                        </div>
+                    {/if}
+                </div>
+            {/if}
+            {#if downloadStatus}
+                <div class="download-status">{downloadStatus}</div>
+            {/if}
+            <div class="modal-actions">
+                <button class="modal-add" title="Download new model" onclick={() => { downloading = !downloading; if (downloading && !downloadCatalog.length) loadCatalog(modelModal.name); }}>+</button>
+                <div class="modal-actions-right">
+                    {#if modelModal.name === 'Basalt'}
+                        <button class="modal-config" onclick={() => openConfigModal(modelModal.name)}>Config</button>
+                    {/if}
+                    <button class="modal-cancel" onclick={closeModelModal}>Cancel</button>
+                    <button class="modal-confirm" onclick={confirmModelSwitch}>Switch</button>
+                </div>
+            </div>
+        </div>
+    </div>
+{/if}
+
+{#if configModal}
+    <div class="modal-overlay" onclick={closeConfigModal} role="presentation">
+        <div class="modal config-modal" onclick={(e) => e.stopPropagation()} role="dialog" aria-label="Server config">
+            <h4>Config — {configModal.name}</h4>
+            {#if configLoading}
+                <div class="download-status">Loading config...</div>
+            {:else if configModal.name === 'Basalt'}
+                <div class="config-form">
+                    <div class="config-row" title="Enable image/video understanding. Dynamic loads vision capabilities only when needed.">
+                        <label>Vision</label>
+                        <select bind:value={configModal.config.vision}>
+                            <option value="dynamic">Dynamic</option>
+                            <option value="on">On</option>
+                            <option value="off">Off</option>
+                        </select>
+                    </div>
+                    <div class="config-row" title="Pre-allocates a shared memory pool for key-value cache. On = faster inference, uses more RAM.">
+                        <label>KV Pool</label>
+                        <select bind:value={configModal.config.kvPool}>
+                            <option value="on">On</option>
+                            <option value="off">Off</option>
+                        </select>
+                    </div>
+                    <div class="config-row" title="Compression for the key-value cache. int8 saves memory with minimal quality loss. float16 = highest quality, more memory.">
+                        <label>KV Quantization</label>
+                        <select bind:value={configModal.config.kv}>
+                            <option value="int8">int8</option>
+                            <option value="float16">float16</option>
+                            <option value="q4_0">q4_0</option>
+                        </select>
+                    </div>
+                    <div class="config-row" title="Maximum number of tokens the model can see at once. Higher = longer conversations but more VRAM/RAM usage.">
+                        <label>Max Context</label>
+                        <input type="number" bind:value={configModal.config.maxContext} step="1024" />
+                    </div>
+                    <div class="config-row" title="How many simultaneous conversations/agents the server can handle. Higher = more parallel requests but more memory.">
+                        <label>Max Running</label>
+                        <input type="number" bind:value={configModal.config.maxRunning} min="1" max="64" />
+                    </div>
+                    <div class="config-row" title="How the model loads weight files into memory. Direct = faster startup, mapped = lower memory usage via mmap.">
+                        <label>PLE IO</label>
+                        <select bind:value={configModal.config.pleIo}>
+                            <option value="direct">direct</option>
+                            <option value="mapped">mapped</option>
+                        </select>
+                    </div>
+                    <div class="config-row" title="Which GPU device to use (0 = first GPU).">
+                        <label>GPU</label>
+                        <input type="number" bind:value={configModal.config.gpu} min="0" max="8" />
+                    </div>
+                </div>
+            {:else}
+                <div class="config-form">
+                    <p class="config-unsupported">Config editing is not available for {configModal.name} yet.</p>
+                </div>
+            {/if}
+            <div class="modal-actions">
+                <div class="modal-actions-right">
+                    <button class="modal-cancel" onclick={closeConfigModal}>Cancel</button>
+                    {#if configModal.name === 'Basalt'}
+                        <button class="modal-confirm" onclick={saveConfig}>Save</button>
+                    {/if}
+                </div>
+            </div>
+        </div>
+    </div>
+{/if}
 
 <style>
     .server-panel {
@@ -57,29 +650,478 @@
         text-transform: uppercase;
         letter-spacing: 0.5px;
     }
+    .server-card {
+        margin-bottom: 8px;
+    }
     .server-item {
-        display: flex;
-        justify-content: space-between;
+        display: grid;
+        grid-template-columns: 1fr auto;
         align-items: center;
         padding: 8px;
         border-radius: 6px;
         background: var(--bg-tertiary);
+        cursor: pointer;
+        gap: 8px;
+    }
+    .server-item:hover {
+        outline: 1px solid var(--border);
+    }
+    .loading-bar {
+        position: relative;
+        height: 18px;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-top: none;
+        border-radius: 0 0 6px 6px;
+        overflow: hidden;
+    }
+    .loading-fill {
+        position: absolute;
+        top: 0;
+        left: 0;
+        height: 100%;
+        width: 30%;
+        background: var(--accent);
+        opacity: 0.5;
+        border-radius: 3px;
+        animation: slide 1.2s ease-in-out infinite;
+    }
+    @keyframes slide {
+        0% { left: -30%; }
+        100% { left: 100%; }
+    }
+    .loading-text {
+        position: relative;
+        display: block;
+        text-align: center;
+        font-size: 10px;
+        line-height: 18px;
+        color: var(--text-muted);
+    }
+    .server-details {
+        padding: 8px;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-top: none;
+        border-radius: 0 0 6px 6px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+    }
+    .detail-row {
+        display: flex;
+        gap: 8px;
+        font-size: 11px;
+    }
+    .detail-label {
+        color: var(--text-muted);
+        min-width: 64px;
+        flex-shrink: 0;
+    }
+    .detail-value {
+        color: var(--text);
+        word-break: break-all;
+    }
+    .server-actions {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+    }
+    .swap-btn {
+        background: var(--bg-secondary);
+        color: var(--text-muted);
+        border: 1px solid var(--border);
+        font-size: 12px;
+        font-weight: 500;
+        padding: 4px 12px;
+    }
+    .swap-btn:hover:not(:disabled) {
+        color: var(--text);
+        border-color: var(--accent);
+    }
+    .modal-overlay {
+        position: fixed;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.6);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        z-index: 1000;
+    }
+    .modal {
+        background: var(--bg-secondary);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 16px;
+        width: 70vw;
+        max-width: 900px;
+    }
+    .modal h4 {
+        margin: 0 0 12px 0;
+        font-size: 13px;
+        color: var(--text);
+    }
+    .modal-models {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        margin-bottom: 16px;
+    }
+    .modal-radio {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 12px;
+        color: var(--text);
+        cursor: pointer;
+        padding: 6px 8px;
+        border-radius: 4px;
+        background: var(--bg-tertiary);
+    }
+    .modal-radio:hover {
+        outline: 1px solid var(--border);
+    }
+    .modal-radio input[type="radio"] {
+        accent-color: var(--accent);
+    }
+    .radio-label {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .cap-tags {
+        display: flex;
+        gap: 3px;
+        flex-shrink: 0;
+    }
+    .cap-tag {
+        font-size: 9px;
+        padding: 1px 5px;
+        border-radius: 3px;
+        background: var(--bg);
+        color: var(--text-muted);
+        text-transform: uppercase;
+        letter-spacing: 0.3px;
+    }
+    .modal-actions {
+        display: flex;
+        justify-content: flex-end;
+        align-items: center;
+        gap: 8px;
+    }
+    .modal-actions-right {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+    }
+    .download-section {
+        margin-bottom: 10px;
+    }
+    .download-table {
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        overflow: hidden;
         margin-bottom: 8px;
+    }
+    .download-table-header {
+        display: flex;
+        align-items: center;
+        background: var(--bg-tertiary);
+        border-bottom: 1px solid var(--border);
+        padding: 4px 8px;
+        font-size: 10px;
+        font-weight: 600;
+        color: var(--text-muted);
+        text-transform: uppercase;
+        letter-spacing: 0.3px;
+    }
+    .download-table-body {
+        max-height: 160px;
+        overflow-y: auto;
+    }
+    .download-table-row {
+        display: flex;
+        align-items: center;
+        padding: 5px 8px;
+        font-size: 11px;
+        cursor: pointer;
+        border-bottom: 1px solid var(--border);
+    }
+    .download-table-row:last-child {
+        border-bottom: none;
+    }
+    .download-table-row:hover {
+        background: var(--bg-tertiary);
+    }
+    .download-table-row.selected {
+        background: var(--accent);
+        color: #000;
+    }
+    .col-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding-right: 8px; }
+    .col-caps { display: flex; gap: 2px; flex-wrap: wrap; align-items: center; padding: 0 4px; }
+    .col-quant { text-align: center; color: var(--text-muted); padding: 0 4px; }
+    .col-size { text-align: center; padding: 0 4px; }
+    .col-vram { text-align: center; padding: 0 4px; }
+    .col-dl { text-align: center; padding: 0 4px; color: var(--text-muted); }
+    .col-source { text-align: right; color: var(--text-muted); padding-left: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .col-resize {
+        width: 6px;
+        min-width: 6px;
+        cursor: col-resize;
+        background: transparent;
+        flex-shrink: 0;
+        align-self: stretch;
+    }
+    .col-resize:hover {
+        background: var(--accent);
+        opacity: 0.5;
+    }
+    .download-table-row.selected .col-quant,
+    .download-table-row.selected .col-source { color: #333; }
+    .download-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+    }
+    .modal-add {
+        background: var(--bg-tertiary);
+        color: var(--text);
+        border: 1px solid var(--border);
+        font-size: 16px;
+        font-weight: 600;
+        width: 28px;
+        height: 28px;
+        padding: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 4px;
+    }
+    .modal-add:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+    }
+    .download-search {
+        width: 100%;
+        background: var(--bg-tertiary);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        padding: 6px 10px;
+        font-size: 12px;
+        font-family: inherit;
+        margin-bottom: 6px;
+        box-sizing: border-box;
+    }
+    .download-search:focus {
+        outline: none;
+        border-color: var(--accent);
+    }
+    .cap-filter-row {
+        display: flex;
+        gap: 4px;
+        margin-bottom: 8px;
+        flex-wrap: wrap;
+    }
+    .cap-filter-btn {
+        font-size: 10px;
+        padding: 3px 8px;
+        border-radius: 12px;
+        border: 1px solid var(--border);
+        background: var(--bg-tertiary);
+        color: var(--text-muted);
+        cursor: pointer;
+        text-transform: uppercase;
+        letter-spacing: 0.3px;
+    }
+    .cap-filter-btn:hover {
+        border-color: var(--accent);
+        color: var(--text);
+    }
+    .cap-filter-btn.active {
+        background: var(--accent);
+        color: #000;
+        border-color: var(--accent);
+    }
+    .download-no-results {
+        padding: 12px;
+        text-align: center;
+        font-size: 11px;
+        color: var(--text-muted);
+    }
+    .download-get-row {
+        display: flex;
+        justify-content: flex-end;
+        margin-top: 8px;
+    }
+    .download-progress {
+        margin-bottom: 10px;
+    }
+    .download-progress-msg {
+        font-size: 11px;
+        color: var(--text);
+        margin-bottom: 4px;
+    }
+    .download-progress-bar {
+        height: 6px;
+        background: var(--bg-tertiary);
+        border-radius: 3px;
+        overflow: hidden;
+    }
+    .download-progress-fill {
+        height: 100%;
+        background: var(--accent);
+        border-radius: 3px;
+        transition: width 0.3s ease;
+    }
+    .download-status {
+        font-size: 11px;
+        color: var(--text-muted);
+        margin-bottom: 8px;
+    }
+    .modal-config {
+        background: var(--bg-tertiary);
+        color: var(--text);
+        border: 1px solid var(--border);
+    }
+    .modal-config:hover {
+        border-color: var(--accent);
+    }
+    .modal-cancel {
+        background: var(--bg-tertiary);
+        color: var(--text);
+        border: 1px solid var(--border);
+    }
+    .modal-confirm {
+        background: var(--accent);
+        color: #000;
+        border: none;
+    }
+    .config-modal {
+        width: auto;
+        max-width: 420px;
+        min-width: 360px;
+    }
+    .config-form {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        margin-bottom: 16px;
+    }
+    .config-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+    }
+    .config-row label {
+        font-size: 12px;
+        color: var(--text-muted);
+        min-width: 100px;
+    }
+    .config-row select {
+        background: var(--bg-tertiary);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        padding: 4px 8px;
+        font-size: 12px;
+        font-family: inherit;
+        width: 148px;
+        color-scheme: dark;
+        box-sizing: border-box;
+        appearance: none;
+        -webkit-appearance: none;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%23999'/%3E%3C/svg%3E");
+        background-repeat: no-repeat;
+        background-position: right 8px center;
+        padding-right: 24px;
+    }
+    .config-row input {
+        background: var(--bg-tertiary);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        padding: 4px 8px;
+        font-size: 12px;
+        font-family: inherit;
+        width: 148px;
+        color-scheme: dark;
+        box-sizing: border-box;
+    }
+    .config-row select option {
+        background: var(--bg-secondary);
+        color: var(--text);
+    }
+    .config-row select:focus,
+    .config-row input:focus {
+        outline: none;
+        border-color: var(--accent);
+    }
+    .config-unsupported {
+        font-size: 12px;
+        color: var(--text-muted);
+        font-style: italic;
+    }
+    .server-terminal {
+        margin-top: 8px;
+        max-height: 200px;
+        overflow-y: auto;
+        background: #0d1117;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 8px;
+    }
+    .server-terminal pre {
+        margin: 0;
+        font-family: 'JetBrains Mono', 'Fira Code', monospace;
+        font-size: 11px;
+        line-height: 1.4;
+        color: #c9d1d9;
+        white-space: pre-wrap;
+        word-break: break-all;
     }
     .server-info {
         display: flex;
         flex-direction: column;
         gap: 2px;
+        min-width: 0;
+        overflow: hidden;
     }
     .server-name {
         font-weight: 600;
         font-size: 13px;
+        display: flex;
+        align-items: baseline;
+        overflow: hidden;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+        min-width: 0;
+        flex-shrink: 1;
+    }
+    .server-ctx {
+        font-weight: 400;
+        font-size: 11px;
+        color: var(--text-muted);
+        margin-left: 6px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+    }
+    .started-by {
+        font-size: 10px;
+        opacity: 0.7;
+        margin-left: 4px;
     }
     .server-status {
         font-size: 11px;
     }
     .server-status.running { color: var(--success); }
     .server-status.stopped { color: var(--text-muted); }
+    .server-status.starting { color: var(--warning); }
     button {
         padding: 4px 12px;
         border-radius: 4px;
@@ -88,6 +1130,7 @@
         font-size: 12px;
         font-weight: 500;
     }
+    button.start, button.stop { min-width: 52px; text-align: center; }
     button.start { background: var(--success); color: #000; }
     button.stop { background: var(--error); color: #000; }
     button:disabled { opacity: 0.5; cursor: not-allowed; }

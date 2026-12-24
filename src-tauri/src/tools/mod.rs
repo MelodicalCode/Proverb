@@ -3,3 +3,4 @@ pub mod terminal;
 pub mod web;
 pub mod files;
 pub mod agents;
+pub mod speech;
