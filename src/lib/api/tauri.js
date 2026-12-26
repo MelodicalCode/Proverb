@@ -7,6 +7,9 @@ export const api = {
     getSessionMessages: (sessionId) => invoke('get_session_messages', { sessionId }),
     sendMessage: (sessionId, content) => invoke('send_message', { sessionId, content }),
     compressSession: (sessionId) => invoke('compress_session', { sessionId }),
+    setSessionRepo: (sessionId, repoName, repoPath, repoBranch = null) => invoke('set_session_repo', { sessionId, repoName, repoPath, repoBranch }),
+    closeSession: (sessionId) => invoke('close_session', { sessionId }),
+    renameSession: (sessionId, title) => invoke('rename_session', { sessionId, title }),
 
     // Models
     listModels: () => invoke('list_models'),
@@ -53,7 +56,20 @@ export const api = {
     // Git
     gitStatus: (repoPath) => invoke('git_status', { repoPath }),
     gitDiff: (repoPath, file) => invoke('git_diff', { repoPath, file }),
+    gitWorkingDiff: (repoPath) => invoke('git_working_diff', { repoPath }),
     gitStage: (repoPath, files) => invoke('git_stage', { repoPath, files }),
+    gitUnstage: (repoPath, files) => invoke('git_unstage', { repoPath, files }),
     gitCommit: (repoPath, message) => invoke('git_commit', { repoPath, message }),
     gitLog: (repoPath, limit) => invoke('git_log', { repoPath, limit }),
+    listGithubRepos: (username) => invoke('list_github_repos', { username }),
+    gitBranches: (repoPath) => invoke('git_branches', { repoPath }),
+    gitCurrentBranch: (repoPath) => invoke('git_current_branch', { repoPath }),
+    gitCheckout: (repoPath, branch) => invoke('git_checkout', { repoPath, branch }),
+    gitFetchBranches: (repoPath) => invoke('git_fetch_branches', { repoPath }),
+    gitCreateBranch: (repoPath, branch, base = null) => invoke('git_create_branch', { repoPath, branch, base }),
+    gitListRemoteBranches: (repoPath) => invoke('git_list_remote_branches', { repoPath }),
+    listSubdirectories: (path) => invoke('list_subdirectories', { path }),
+    gitCloneRepo: (sshUrl, destDir) => invoke('git_clone_repo', { sshUrl, destDir }),
+    gitGraphLog: (repoPath, limit) => invoke('git_graph_log', { repoPath, limit }),
+    gitDeleteBranch: (repoPath, branch, local, remote) => invoke('git_delete_branch', { repoPath, branch, local, remote }),
 };
