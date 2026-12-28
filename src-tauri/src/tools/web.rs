@@ -60,7 +60,9 @@ pub async fn fetch_url(url: String) -> Result<WebPage, String> {
     Ok(WebPage { url, title, content })
 }
 
-/// Search the web using DuckDuckGo's HTML endpoint (no API key needed).
+/// Search the web using Bing's RSS endpoint (no API key needed). DuckDuckGo
+/// and Mojeek both serve anomaly/captcha pages to server-side clients, so
+/// Bing's `format=rss` is the reliable no-key option.
 #[tauri::command]
 pub async fn web_search(query: String, max_results: Option<usize>) -> Result<Vec<WebPage>, String> {
     let max_results = max_results.unwrap_or(5);
@@ -71,65 +73,58 @@ pub async fn web_search(query: String, max_results: Option<usize>) -> Result<Vec
         .map_err(|e| e.to_string())?;
 
     let resp = client
-        .get("https://html.duckduckgo.com/html/")
-        .query(&[("q", &query)])
+        .get("https://www.bing.com/search")
+        .query(&[("q", query.as_str()), ("format", "rss")])
         .send()
         .await
         .map_err(|e| format!("Search failed: {e}"))?;
-    let html = resp.text().await.map_err(|e| format!("Read failed: {e}"))?;
+    let xml = resp.text().await.map_err(|e| format!("Read failed: {e}"))?;
 
-    // Parse result links: <a rel="nofollow" class="result__a" href="...">title</a>
+    // Parse <item><title>…</title><link>…</link><description>…</description></item>
     let mut results = vec![];
-    let mut search_from = 0;
+    let mut search_from = 0usize;
     while results.len() < max_results {
-        let Some(pos) = html[search_from..].find("result__a") else { break };
-        let pos = search_from + pos;
-        let Some(href_start) = html[pos..].find("href=\"") else { break };
-        let href_start = pos + href_start + 6;
-        let Some(href_end) = html[href_start..].find('"') else { break };
-        let href = &html[href_start..href_end];
-        // DuckDuckGo wraps URLs in a redirect; extract the actual uddg param
-        let url = if let Some(qpos) = href.find("uddg=") {
-            let encoded = &href[qpos + 5..];
-            let encoded = encoded.split('&').next().unwrap_or(encoded);
-            urldecode(encoded)
-        } else {
-            href.to_string()
-        };
+        let Some(rel) = xml[search_from..].find("<item>") else { break };
+        let item_start = search_from + rel;
+        let Some(rel) = xml[item_start..].find("</item>") else { break };
+        let item_end = item_start + rel;
+        let item = &xml[item_start..item_end];
 
-        // Extract title text between > and </a>
-        let Some(title_start) = html[href_end..].find('>') else { break };
-        let title_start = href_end + title_start + 1;
-        let Some(title_end) = html[title_start..].find("</a>") else { break };
-        let title = html[title_start..title_start + title_end]
-            .replace("<b>", "")
-            .replace("</b>", "");
+        let title = extract_tag(item, "title").map(|s| unescape_html(&s)).unwrap_or_default();
+        let link = extract_tag(item, "link").map(|s| unescape_html(&s)).unwrap_or_default();
+        let description = extract_tag(item, "description")
+            .map(|s| unescape_html(&s))
+            .unwrap_or_default();
 
-        results.push(WebPage { url, title, content: String::new() });
-        search_from = title_end;
+        if !link.is_empty() {
+            results.push(WebPage {
+                url: link,
+                title,
+                content: description,
+            });
+        }
+        search_from = item_end + 7;
     }
 
     Ok(results)
 }
 
-fn urldecode(s: &str) -> String {
-    let mut out = Vec::new();
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(byte);
-                i += 3;
-                continue;
-            }
-        }
-        if bytes[i] == b'+' {
-            out.push(b' ');
-        } else {
-            out.push(bytes[i]);
-        }
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).to_string()
+/// Extract the text between <tag>…</tag> (first occurrence).
+fn extract_tag(s: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = s.find(&open)? + open.len();
+    let end = s[start..].find(&close)? + start;
+    Some(s[start..end].to_string())
 }
+
+/// Unescape the basic HTML entities that appear in RSS feeds.
+fn unescape_html(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+}
+

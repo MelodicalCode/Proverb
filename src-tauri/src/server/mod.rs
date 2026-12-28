@@ -19,6 +19,82 @@ struct ServerProcess {
     url: String,
 }
 
+/// Directory holding Basalt config files.
+const BASALT_DIR: &str = "/home/dylan/basalt";
+/// File tracking which Basalt config is currently active (contains a path).
+const BASALT_ACTIVE_CONFIG_FILE: &str = "/home/dylan/basalt/.proverb_active_config";
+
+/// Discover available Basalt config files (basalt_config*.json, excluding .totals.json).
+/// Returns a sorted list of full paths.
+fn discover_basalt_configs() -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(BASALT_DIR) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = match path.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n.to_string(),
+                None => continue,
+            };
+            if !name.starts_with("basalt_config") || !name.ends_with(".json") {
+                continue;
+            }
+            // .totals.json files are stats, not configs.
+            if name.ends_with(".totals.json") {
+                continue;
+            }
+            out.push(path.to_string_lossy().to_string());
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Read the active Basalt config path from the tracker file.
+/// Returns None if the file is missing, empty, or points at a nonexistent file.
+fn get_active_basalt_config() -> Option<String> {
+    let content = std::fs::read_to_string(BASALT_ACTIVE_CONFIG_FILE).ok()?;
+    let path = content.trim();
+    if path.is_empty() {
+        return None;
+    }
+    if std::path::Path::new(path).is_file() {
+        Some(path.to_string())
+    } else {
+        None
+    }
+}
+
+/// Write the active Basalt config path to the tracker file.
+fn set_active_basalt_config(path: &str) -> Result<(), String> {
+    std::fs::write(BASALT_ACTIVE_CONFIG_FILE, path)
+        .map_err(|e| format!("Cannot write {}: {e}", BASALT_ACTIVE_CONFIG_FILE))
+}
+
+/// Resolve the Basalt config to use: the active one, or the first discovered.
+fn resolve_basalt_config() -> Result<String, String> {
+    if let Some(path) = get_active_basalt_config() {
+        return Ok(path);
+    }
+    discover_basalt_configs()
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            format!(
+                "No Basalt config files found in {BASALT_DIR}/ — expected files like basalt_config_modelname.json"
+            )
+        })
+}
+
+/// Descriptive error for a Basalt config read failure, including the path tried.
+fn basalt_read_error(path: &str, e: std::io::Error) -> String {
+    format!(
+        "Cannot read Basalt config at {path}: {e}. Expected: JSON file with {{\"models\": [{{\"model\": \"models/YourModel.basalt\", ...}}]}}"
+    )
+}
+
 pub struct ServerState {
     processes: Mutex<HashMap<String, ServerProcess>>,
 }
@@ -45,16 +121,113 @@ fn known_servers() -> Vec<(&'static str, &'static str, Vec<&'static str>)> {
         ("Basalt", "http://127.0.0.1:8080", vec![]),
         ("Ollama", "http://127.0.0.1:11434", vec![]),
         ("Whisper", "http://127.0.0.1:8178", vec![]),
+        ("Custom", "http://127.0.0.1:0", vec![]),
     ]
+}
+
+/// Persisted config for the "Custom" remote OpenAI-compatible server.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CustomServerConfig {
+    pub url: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+fn custom_config_path() -> Option<std::path::PathBuf> {
+    dirs::data_dir().map(|d| d.join("proverb").join("custom_server.json"))
+}
+
+fn load_custom_config() -> Option<CustomServerConfig> {
+    let path = custom_config_path()?;
+    let content = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&content).ok()
+}
+
+fn save_custom_config(config: &CustomServerConfig) -> Result<(), String> {
+    let path = custom_config_path().ok_or("No data dir")?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(config).unwrap())
+        .map_err(|e| format!("Cannot write custom server config: {e}"))
+}
+
+/// Build a GET request against the custom server URL with optional auth header.
+fn custom_request(client: &reqwest::Client, url: &str, api_key: Option<&str>) -> reqwest::RequestBuilder {
+    let mut req = client.get(url);
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.header("Authorization", format!("Bearer {key}"));
+    }
+    req
 }
 
 /// Probe a URL; running if it responds at all (even 404 means the server is up).
 async fn probe(url: &str) -> bool {
+    probe_detailed(url).await.is_ok()
+}
+
+/// Probe a URL and report how it responded: Ok(status) if the server answered
+/// (any HTTP status counts as reachable), Err(human-readable reason) otherwise.
+async fn probe_detailed(url: &str) -> Result<u16, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_millis(1500))
         .build();
-    let Ok(client) = client else { return false };
-    client.get(url).send().await.is_ok()
+    let Ok(client) = client else {
+        return Err("Could not reach the server".to_string());
+    };
+    match client.get(url).send().await {
+        Ok(resp) => Ok(resp.status().as_u16()),
+        Err(e) => {
+            if e.is_timeout() {
+                Err("The server did not respond in time".to_string())
+            } else if e.is_connect() {
+                Err("Connection refused — the server is not running".to_string())
+            } else {
+                Err(format!("Could not reach the server: {e}"))
+            }
+        }
+    }
+}
+
+/// Check that a chat server is reachable before sending. Returns Ok(()) when
+/// the server is up, or a clear user-facing message when it is not.
+#[tauri::command]
+pub async fn check_server_available(name: String) -> Result<(), String> {
+    match name.as_str() {
+        "Basalt" | "Ollama" | "Whisper" => {
+            let url = known_servers()
+                .into_iter()
+                .find(|(n, _, _)| *n == name)
+                .map(|(_, url, _)| url.to_string())
+                .ok_or_else(|| format!("Unknown server \"{name}\""))?;
+            let name = name.as_str();
+            match probe_detailed(&url).await {
+                Ok(_) => Ok(()),
+                Err(_) => Err(format!(
+                    "{name} is not running — start it from the Servers panel"
+                )),
+            }
+        }
+        "Custom" => {
+            let cfg = load_custom_config().ok_or_else(|| {
+                "Custom server is not configured — set a URL in the Servers panel".to_string()
+            })?;
+            if cfg.url.trim().is_empty() {
+                return Err(
+                    "Custom server is not configured — set a URL in the Servers panel".to_string()
+                );
+            }
+            match probe_detailed(cfg.url.trim()).await {
+                Ok(status) => Ok(()),
+                Err(reason) => Err(format!(
+                    "We tried to contact the configured server and it didn't respond ({reason})"
+                )),
+            }
+        }
+        other => Err(format!("Cannot use \"{other}\" as a chat server")),
+    }
 }
 
 /// Find the PID of a process listening on the given local port by scanning /proc.
@@ -102,6 +275,28 @@ fn find_pid_by_inode(inode: &str) -> Option<u32> {
 pub async fn list_servers(state: tauri::State<'_, ServerState>) -> Result<Vec<ServerStatus>, String> {
     let mut out = vec![];
     for (name, url, _) in known_servers() {
+        // Custom server: remote endpoint from the saved config
+        if name == "Custom" {
+            let cfg = load_custom_config();
+            let url = cfg.as_ref().map(|c| c.url.clone()).unwrap_or_default();
+            let configured = !url.is_empty();
+            let running = configured && probe(&url).await;
+            out.push(ServerStatus {
+                name: name.to_string(),
+                running,
+                url,
+                pid: None,
+                started_by: String::new(),
+                status_message: if running {
+                    "Running".to_string()
+                } else if configured {
+                    "Stopped".to_string()
+                } else {
+                    "Not configured".to_string()
+                },
+            });
+            continue;
+        }
         let running = probe(url).await;
         let port: u16 = url.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(0);
         let pid = if running { find_pid_by_port(port) } else { None };
@@ -126,10 +321,28 @@ pub async fn list_servers(state: tauri::State<'_, ServerState>) -> Result<Vec<Se
 
 #[tauri::command]
 pub async fn start_server(state: tauri::State<'_, ServerState>, name: String) -> Result<ServerStatus, String> {
+    // Custom server is remote — nothing to spawn locally
+    if name == "Custom" {
+        let cfg = load_custom_config().ok_or("Custom server is not configured")?;
+        if cfg.url.is_empty() {
+            return Err("Custom server URL is not set".to_string());
+        }
+        let running = probe(&cfg.url).await;
+        return Ok(ServerStatus {
+            name,
+            running,
+            url: cfg.url,
+            pid: None,
+            started_by: "external".to_string(),
+            status_message: if running { "Running".to_string() } else { "Unreachable".to_string() },
+        });
+    }
+    // Basalt's config path is resolved here so it outlives the args vector.
+    let basalt_config = if name == "Basalt" { Some(resolve_basalt_config()?) } else { None };
     let (cmd, args, url) = match name.as_str() {
-        // Use the same config file as the desktop script so behavior matches.
+        // Use the active Basalt config (or the first discovered one).
         "Basalt" => ("/home/dylan/basalt/bin/basalt",
-            vec!["serve", "--config", "/home/dylan/basalt/basalt_config.json"],
+            vec!["serve", "--config", basalt_config.as_deref().unwrap()],
             "http://127.0.0.1:8080"),
         "Ollama" => ("ollama", vec!["serve"], "http://127.0.0.1:11434"),
         "Whisper" => ("/home/dylan/src/whisper.cpp/build/bin/whisper-server",
@@ -193,6 +406,10 @@ pub async fn start_server(state: tauri::State<'_, ServerState>, name: String) ->
 
 #[tauri::command]
 pub async fn stop_server(state: tauri::State<'_, ServerState>, name: String) -> Result<(), String> {
+    // Custom server is remote — Proverb never started it, nothing to stop
+    if name == "Custom" {
+        return Ok(());
+    }
     // If we own the process, kill it directly
     {
         let mut procs = state.processes.lock().unwrap();
@@ -231,11 +448,17 @@ pub async fn server_status(state: tauri::State<'_, ServerState>, name: String) -
 
 /// Probe a server's model info from Rust (bypasses webview CORS restrictions).
 #[tauri::command]
-pub async fn probe_server_models(url: String) -> Result<serde_json::Value, String> {
+pub async fn probe_server_models(url: String, api_key: Option<String>) -> Result<serde_json::Value, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| e.to_string())?;
+
+    // Custom server: use the saved API key when none is passed explicitly
+    let api_key = match api_key {
+        Some(k) => Some(k),
+        None => load_custom_config().and_then(|c| c.api_key),
+    };
 
     // Whisper: read the model file from the running process cmdline
     if url.contains("8178") {
@@ -264,7 +487,8 @@ pub async fn probe_server_models(url: String) -> Result<serde_json::Value, Strin
         return Ok(serde_json::json!({ "model": if models.is_empty() { "unknown" } else { &models }, "ctx": "" }));
     }
 
-    let resp = client.get(format!("{}/v1/models", url)).send().await.map_err(|e| e.to_string())?;
+    let resp = custom_request(&client, &format!("{}/v1/models", url), api_key.as_deref())
+        .send().await.map_err(|e| e.to_string())?;
     let data: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
     let m = &data["data"][0];
     let model = m["id"].as_str().unwrap_or("unknown").to_string();
@@ -300,6 +524,26 @@ pub async fn server_log(name: String, lines: Option<usize>) -> Result<String, St
 /// List available models for a server by scanning its model directory.
 #[tauri::command]
 pub async fn list_server_models(name: String) -> Result<Vec<String>, String> {
+    // Custom server: query the remote /v1/models endpoint
+    if name == "Custom" {
+        let cfg = load_custom_config().ok_or("Custom server is not configured")?;
+        if cfg.url.is_empty() {
+            return Err("Custom server URL is not set".to_string());
+        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let resp = custom_request(&client, &format!("{}/v1/models", cfg.url.trim_end_matches('/')), cfg.api_key.as_deref())
+            .send()
+            .await
+            .map_err(|e| format!("Failed to reach {}: {e}", cfg.url))?;
+        let data: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        let models: Vec<String> = data["data"].as_array().map(|arr| {
+            arr.iter().filter_map(|m| m["id"].as_str()).map(|s| s.to_string()).collect()
+        }).unwrap_or_default();
+        return Ok(models);
+    }
     match name.as_str() {
         "Whisper" => {
             let dir = "/home/dylan/src/whisper.cpp/models";
@@ -377,6 +621,10 @@ pub async fn list_server_models(name: String) -> Result<Vec<String>, String> {
 /// Get the currently active model for a server (from its process cmdline or config).
 #[tauri::command]
 pub async fn get_server_model(name: String) -> Result<Option<String>, String> {
+    // Custom server: return the saved model name
+    if name == "Custom" {
+        return Ok(load_custom_config().and_then(|c| c.model));
+    }
     match name.as_str() {
         "Whisper" => {
             // Read from the running process cmdline
@@ -394,12 +642,13 @@ pub async fn get_server_model(name: String) -> Result<Option<String>, String> {
             Ok(Some("ggml-medium.en.bin".to_string()))
         }
         "Basalt" => {
-            // Read from config file
-            let config_path = "/home/dylan/basalt/basalt_config.json";
-            if let Ok(content) = std::fs::read_to_string(config_path) {
-                if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
-                    if let Some(model) = json["models"][0]["model"].as_str() {
-                        return Ok(model.rsplit('/').next().map(|s| s.to_string()));
+            // Read from the active config file (or the first discovered one)
+            if let Ok(config_path) = resolve_basalt_config() {
+                if let Ok(content) = std::fs::read_to_string(&config_path) {
+                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
+                        if let Some(model) = json["models"][0]["model"].as_str() {
+                            return Ok(model.rsplit('/').next().map(|s| s.to_string()));
+                        }
                     }
                 }
             }
@@ -415,7 +664,23 @@ pub async fn switch_server_model(
     state: tauri::State<'_, ServerState>,
     name: String,
     model: String,
+    config_file: Option<String>,
 ) -> Result<ServerStatus, String> {
+    // Custom server: just persist the model name in the config
+    if name == "Custom" {
+        let mut cfg = load_custom_config().ok_or("Custom server is not configured")?;
+        cfg.model = Some(model);
+        save_custom_config(&cfg)?;
+        let running = probe(&cfg.url).await;
+        return Ok(ServerStatus {
+            name,
+            running,
+            url: cfg.url,
+            pid: None,
+            started_by: "external".to_string(),
+            status_message: if running { "Running".to_string() } else { "Stopped".to_string() },
+        });
+    }
     match name.as_str() {
         "Whisper" => {
             // Stop if running
@@ -426,15 +691,33 @@ pub async fn switch_server_model(
             start_server_with_model(state, name, &model).await
         }
         "Basalt" => {
-            // Update the config file's model path
-            let config_path = "/home/dylan/basalt/basalt_config.json";
-            let content = std::fs::read_to_string(config_path)
-                .map_err(|e| format!("Cannot read config: {e}"))?;
+            // Resolve which config file to update: an explicitly selected one, or the active config.
+            let config_path = match config_file {
+                Some(ref filename) => {
+                    // Reject path traversal — only plain filenames are allowed.
+                    if filename.is_empty() || filename.contains('/') || filename.contains("..") {
+                        return Err(format!("Invalid config filename: {filename}"));
+                    }
+                    let path = format!("{BASALT_DIR}/{filename}");
+                    if !std::path::Path::new(&path).is_file() {
+                        return Err(format!(
+                            "Basalt config not found: {path}. Available configs: {:?}",
+                            discover_basalt_configs()
+                        ));
+                    }
+                    path
+                }
+                None => resolve_basalt_config()?,
+            };
+            let content = std::fs::read_to_string(&config_path)
+                .map_err(|e| basalt_read_error(&config_path, e))?;
             let mut json: serde_json::Value = serde_json::from_str(&content)
-                .map_err(|e| format!("Cannot parse config: {e}"))?;
+                .map_err(|e| format!("Cannot parse Basalt config at {config_path}: {e}. Expected: JSON file with {{\"models\": [{{\"model\": \"models/YourModel.basalt\", ...}}]}}"))?;
             json["models"][0]["model"] = serde_json::Value::String(format!("models/{model}"));
-            std::fs::write(config_path, serde_json::to_string_pretty(&json).unwrap())
-                .map_err(|e| format!("Cannot write config: {e}"))?;
+            std::fs::write(&config_path, serde_json::to_string_pretty(&json).unwrap())
+                .map_err(|e| format!("Cannot write Basalt config at {config_path}: {e}"))?;
+            // Keep the active-config tracker in sync with the config we just switched.
+            set_active_basalt_config(&config_path)?;
             // Stop if running
             let _ = stop_server(state.clone(), name.clone()).await;
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -790,6 +1073,8 @@ pub async fn fetch_available_models(name: String) -> Result<Vec<ModelInfo>, Stri
             let mut basalt = fetch_basalt_models().await.unwrap_or_default();
             models.append(&mut basalt);
         }
+        // Custom server: models come from its own endpoint, not a catalog
+        "Custom" => return Err("Custom server models are fetched from its URL".to_string()),
         _ => return Err(format!("Unknown server: {name}")),
     }
     Ok(models)
@@ -1040,11 +1325,11 @@ pub struct BasaltConfig {
 pub async fn get_server_config(name: String) -> Result<serde_json::Value, String> {
     match name.as_str() {
         "Basalt" => {
-            let config_path = "/home/dylan/basalt/basalt_config.json";
-            let content = std::fs::read_to_string(config_path)
-                .map_err(|e| format!("Cannot read config: {e}"))?;
+            let config_path = resolve_basalt_config()?;
+            let content = std::fs::read_to_string(&config_path)
+                .map_err(|e| basalt_read_error(&config_path, e))?;
             let json: serde_json::Value = serde_json::from_str(&content)
-                .map_err(|e| format!("Cannot parse config: {e}"))?;
+                .map_err(|e| format!("Cannot parse Basalt config at {config_path}: {e}. Expected: JSON file with {{\"models\": [{{\"model\": \"models/YourModel.basalt\", ...}}]}}"))?;
             // Flatten the first model's settings for the UI
             let model = &json["models"][0];
             Ok(serde_json::json!({
@@ -1066,38 +1351,362 @@ pub async fn get_server_config(name: String) -> Result<serde_json::Value, String
 pub async fn save_server_config(name: String, config: serde_json::Value) -> Result<String, String> {
     match name.as_str() {
         "Basalt" => {
-            let config_path = "/home/dylan/basalt/basalt_config.json";
-            let content = std::fs::read_to_string(config_path)
-                .map_err(|e| format!("Cannot read config: {e}"))?;
-            let mut json: serde_json::Value = serde_json::from_str(&content)
-                .map_err(|e| format!("Cannot parse config: {e}"))?;
-
-            json["models"][0]["vision"] = serde_json::Value::String(
-                config["vision"].as_str().unwrap_or("dynamic").to_string()
-            );
-            json["models"][0]["kv-pool"] = serde_json::Value::String(
-                config["kvPool"].as_str().unwrap_or("on").to_string()
-            );
-            json["models"][0]["kv"] = serde_json::Value::String(
-                config["kv"].as_str().unwrap_or("int8").to_string()
-            );
-            json["models"][0]["max-context"] = serde_json::Value::Number(
-                config["maxContext"].as_u64().unwrap_or(262144).into()
-            );
-            json["models"][0]["max-running"] = serde_json::Value::Number(
-                config["maxRunning"].as_u64().unwrap_or(5).into()
-            );
-            json["models"][0]["ple-io"] = serde_json::Value::String(
-                config["pleIo"].as_str().unwrap_or("direct").to_string()
-            );
-            json["models"][0]["gpu"] = serde_json::Value::Number(
-                config["gpu"].as_u64().unwrap_or(0).into()
-            );
-
-            std::fs::write(config_path, serde_json::to_string_pretty(&json).unwrap())
-                .map_err(|e| format!("Cannot write config: {e}"))?;
-            Ok("Config saved".to_string())
+            let config_path = resolve_basalt_config()?;
+            apply_basalt_config(&config_path, &config_path, &config)
         }
         _ => Err(format!("Config editing not supported for {name}")),
     }
+}
+
+/// Save the server config as a NEW file (does not overwrite the active config).
+/// `new_filename` must start with "basalt_config" and end with ".json".
+#[tauri::command]
+pub async fn save_server_config_as_new(name: String, config: serde_json::Value, new_filename: String) -> Result<String, String> {
+    match name.as_str() {
+        "Basalt" => {
+            // Validate the filename
+            if !new_filename.starts_with("basalt_config") || !new_filename.ends_with(".json") {
+                return Err(format!("Invalid config filename \"{new_filename}\" — must start with 'basalt_config' and end with '.json'"));
+            }
+            if new_filename.contains('/') || new_filename.contains("..") {
+                return Err("Invalid config filename — no path separators allowed".to_string());
+            }
+            let new_path = format!("{BASALT_DIR}/{new_filename}");
+            if std::path::Path::new(&new_path).exists() {
+                return Err(format!("Config file \"{new_filename}\" already exists — choose a different name"));
+            }
+            // Read the currently active config as the base, apply edits, write to new path
+            let source_path = resolve_basalt_config()?;
+            apply_basalt_config(&source_path, &new_path, &config)?;
+            // Set the new config as active
+            set_active_basalt_config(&new_path)?;
+            Ok(new_filename)
+        }
+        _ => Err(format!("Config editing not supported for {name}")),
+    }
+}
+
+/// Helper: apply config values to a Basalt JSON file.
+/// Reads the base from `source_path` and writes to `dest_path`.
+fn apply_basalt_config(source_path: &str, dest_path: &str, config: &serde_json::Value) -> Result<String, String> {
+    let content = std::fs::read_to_string(source_path)
+        .map_err(|e| basalt_read_error(source_path, e))?;
+    let mut json: serde_json::Value = serde_json::from_str(&content)
+        .map_err(|e| format!("Cannot parse Basalt config at {source_path}: {e}. Expected: JSON file with {{\"models\": [{{\"model\": \"models/YourModel.basalt\", ...}}]}}"))?;
+
+    json["models"][0]["vision"] = serde_json::Value::String(
+        config["vision"].as_str().unwrap_or("dynamic").to_string()
+    );
+    json["models"][0]["kv-pool"] = serde_json::Value::String(
+        config["kvPool"].as_str().unwrap_or("on").to_string()
+    );
+    json["models"][0]["kv"] = serde_json::Value::String(
+        config["kv"].as_str().unwrap_or("int8").to_string()
+    );
+    json["models"][0]["max-context"] = serde_json::Value::Number(
+        config["maxContext"].as_u64().unwrap_or(262144).into()
+    );
+    json["models"][0]["max-running"] = serde_json::Value::Number(
+        config["maxRunning"].as_u64().unwrap_or(5).into()
+    );
+    json["models"][0]["ple-io"] = serde_json::Value::String(
+        config["pleIo"].as_str().unwrap_or("direct").to_string()
+    );
+    json["models"][0]["gpu"] = serde_json::Value::Number(
+        config["gpu"].as_u64().unwrap_or(0).into()
+    );
+
+    std::fs::write(dest_path, serde_json::to_string_pretty(&json).unwrap())
+        .map_err(|e| format!("Cannot write Basalt config at {dest_path}: {e}"))?;
+    Ok("Config saved".to_string())
+}
+
+/// List available Basalt config file names (not full paths).
+#[tauri::command]
+pub async fn list_basalt_configs() -> Result<Vec<String>, String> {
+    Ok(discover_basalt_configs()
+        .into_iter()
+        .filter_map(|p| {
+            std::path::Path::new(&p)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+        })
+        .collect())
+}
+
+/// A Basalt config file paired with the model it currently points at.
+#[derive(Serialize)]
+pub struct BasaltConfigModel {
+    pub config_file: String, // filename only, e.g. "basalt_config_qwen4.json"
+    pub model: String,       // e.g. "Qwen4-35B-A3B-NVFP4.basalt"
+    pub alias: String,       // e.g. "qwen4"
+}
+
+/// List each discovered Basalt config file with its models[0] model and alias.
+#[tauri::command]
+pub async fn get_basalt_config_models() -> Result<Vec<BasaltConfigModel>, String> {
+    let mut out = Vec::new();
+    for path in discover_basalt_configs() {
+        let config_file = match std::path::Path::new(&path).file_name() {
+            Some(n) => n.to_string_lossy().to_string(),
+            None => continue,
+        };
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| basalt_read_error(&path, e))?;
+        let json: serde_json::Value = serde_json::from_str(&content)
+            .map_err(|e| format!("Cannot parse Basalt config at {path}: {e}. Expected: JSON file with {{\"models\": [{{\"model\": \"models/YourModel.basalt\", ...}}]}}"))?;
+        let model = json["models"][0]["model"]
+            .as_str()
+            .unwrap_or_default()
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        let alias = json["models"][0]["alias"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        out.push(BasaltConfigModel {
+            config_file,
+            model,
+            alias,
+        });
+    }
+    Ok(out)
+}
+
+/// Get the active Basalt config filename (falls back to the first discovered).
+#[tauri::command]
+pub async fn get_active_basalt_config_name() -> Result<Option<String>, String> {
+    Ok(resolve_basalt_config().ok().and_then(|p| {
+        std::path::Path::new(&p)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+    }))
+}
+
+/// Set the active Basalt config to the given filename in /home/dylan/basalt/.
+#[tauri::command]
+pub async fn set_basalt_config(filename: String) -> Result<String, String> {
+    // Reject path traversal — only plain filenames are allowed.
+    if filename.is_empty() || filename.contains('/') || filename.contains("..") {
+        return Err(format!("Invalid config filename: {filename}"));
+    }
+    let path = format!("{BASALT_DIR}/{filename}");
+    if !std::path::Path::new(&path).is_file() {
+        return Err(format!(
+            "Basalt config not found: {path}. Available configs: {:?}",
+            discover_basalt_configs()
+        ));
+    }
+    set_active_basalt_config(&path)?;
+    Ok(path)
+}
+
+/// Get the custom server config (url, api key, model).
+#[tauri::command]
+pub async fn get_custom_server_config() -> Result<CustomServerConfig, String> {
+    Ok(load_custom_config().unwrap_or_default())
+}
+
+/// Resolve a chat server (Basalt, Ollama, Custom) into the settings needed to
+/// send chat completions: base URL, model id, and optional API key.
+/// Whisper is excluded — it is a speech-to-text server, not a chat model server.
+#[tauri::command]
+pub async fn resolve_chat_server(name: String) -> Result<serde_json::Value, String> {
+    match name.as_str() {
+        "Basalt" => {
+            // Try querying the running Basalt server for its active model first.
+            let model = {
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(3))
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                match client.get("http://127.0.0.1:8080/v1/models").send().await {
+                    Ok(resp) if resp.status().is_success() => {
+                        let data: serde_json::Value = resp.json().await.unwrap_or_default();
+                        data["data"].as_array()
+                            .and_then(|arr| arr.first())
+                            .and_then(|m| m["id"].as_str())
+                            .map(|s| s.to_string())
+                    }
+                    _ => None,
+                }
+            };
+            let model = model.ok_or("Basalt has no model configured — start Basalt or select a model")?;
+            // Also grab the model's context window when the server reports it.
+            let ctx = {
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(3))
+                    .build()
+                    .ok();
+                match client {
+                    Some(c) => match c.get("http://127.0.0.1:8080/v1/models").send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            let data: serde_json::Value = resp.json().await.unwrap_or_default();
+                            data["data"].as_array()
+                                .and_then(|arr| arr.first())
+                                .and_then(|m| m["meta"]["n_ctx"].as_u64())
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                }
+            };
+            Ok(serde_json::json!({
+                "base_url": "http://127.0.0.1:8080",
+                "model_id": model,
+                "api_key": null,
+                "context_window": ctx,
+            }))
+        }
+        "Ollama" => {
+            // get_server_model has no Ollama branch; pick the first installed model
+            let models = list_server_models("Ollama".to_string()).await?;
+            let model = models
+                .into_iter()
+                .next()
+                .ok_or("Ollama has no models installed")?;
+            Ok(serde_json::json!({
+                "base_url": "http://127.0.0.1:11434",
+                "model_id": model,
+                "api_key": null,
+                "context_window": null,
+            }))
+        }
+        "Custom" => {
+            let cfg = load_custom_config().ok_or("Custom server is not configured")?;
+            if cfg.url.trim().is_empty() {
+                return Err("Custom server URL is not set".to_string());
+            }
+            let model = cfg.model.ok_or("Custom server has no model configured")?;
+            Ok(serde_json::json!({
+                "base_url": cfg.url,
+                "model_id": model,
+                "api_key": cfg.api_key,
+                "context_window": null,
+            }))
+        }
+        other => Err(format!("Cannot use \"{other}\" as a chat server")),
+    }
+}
+
+/// App-wide settings persisted at dirs::data_dir()/proverb/settings.json.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AppSettings {
+    /// Default chat server name (e.g. "Basalt", "Ollama", "Custom") or null
+    /// when no default has been chosen yet.
+    #[serde(default)]
+    pub default_server: Option<String>,
+    /// Agent Canvas: maximum tool-call rounds allowed per flow node step.
+    #[serde(default = "default_max_tool_calls")]
+    pub max_tool_calls_per_node: u32,
+    /// Context-window fill percentage (1-100) at which the conversation is
+    /// automatically compacted.
+    #[serde(default = "default_context_compact_threshold")]
+    pub context_compact_threshold: u32,
+    /// Persisted main window size (width, height) so the app reopens at the
+    /// size the user last resized it to.
+    #[serde(default)]
+    pub window_size: Option<[f64; 2]>,
+}
+
+fn default_max_tool_calls() -> u32 {
+    6
+}
+
+fn default_context_compact_threshold() -> u32 {
+    85
+}
+
+fn settings_path() -> Option<std::path::PathBuf> {
+    dirs::data_dir().map(|d| d.join("proverb").join("settings.json"))
+}
+
+pub fn load_settings() -> AppSettings {
+    settings_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|c| serde_json::from_str(&c).ok())
+        .unwrap_or_default()
+}
+
+fn save_settings(settings: &AppSettings) -> Result<(), String> {
+    let path = settings_path().ok_or("No data dir")?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&path, serde_json::to_string_pretty(settings).unwrap())
+        .map_err(|e| format!("Cannot write settings: {e}"))
+}
+
+/// Get the persisted default chat server (null = no default chosen yet).
+#[tauri::command]
+pub async fn get_default_server() -> Result<Option<String>, String> {
+    Ok(load_settings().default_server)
+}
+
+/// Persist the default chat server. Whisper is rejected — it is not a chat server.
+#[tauri::command]
+pub async fn save_default_server(server: Option<String>) -> Result<(), String> {
+    if let Some(name) = server.as_deref() {
+        if name == "Whisper" {
+            return Err("Whisper cannot be used as a chat server".to_string());
+        }
+    }
+    let mut settings = load_settings();
+    settings.default_server = server;
+    save_settings(&settings)
+}
+
+/// The persisted default chat server name, if one has been chosen.
+pub fn load_default_server_name() -> Option<String> {
+    load_settings().default_server
+}
+
+/// Agent Canvas settings (read by the flow runner, edited in the Settings modal).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentCanvasSettings {
+    pub max_tool_calls_per_node: u32,
+    /// Context-window fill percentage (1-100) at which the conversation is
+    /// automatically compacted.
+    pub context_compact_threshold: u32,
+}
+
+#[tauri::command]
+pub async fn get_agent_canvas_settings() -> Result<AgentCanvasSettings, String> {
+    let s = load_settings();
+    Ok(AgentCanvasSettings {
+        max_tool_calls_per_node: s.max_tool_calls_per_node,
+        context_compact_threshold: s.context_compact_threshold,
+    })
+}
+
+#[tauri::command]
+pub async fn save_agent_canvas_settings(settings: AgentCanvasSettings) -> Result<(), String> {
+    if settings.max_tool_calls_per_node == 0 {
+        return Err("Max tool calls per node must be at least 1".to_string());
+    }
+    if !(1..=100).contains(&settings.context_compact_threshold) {
+        return Err("Context compact threshold must be between 1 and 100".to_string());
+    }
+    let mut current = load_settings();
+    current.max_tool_calls_per_node = settings.max_tool_calls_per_node;
+    current.context_compact_threshold = settings.context_compact_threshold;
+    save_settings(&current)
+}
+
+/// Save the custom server config.
+#[tauri::command]
+pub async fn save_custom_server_config(config: CustomServerConfig) -> Result<String, String> {
+    let url = config.url.trim().to_string();
+    if url.is_empty() {
+        return Err("URL is required".to_string());
+    }
+    let config = CustomServerConfig {
+        url,
+        api_key: config.api_key.filter(|k| !k.trim().is_empty()),
+        model: config.model.filter(|m| !m.trim().is_empty()),
+    };
+    save_custom_config(&config)?;
+    Ok("Custom server config saved".to_string())
 }

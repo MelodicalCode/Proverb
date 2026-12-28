@@ -7,6 +7,7 @@
     let starting = $state({});
     let pollTimer = null;
     let expanded = $state({});
+    let collapsed = $state(false);
     let modelDetails = $state({});
     let serverLogs = $state({});
     let logTimers = {};
@@ -26,6 +27,15 @@
     let downloadProgress = $state({ phase: '', message: '', total: 0, downloaded: 0 });
     let configModal = $state(null); // { name, config: {...} } or null
     let configLoading = $state(false);
+    let basaltConfigs = $state([]); // available Basalt config filenames
+    let basaltActiveConfig = $state(''); // active Basalt config filename
+    let basaltConfigModels = $state([]); // [{ config_file, model, alias }] for per-model assignment
+    let basaltSwitching = $state(false);
+    let customModal = $state(null); // { url, apiKey, model } or null
+    let customSaving = $state(false);
+    let customFetchStatus = $state('');
+    let customFetching = $state(false);
+    let customHasApiKey = $state(false);
     let colWidths = $state([28, 8, 10, 10, 10, 10, 12]);
     let draggingCol = $state(null);
     let dragStartX = 0;
@@ -146,6 +156,19 @@
     }
 
     async function loadModelDetails(name, url) {
+        // Custom server: backend proxy handles the API key header
+        if (name === 'Custom') {
+            if (!url) {
+                modelDetails[name] = { model: 'unconfigured', ctx: '' };
+                return;
+            }
+            try {
+                modelDetails[name] = await api.probeServerModels(url);
+            } catch {
+                modelDetails[name] = { model: 'unavailable', ctx: '' };
+            }
+            return;
+        }
         try {
             if (url.includes('11434')) {
                 const resp = await fetch(url + '/api/tags');
@@ -200,13 +223,45 @@
 
     async function openModelModal(name) {
         if (!availableModels[name]?.length) await loadModels(name);
-        modelModal = { name, selected: activeModel[name] || availableModels[name]?.[0] || '' };
+        modelModal = { name, selected: activeModel[name] || availableModels[name]?.[0] || '', modelConfigs: {} };
         // Reset download state for this server
         downloadCatalog = [];
         downloadSearch = '';
         downloadSelected = '';
         downloadStatus = '';
         capFilters = [];
+        // For Basalt, load config files and auto-match each model to a config
+        if (name === 'Basalt') {
+            await refreshBasaltConfigs();
+            if (modelModal) {
+                await loadBasaltConfigModels();
+            }
+        }
+    }
+
+    async function loadBasaltConfigModels() {
+        try {
+            basaltConfigModels = await api.getBasaltConfigModels();
+        } catch {
+            basaltConfigModels = [];
+        }
+    }
+
+    // Match a model to a Basalt config by case-insensitive substring on the
+    // config's model filename. Returns the config filename or ''.
+    function matchBasaltConfig(model) {
+        const m = model.toLowerCase();
+        for (const cm of basaltConfigModels) {
+            if (cm.model && m.includes(cm.model.toLowerCase())) return cm.config_file;
+        }
+        return '';
+    }
+
+    // Config file assigned to a model row: explicit user pick wins, else auto-match.
+    function modelConfigFile(model) {
+        const assigned = modelModal?.modelConfigs?.[model];
+        if (assigned) return assigned;
+        return matchBasaltConfig(model);
     }
 
     function closeModelModal() {
@@ -237,15 +292,123 @@
         downloading = false;
     }
 
+    async function openCustomModal() {
+        try {
+            const cfg = await api.getCustomServerConfig();
+            customModal = {
+                url: cfg.url || '',
+                apiKey: cfg.apiKey || '',
+                model: cfg.model || '',
+            };
+            customHasApiKey = Boolean(cfg.apiKey);
+        } catch (e) {
+            alert('Failed to load custom server config: ' + e);
+            customModal = { url: '', apiKey: '', model: '' };
+        }
+        customFetchStatus = '';
+    }
+
+    function closeCustomModal() {
+        customModal = null;
+        customFetchStatus = '';
+    }
+
+    async function fetchCustomModels() {
+        if (!customModal || !customModal.url.trim()) {
+            customFetchStatus = 'Enter a URL first';
+            return;
+        }
+        customFetching = true;
+        customFetchStatus = '';
+        try {
+            const models = await api.listServerModels('Custom');
+            if (models.length) {
+                customModal.model = models[0];
+                customFetchStatus = `Found ${models.length} model${models.length > 1 ? 's' : ''} — selected ${models[0]}`;
+            } else {
+                customFetchStatus = 'No models returned by the endpoint';
+            }
+        } catch (e) {
+            customFetchStatus = 'Fetch failed: ' + e;
+        }
+        customFetching = false;
+    }
+
+    async function saveCustomConfig() {
+        if (!customModal) return;
+        if (!customModal.url.trim()) {
+            customFetchStatus = 'URL is required';
+            return;
+        }
+        customSaving = true;
+        try {
+            await api.saveCustomServerConfig({
+                url: customModal.url.trim(),
+                apiKey: customModal.apiKey.trim() || null,
+                model: customModal.model.trim() || null,
+            });
+            customHasApiKey = Boolean(customModal.apiKey.trim());
+            closeCustomModal();
+            await refresh();
+            loadModels('Custom');
+        } catch (e) {
+            customFetchStatus = 'Save failed: ' + e;
+        }
+        customSaving = false;
+    }
+
+    async function activateCustomServer() {
+        const server = app.servers.find(s => s.name === 'Custom');
+        if (!server || !server.url) return;
+        try {
+            const cfg = await api.getCustomServerConfig();
+            if (!cfg.model) {
+                alert('Set a model name in the Custom server config first.');
+                return;
+            }
+            await api.setActiveModel(cfg.url, cfg.model, null, cfg.apiKey || null);
+            app.activeModel = cfg.model;
+        } catch (e) {
+            alert('Failed to activate custom server: ' + e);
+        }
+    }
+
     async function openConfigModal(name) {
         configLoading = true;
         try {
             const config = await api.getServerConfig(name);
             configModal = { name, config };
+            if (name === 'Basalt') {
+                await refreshBasaltConfigs();
+            }
         } catch (e) {
             alert('Failed to load config: ' + e);
         }
         configLoading = false;
+    }
+
+    async function refreshBasaltConfigs() {
+        try {
+            basaltConfigs = await api.listBasaltConfigs();
+            basaltActiveConfig = (await api.getActiveBasaltConfig()) || '';
+        } catch (e) {
+            basaltConfigs = [];
+            basaltActiveConfig = '';
+        }
+    }
+
+    async function selectBasaltConfig(filename) {
+        if (!configModal || basaltSwitching) return;
+        basaltSwitching = true;
+        try {
+            await api.setBasaltConfig(filename);
+            basaltActiveConfig = filename;
+            const config = await api.getServerConfig('Basalt');
+            configModal = { name: 'Basalt', config };
+        } catch (e) {
+            alert('Failed to switch Basalt config: ' + e);
+        }
+        basaltSwitching = false;
     }
 
     function closeConfigModal() {
@@ -262,9 +425,23 @@
         }
     }
 
+    async function saveConfigAsNew() {
+        if (!configModal) return;
+        const name = prompt('New config filename (must start with basalt_config and end with .json):', 'basalt_config_new.json');
+        if (!name) return;
+        try {
+            await api.saveServerConfigAsNew(configModal.name, configModal.config, name.trim());
+            await refreshBasaltConfigs();
+            const config = await api.getServerConfig(configModal.name);
+            configModal = { name: configModal.name, config };
+        } catch (e) {
+            alert('Failed to save config as new: ' + e);
+        }
+    }
+
     async function confirmModelSwitch() {
         if (!modelModal) return;
-        const { name, selected } = modelModal;
+        const { name, selected, modelConfigs } = modelModal;
         if (!selected || selected === activeModel[name]) {
             closeModelModal();
             return;
@@ -272,7 +449,11 @@
         closeModelModal();
         switching[name] = true;
         try {
-            await api.switchServerModel(name, selected);
+            // For Basalt, use the config assigned to the selected model row.
+            const basaltConfig = name === 'Basalt'
+                ? (modelConfigs?.[selected] || matchBasaltConfig(selected)) || undefined
+                : undefined;
+            await api.switchServerModel(name, selected, name === 'Basalt' ? basaltConfig : undefined);
             activeModel[name] = selected;
             const server = app.servers.find(s => s.name === name);
             if (server) {
@@ -327,6 +508,16 @@
         const server = app.servers.find(s => s.name === name);
         if (!server) return;
 
+        // Custom server is remote: no start/stop, just configure or activate
+        if (name === 'Custom') {
+            if (server.running) {
+                await activateCustomServer();
+            } else {
+                await openCustomModal();
+            }
+            return;
+        }
+
         starting[name] = true;
         app.serverStarting[name] = true;
         try {
@@ -363,7 +554,11 @@
 </script>
 
 <div class="server-panel">
-    <h3>Servers</h3>
+    <div class="panel-header" onclick={() => { collapsed = !collapsed; }}>
+        <h3>Servers</h3>
+        <span class="panel-arrow">{collapsed ? '▸' : '▾'}</span>
+    </div>
+    {#if !collapsed}
     {#each app.servers as server}
         <div class="server-card">
             <div class="server-item" onclick={() => toggleExpand(server.name, server.url)}>
@@ -378,25 +573,42 @@
                         {/if}
                     </span>
                     <span class="server-status {loading[server.name] ? 'starting' : server.running ? 'running' : 'stopped'}">
-                        {loading[server.name] ? '◐ Starting' : server.running ? '● ' + server.status_message : '○ Stopped'}
+                        {loading[server.name] ? '◐ Starting' : server.running ? '● ' + server.status_message : '○ ' + (server.status_message || 'Stopped')}
                     </span>
                 </div>
                 <div class="server-actions">
-                    <button
-                        class="swap-btn"
-                        title="Switch model"
-                        disabled={switching[server.name]}
-                        onclick={(e) => { e.stopPropagation(); openModelModal(server.name); }}
-                    >
-                        ⇄
-                    </button>
-                    <button
-                        onclick={(e) => { e.stopPropagation(); toggleServer(server.name); }}
-                        disabled={starting[server.name]}
-                        class={server.running ? 'stop' : 'start'}
-                    >
-                        {starting[server.name] ? '...' : server.running ? 'Stop' : 'Start'}
-                    </button>
+                    {#if server.name === 'Custom'}
+                        <button
+                            class="swap-btn"
+                            title="Configure custom server"
+                            onclick={(e) => { e.stopPropagation(); openCustomModal(); }}
+                        >
+                            ⚙
+                        </button>
+                        <button
+                            onclick={(e) => { e.stopPropagation(); toggleServer(server.name); }}
+                            disabled={starting[server.name]}
+                            class={server.running ? 'stop' : 'start'}
+                        >
+                            {server.running ? 'Use' : 'Configure'}
+                        </button>
+                    {:else}
+                        <button
+                            class="swap-btn"
+                            title="Switch model"
+                            disabled={switching[server.name]}
+                            onclick={(e) => { e.stopPropagation(); openModelModal(server.name); }}
+                        >
+                            ⇄
+                        </button>
+                        <button
+                            onclick={(e) => { e.stopPropagation(); toggleServer(server.name); }}
+                            disabled={starting[server.name]}
+                            class={server.running ? 'stop' : 'start'}
+                        >
+                            {starting[server.name] ? '...' : server.running ? 'Stop' : 'Start'}
+                        </button>
+                    {/if}
                 </div>
             </div>
             {#if loading[server.name]}
@@ -433,7 +645,12 @@
                             <span class="detail-value">{server.pid}</span>
                         </div>
                     {/if}
-                    {#if serverLogs[server.name] !== undefined}
+                    {#if server.name === 'Custom'}
+                        <div class="detail-row">
+                            <span class="detail-label">API key</span>
+                            <span class="detail-value">{customHasApiKey ? 'Set (hidden)' : 'None'}</span>
+                        </div>
+                    {:else if serverLogs[server.name] !== undefined}
                         <div class="server-terminal" bind:this={logEl} onscroll={onLogScroll}>
                             <pre>{serverLogs[server.name] || 'Restart the server from Proverb to enable live log output.'}</pre>
                         </div>
@@ -445,6 +662,7 @@
     {#if app.servers.length === 0}
         <p class="empty">No servers configured</p>
     {/if}
+    {/if}
 </div>
 
 {#if modelModal}
@@ -452,6 +670,14 @@
         <div class="modal" onclick={(e) => e.stopPropagation()} role="dialog" aria-label="Switch model">
             <h4>Switch model — {modelModal.name}</h4>
             <div class="modal-models">
+                {#if modelModal.name === 'Basalt'}
+                    <div
+                        class="modal-models-hint"
+                        title="Config files must start with 'basalt_config' and end with '.json' (e.g. basalt_config_qwen4.json). Files ending in .totals.json are ignored (stats only)."
+                    >
+                        Each model uses its own Basalt config file. Configs must be named basalt_config_*.json.
+                    </div>
+                {/if}
                 {#each availableModels[modelModal.name] || [] as model}
                     <label class="modal-radio">
                         <input
@@ -467,6 +693,22 @@
                                 <span class="cap-tag">{cap}</span>
                             {/each}
                         </span>
+                        {#if modelModal.name === 'Basalt' && basaltConfigs.length > 0}
+                            <select
+                                class="model-config-select"
+                                class:matched={!!matchBasaltConfig(model) && !modelModal.modelConfigs[model]}
+                                aria-label="Config file for {model}"
+                                value={modelModal.modelConfigs[model] || matchBasaltConfig(model) || ''}
+                                onchange={(e) => { modelModal.modelConfigs[model] = e.currentTarget.value; }}
+                                onclick={(e) => e.stopPropagation()}
+                                title="Config files must start with 'basalt_config' and end with '.json'. Files ending in .totals.json are ignored."
+                            >
+                                <option value="">config: pick…</option>
+                                {#each basaltConfigs as cfgFile (cfgFile)}
+                                    <option value={cfgFile}>{cfgFile}</option>
+                                {/each}
+                            </select>
+                        {/if}
                     </label>
                 {/each}
             </div>
@@ -571,6 +813,43 @@
     </div>
 {/if}
 
+{#if customModal}
+    <div class="modal-overlay" onclick={closeCustomModal} role="presentation">
+        <div class="modal config-modal" onclick={(e) => e.stopPropagation()} role="dialog" aria-label="Custom server config">
+            <h4>Custom server</h4>
+            <div class="config-form">
+                <div class="config-row" title="Base URL of an OpenAI-compatible server, e.g. http://host:port">
+                    <label>URL</label>
+                    <input type="text" placeholder="http://host:port" bind:value={customModal.url} />
+                </div>
+                <div class="config-row" title="Optional API key, sent as Authorization: Bearer header">
+                    <label>API key</label>
+                    <input type="password" placeholder="Optional" bind:value={customModal.apiKey} />
+                </div>
+                <div class="config-row" title="Model name to use for chat completions">
+                    <label>Model</label>
+                    <input type="text" placeholder="Model name" bind:value={customModal.model} />
+                </div>
+                <div class="config-row">
+                    <label>&nbsp;</label>
+                    <button class="modal-cancel" disabled={customFetching} onclick={fetchCustomModels}>
+                        {customFetching ? 'Fetching...' : 'Fetch models from URL'}
+                    </button>
+                </div>
+                {#if customFetchStatus}
+                    <div class="download-status">{customFetchStatus}</div>
+                {/if}
+            </div>
+            <div class="modal-actions">
+                <div class="modal-actions-right">
+                    <button class="modal-cancel" onclick={closeCustomModal}>Cancel</button>
+                    <button class="modal-confirm" disabled={customSaving} onclick={saveCustomConfig}>Save</button>
+                </div>
+            </div>
+        </div>
+    </div>
+{/if}
+
 {#if configModal}
     <div class="modal-overlay" onclick={closeConfigModal} role="presentation">
         <div class="modal config-modal" onclick={(e) => e.stopPropagation()} role="dialog" aria-label="Server config">
@@ -579,6 +858,22 @@
                 <div class="download-status">Loading config...</div>
             {:else if configModal.name === 'Basalt'}
                 <div class="config-form">
+                    <div class="config-row" title="Which Basalt config file is active. Switching loads that file's settings here; Save writes back to it.">
+                        <label>Config file</label>
+                        <select
+                            value={basaltActiveConfig}
+                            disabled={basaltSwitching || basaltConfigs.length === 0}
+                            onchange={(e) => selectBasaltConfig(e.currentTarget.value)}
+                        >
+                            {#if basaltConfigs.length === 0}
+                                <option value="">No config files found</option>
+                            {:else}
+                                {#each basaltConfigs as cfgFile (cfgFile)}
+                                    <option value={cfgFile}>{cfgFile}</option>
+                                {/each}
+                            {/if}
+                        </select>
+                    </div>
                     <div class="config-row" title="Enable image/video understanding. Dynamic loads vision capabilities only when needed.">
                         <label>Vision</label>
                         <select bind:value={configModal.config.vision}>
@@ -632,6 +927,7 @@
                     <button class="modal-cancel" onclick={closeConfigModal}>Cancel</button>
                     {#if configModal.name === 'Basalt'}
                         <button class="modal-confirm" onclick={saveConfig}>Save</button>
+                        <button class="modal-confirm save-as-new" onclick={saveConfigAsNew}>Save As New</button>
                     {/if}
                 </div>
             </div>
@@ -650,6 +946,17 @@
         text-transform: uppercase;
         letter-spacing: 0.5px;
     }
+    .panel-header {
+        cursor: pointer;
+        user-select: none;
+        margin-bottom: 12px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+    }
+    .panel-header:hover h3 { color: var(--text); }
+    .panel-header h3 { margin: 0; }
+    .panel-arrow { color: var(--text-muted); font-size: 12px; }
     .server-card {
         margin-bottom: 8px;
     }
@@ -766,6 +1073,47 @@
         flex-direction: column;
         gap: 6px;
         margin-bottom: 16px;
+    }
+    .modal-models-hint {
+        font-size: 11px;
+        color: var(--text-muted);
+        cursor: help;
+        margin-bottom: 2px;
+    }
+    .model-config-badge {
+        margin-left: auto;
+        font-size: 10px;
+        color: var(--text-muted);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        max-width: 220px;
+    }
+    .model-config-select {
+        margin-left: auto;
+        background: var(--bg-tertiary);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        padding: 2px 20px 2px 6px;
+        font-size: 10px;
+        font-family: inherit;
+        max-width: 220px;
+        color-scheme: dark;
+        appearance: none;
+        -webkit-appearance: none;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='5'%3E%3Cpath d='M0 0l4 5 4-5z' fill='%23999'/%3E%3C/svg%3E");
+        background-repeat: no-repeat;
+        background-position: right 6px center;
+        cursor: pointer;
+    }
+    .model-config-select option {
+        background: var(--bg-secondary);
+        color: var(--text);
+    }
+    .model-config-select:focus {
+        outline: none;
+        border-color: var(--accent);
     }
     .modal-radio {
         display: flex;

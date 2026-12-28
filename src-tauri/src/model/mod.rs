@@ -22,6 +22,8 @@ pub struct ModelConfig {
     pub base_url: String,
     pub model_id: String,
     pub context_window: usize,
+    /// Optional API key sent as `Authorization: Bearer <key>` (custom servers).
+    pub api_key: Option<String>,
 }
 
 pub struct ModelState {
@@ -107,6 +109,7 @@ pub async fn list_models(state: tauri::State<'_, ModelState>) -> Result<Vec<Mode
                     base_url: first.base_url.clone(),
                     model_id: first.id.clone(),
                     context_window: first.context_window,
+                    api_key: None,
                 });
             }
         }
@@ -121,12 +124,14 @@ pub async fn set_active_model(
     base_url: String,
     model_id: String,
     context_window: Option<usize>,
+    api_key: Option<String>,
 ) -> Result<(), String> {
     let mut active = state.active.lock().unwrap();
     *active = Some(ModelConfig {
         base_url,
         model_id,
         context_window: context_window.unwrap_or(32768),
+        api_key,
     });
     Ok(())
 }

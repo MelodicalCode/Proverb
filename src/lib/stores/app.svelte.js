@@ -9,4 +9,6 @@ export const state = $state({
     serverStarting: {},
     models: [],
     activeModel: null,
+    // Repo selected in the Explorer's source control panel, mirrored into the chat
+    selectedRepo: null, // { name, path }
 });

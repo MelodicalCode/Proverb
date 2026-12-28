@@ -8,6 +8,8 @@ mod voice;
 mod vision;
 mod automation;
 mod terminal;
+mod canvas;
+mod flow_runner;
 
 use tauri::{Manager, State};
 
@@ -23,13 +25,98 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_fs::init())
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            // Restore the persisted window size (if any) so the app reopens
+            // at the size the user last resized it to.
+            if let Some([w, h]) = server::load_settings().window_size {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.set_size(tauri::LogicalSize::new(w, h));
+                }
+            }
+
+            // Persist the window size when the user finishes resizing. The
+            // event fires continuously during a drag, so only write after the
+            // size has been stable for a moment (debounce).
+            {
+                use std::sync::{Arc, Mutex};
+                use std::time::Instant;
+                use tauri::Listener;
+                let app_handle = app.handle().clone();
+                let last_write: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+                let last_write_cb = last_write.clone();
+                let listen_handle = app_handle.clone();
+                // listen_any: the resize event is emitted to the window
+                // target, which a plain app-level listen would miss.
+                listen_handle.listen_any("tauri://resize", move |_| {
+                    // Debounce: skip writes that happen <300ms after the last.
+                    if let Ok(mut guard) = last_write_cb.lock() {
+                        if let Some(t) = *guard {
+                            if t.elapsed().as_millis() < 300 {
+                                return;
+                            }
+                        }
+                        *guard = Some(Instant::now());
+                    }
+                    if let Some(win) = app_handle.get_webview_window("main") {
+                        if let Ok(size) = win.inner_size() {
+                            let mut settings = server::load_settings();
+                            settings.window_size = Some([size.width as f64, size.height as f64]);
+                            if let Some(path) = dirs::data_dir()
+                                .map(|d| d.join("proverb").join("settings.json"))
+                            {
+                                let _ = std::fs::write(
+                                    path,
+                                    serde_json::to_string_pretty(&settings).unwrap_or_default(),
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+
+            // Dev-only: Tauri webviews on Linux don't get browser-style
+            // reload shortcuts (Ctrl+R / F5), so register them explicitly.
+            #[cfg(debug_assertions)]
+            {
+                use tauri_plugin_global_shortcut::{Code, Modifiers, Shortcut, ShortcutState};
+                use tauri_plugin_global_shortcut::GlobalShortcutExt;
+                let reload = |app: &tauri::AppHandle| {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let _ = win.eval("location.reload()");
+                    }
+                };
+                let handler = move |app: &tauri::AppHandle, _shortcut: &Shortcut, event: tauri_plugin_global_shortcut::ShortcutEvent| {
+                    if event.state == ShortcutState::Pressed {
+                        reload(app);
+                    }
+                };
+                app.global_shortcut()
+                    .on_shortcut(Shortcut::new(Some(Modifiers::CONTROL), Code::KeyR), handler)?;
+                app.global_shortcut()
+                    .on_shortcut(Shortcut::new(None, Code::F5), handler)?;
+            }
+            Ok(())
+        })
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .build(),
+        )
         .invoke_handler(tauri::generate_handler![
             // Session commands
             session::create_session,
             session::list_sessions,
             session::get_session_messages,
             session::send_message,
+            session::delete_message,
+            session::get_session_context_usage,
             session::compress_session,
+            session::set_session_repo,
+            session::set_session_server,
+            session::set_session_flow,
+            session::get_session_flow,
+            session::rename_session,
+            session::close_session,
             // Model commands
             model::list_models,
             model::set_active_model,
@@ -48,8 +135,36 @@ pub fn run() {
             server::fetch_available_models,
             server::get_server_config,
             server::save_server_config,
+            server::save_server_config_as_new,
+            server::list_basalt_configs,
+            server::get_basalt_config_models,
+            server::get_active_basalt_config_name,
+            server::set_basalt_config,
+            server::get_custom_server_config,
+            server::save_custom_server_config,
+            server::resolve_chat_server,
+            server::get_default_server,
+            server::save_default_server,
+            server::get_agent_canvas_settings,
+            server::save_agent_canvas_settings,
+            server::check_server_available,
             // System monitor
             monitor::get_system_stats,
+            // Agent canvas flows
+            canvas::list_flows,
+            canvas::load_flow,
+            canvas::save_flow,
+            canvas::create_flow,
+            canvas::delete_flow,
+            canvas::set_active_flow,
+            canvas::get_active_flow_id,
+            canvas::export_flow,
+            canvas::import_flow,
+            // Flow execution engine
+            flow_runner::run_flow,
+            flow_runner::stop_flow,
+            flow_runner::stop_chat,
+            flow_runner::resolve_tool_limit_prompt,
             // Terminal
             terminal::spawn_terminal,
             terminal::write_terminal,
@@ -68,10 +183,34 @@ pub fn run() {
             tools::speech::stop_input_level,
             // Git commands
             git::git_status,
-            git::git_diff,
+            git::git_working_diff,
             git::git_stage,
+            git::git_unstage,
             git::git_commit,
+            git::git_unpushed_count,
+            git::git_push,
+            git::git_stash,
+            git::git_stash_pop,
+            git::git_undo_commit,
+            git::git_amend,
+            git::git_pull_rebase,
+            git::git_conflicted_files,
+            git::git_conflict_side,
+            git::git_resolve_file,
+            git::git_continue_merge,
+            git::git_abort_merge,
             git::git_log,
+            git::list_github_repos,
+            git::git_branches,
+            git::git_current_branch,
+            git::git_checkout,
+            git::git_fetch_branches,
+            git::git_create_branch,
+            git::git_list_remote_branches,
+            git::list_subdirectories,
+            git::git_clone_repo,
+            git::git_graph_log,
+            git::git_delete_branch,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

@@ -9,5 +9,47 @@
   </head>
   <body data-sveltekit-preload-data="hover">
     <div style="display: contents">%sveltekit.body%</div>
+    <script>
+      // Dev-mode hardening: if the webview loads before the Vite dev server
+      // is ready (or the connection drops), keep retrying instead of showing
+      // a permanent "connection refused" page.
+      (function () {
+        var overlay = null;
+        function showOverlay(msg) {
+          if (!overlay) {
+            overlay = document.createElement('div');
+            overlay.style.cssText = 'position:fixed;inset:0;display:flex;align-items:center;justify-content:center;' +
+              'background:#1a1b26;color:#c0caf5;font-family:monospace;font-size:14px;z-index:99999;text-align:center;padding:20px;';
+            document.body.appendChild(overlay);
+          }
+          overlay.textContent = msg;
+        }
+        function hideOverlay() {
+          if (overlay) { overlay.remove(); overlay = null; }
+        }
+        function retryLoop() {
+          showOverlay('Connecting to dev server…');
+          var tries = 0;
+          var timer = setInterval(function () {
+            tries++;
+            fetch(location.href, { method: 'HEAD', cache: 'no-store' })
+              .then(function (r) {
+                clearInterval(timer);
+                hideOverlay();
+                location.reload();
+              })
+              .catch(function () {
+                if (tries % 10 === 0) showOverlay('Connecting to dev server… (attempt ' + tries + ')');
+              });
+          }, 1000);
+        }
+        window.addEventListener('error', function (e) {
+          // Resource load failures (e.g. dev server not up yet)
+          if (e.target && (e.target.tagName === 'SCRIPT' || e.target.tagName === 'LINK')) {
+            retryLoop();
+          }
+        }, true);
+      })();
+    </script>
   </body>
 </html>

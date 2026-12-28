@@ -4,7 +4,8 @@
   "description": "",
   "type": "module",
   "scripts": {
-    "dev": "fuser -k 1420/tcp 2>/dev/null; sleep 0.5; vite dev",
+    "dev": "fuser -k 1420/tcp 2>/dev/null; sleep 0.5; rm -rf node_modules/.vite .svelte-kit; vite dev",
+    "dev:clean": "fuser -k 1420/tcp 2>/dev/null; rm -rf node_modules/.vite .svelte-kit; sleep 0.5; vite dev",
     "build": "vite build",
     "preview": "vite preview",
     "prepare": "svelte-kit sync || echo ''",
@@ -15,6 +16,7 @@
   "license": "MIT",
   "dependencies": {
     "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
     "@tauri-apps/plugin-opener": "^2",
     "@tiptap/core": "^3.35.3",
     "@tiptap/extension-code-block-lowlight": "^3.35.3",

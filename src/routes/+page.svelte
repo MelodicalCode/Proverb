@@ -7,14 +7,20 @@
     import TerminalPanel from '$lib/components/TerminalPanel.svelte';
     import ServerPanel from '$lib/components/ServerPanel.svelte';
     import GitPanel from '$lib/components/GitPanel.svelte';
+    import AgentCanvas from '$lib/components/AgentCanvas.svelte';
     import { api } from '$lib/api/tauri.js';
     import { state as app } from '$lib/stores/app.svelte.js';
 
-    let sidebarOpen = $state(true);
+    let sidebarOpen = $state(false);
     let settingsOpen = $state(false);
+    let settingsTip = $state(null);
+    let tipAnchor = $state(null);
     let perfExpanded = $state(false);
+    let canvasOpen = $state(false);
     let inputDevices = $state([]);
     let selectedInputDevice = $state('');
+    let defaultServer = $state(null); // server name or null (not set)
+    let chatServers = $state([]); // servers usable as chat targets (Whisper excluded)
     let micRms = $state(0);
     let micNoise = $state(0);
     let micMonitoring = $state(false);
@@ -27,6 +33,85 @@
             const saved = await api.getInputDevice();
             selectedInputDevice = saved || '';
         } catch (e) { console.error('Failed to load input devices:', e); }
+    }
+
+    async function loadDefaultServer() {
+        try {
+            const [servers, saved] = await Promise.all([api.listServers(), api.getDefaultServer()]);
+            chatServers = servers.filter(s => s.name !== 'Whisper');
+            defaultServer = saved || null;
+        } catch (e) { console.error('Failed to load default server:', e); }
+    }
+
+    async function selectDefaultServer(name) {
+        defaultServer = name;
+        try {
+            await api.saveDefaultServer(name);
+        } catch (e) { console.error('Failed to save default server:', e); }
+    }
+
+    // Agent Canvas settings
+    let maxToolCalls = $state(6);
+    let maxToolCallsDraft = $state('6');
+    let contextCompact = $state(85);
+    let contextCompactDraft = $state('85');
+
+    async function loadAgentCanvasSettings() {
+        try {
+            const s = await api.getAgentCanvasSettings();
+            maxToolCalls = s.max_tool_calls_per_node;
+            maxToolCallsDraft = String(s.max_tool_calls_per_node);
+            contextCompact = s.context_compact_threshold;
+            contextCompactDraft = String(s.context_compact_threshold);
+        } catch (e) { console.error('Failed to load canvas settings:', e); }
+    }
+
+    function showTip(e, tip) {
+        const rect = e.currentTarget.getBoundingClientRect();
+        const modal = e.currentTarget.closest('.settings-modal').getBoundingClientRect();
+        settingsTip = tip;
+        tipAnchor = {
+            left: rect.left - modal.left + rect.width / 2,
+            top: rect.top - modal.top - 8
+        };
+    }
+
+    async function saveMaxToolCalls() {
+        const value = parseInt(maxToolCallsDraft, 10);
+        if (!Number.isFinite(value) || value < 1) {
+            maxToolCallsDraft = String(maxToolCalls);
+            return;
+        }
+        try {
+            await api.saveAgentCanvasSettings({
+                max_tool_calls_per_node: value,
+                context_compact_threshold: contextCompact,
+            });
+            maxToolCalls = value;
+            maxToolCallsDraft = String(value);
+        } catch (e) {
+            console.error('Failed to save canvas settings:', e);
+            maxToolCallsDraft = String(maxToolCalls);
+        }
+    }
+
+    async function saveContextCompact() {
+        const value = parseInt(contextCompactDraft, 10);
+        if (!Number.isFinite(value) || value < 1 || value > 100) {
+            contextCompactDraft = String(contextCompact);
+            return;
+        }
+        try {
+            await api.saveAgentCanvasSettings({
+                max_tool_calls_per_node: maxToolCalls,
+                context_compact_threshold: value,
+            });
+            contextCompact = value;
+            contextCompactDraft = String(value);
+        } catch (e) {
+            console.error('Failed to save canvas settings:', e);
+            contextCompactDraft = String(contextCompact);
+        }
     }
 
     async function selectDevice(id) {
@@ -87,7 +172,7 @@
 </script>
 
 <div class="app">
-    <StatusBar onSettingsClick={() => { settingsOpen = true; loadInputDevices(); }} />
+    <StatusBar onSettingsClick={() => { settingsOpen = true; loadInputDevices(); loadDefaultServer(); loadAgentCanvasSettings(); }} />
 
     <div class="main-layout">
         {#if sidebarOpen}
@@ -112,6 +197,7 @@
                 {/if}
                 <span class="content-title">Chat</span>
                 <div style="flex: 1;"></div>
+                <button class="header-btn" onclick={() => canvasOpen = !canvasOpen} title={canvasOpen ? 'Close agent canvas' : 'Open agent canvas'} class:active={canvasOpen}>⧉</button>
                 <button class="header-btn" onclick={() => app.terminalOpen = !app.terminalOpen} title={app.terminalOpen ? 'Hide terminal' : 'Show terminal'} class:active={app.terminalOpen}>⌘</button>
                 <button class="header-btn" onclick={() => perfExpanded = !perfExpanded} title={perfExpanded ? 'Collapse performance monitor' : 'Expand performance monitor'}>{perfExpanded ? '▾' : '▸'}</button>
             </div>
@@ -134,24 +220,34 @@
         <PerfMonitor expanded={perfExpanded} />
     </div>
 
+    {#if canvasOpen}
+    <div class="canvas-overlay" onclick={() => canvasOpen = false} role="presentation">
+        <div class="canvas-modal" onclick={(e) => e.stopPropagation()} role="dialog" aria-label="Agent Canvas">
+            <AgentCanvas onClose={() => canvasOpen = false} />
+        </div>
+    </div>
+    {/if}
+
     {#if settingsOpen}
     <div class="settings-overlay" onclick={() => settingsOpen = false}>
         <div class="settings-modal" onclick={(e) => e.stopPropagation()} role="dialog" aria-label="Settings">
             <h4>Settings</h4>
             <div class="settings-section">
-                <label class="settings-label">Voice Input Device</label>
-                <div class="device-list">
-                    {#each [{ id: '', name: 'System Default' }, ...inputDevices] as device}
-                        <button
-                            class="device-option"
-                            class:active={selectedInputDevice === device.id}
-                            onclick={() => selectDevice(device.id)}
-                        >
-                            <span class="device-radio">{selectedInputDevice === device.id ? '◉' : '○'}</span>
-                            {device.name}
-                        </button>
+                <label
+                    class="settings-label tip-target"
+                    onmouseenter={(e) => showTip(e, { title: 'Voice Input Device', hint: 'The microphone used for voice input. System Default uses your OS default capture device.' })}
+                    onmouseleave={() => settingsTip = null}
+                >Voice Input Device</label>
+                <select
+                    class="settings-select"
+                    value={selectedInputDevice}
+                    onchange={(e) => selectDevice(e.currentTarget.value)}
+                >
+                    <option value="">System Default</option>
+                    {#each inputDevices as device}
+                        <option value={device.id}>{device.name}</option>
                     {/each}
-                </div>
+                </select>
                 <div class="settings-row">
                     <button class="settings-refresh" onclick={loadInputDevices}>Refresh</button>
                     <button class="settings-refresh" onclick={toggleMicMonitor}>
@@ -166,6 +262,69 @@
                 <div class="level-hint">Talk into the mic — the bar bounces with your voice above the noise floor.</div>
                 {/if}
             </div>
+            <div class="settings-section">
+                <label
+                    class="settings-label tip-target"
+                    onmouseenter={(e) => showTip(e, { title: 'Default AI Server', hint: 'Chats left on "Default model" route to this server. If none is set, sending is blocked until you pick one.' })}
+                    onmouseleave={() => settingsTip = null}
+                >Default AI Server</label>
+                <select
+                    class="settings-select"
+                    value={defaultServer ?? ''}
+                    onchange={(e) => selectDefaultServer(e.currentTarget.value || null)}
+                >
+                    <option value="">Not set</option>
+                    {#each chatServers as server}
+                        <option value={server.name}>{server.name}{server.running ? '' : ' (offline)'}</option>
+                    {/each}
+                </select>
+            </div>
+            <div class="settings-section">
+                <label class="settings-label">Chat</label>
+                <div class="settings-row">
+                    <label
+                        class="settings-label tip-target"
+                        style="margin: 0;"
+                        onmouseenter={(e) => showTip(e, { title: 'Compact context at %', hint: 'When the conversation reaches this percentage of the model\'s context window, older messages are summarized automatically. Default: 85.' })}
+                        onmouseleave={() => settingsTip = null}
+                    >Compact context at %</label>
+                    <input
+                        class="settings-input"
+                        type="number"
+                        min="1"
+                        max="100"
+                        bind:value={contextCompactDraft}
+                        onblur={saveContextCompact}
+                        onkeydown={(e) => { if (e.key === 'Enter') saveContextCompact(); }}
+                    />
+                </div>
+            </div>
+            <div class="settings-section">
+                <label class="settings-label">Agent Canvas</label>
+                <div class="settings-row">
+                    <label
+                        class="settings-label tip-target"
+                        style="margin: 0;"
+                        onmouseenter={(e) => showTip(e, { title: 'Max tool calls per node', hint: 'How many rounds of tool use (web search, URL fetch) a single flow node may perform before the step ends. Default: 6.' })}
+                        onmouseleave={() => settingsTip = null}
+                    >Max tool calls per node</label>
+                    <input
+                        class="settings-input"
+                        type="number"
+                        min="1"
+                        bind:value={maxToolCallsDraft}
+                        onblur={saveMaxToolCalls}
+                        onkeydown={(e) => { if (e.key === 'Enter') saveMaxToolCalls(); }}
+                    />
+                </div>
+            </div>
+            {#if settingsTip}
+            <div class="settings-tip-bubble" style="left: {tipAnchor.left}px; top: {tipAnchor.top}px;">
+                <div class="bubble-title">{settingsTip.title}</div>
+                <div class="bubble-hint">{settingsTip.hint}</div>
+                <div class="bubble-arrow"></div>
+            </div>
+            {/if}
             <div class="settings-actions">
                 <button class="settings-close" onclick={() => settingsOpen = false}>Close</button>
             </div>
@@ -289,6 +448,27 @@
         color: var(--accent);
     }
 
+    .canvas-overlay {
+        position: fixed;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.6);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        z-index: 1000;
+    }
+
+    .canvas-modal {
+        background: var(--bg-secondary);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        width: 88vw;
+        height: 88vh;
+        overflow: hidden;
+        display: flex;
+        flex-direction: column;
+    }
+
     .terminal-panel {
         height: 260px;
         flex-shrink: 0;
@@ -396,12 +576,52 @@
         z-index: 1000;
     }
     .settings-modal {
+        position: relative;
         background: var(--bg-secondary);
         border: 1px solid var(--border);
         border-radius: 8px;
         padding: 20px;
         min-width: 360px;
         max-width: 450px;
+    }
+    .tip-target {
+        cursor: help;
+    }
+    .settings-tip-bubble {
+        position: absolute;
+        transform: translate(-50%, -100%);
+        width: 240px;
+        background: var(--bg-secondary);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 8px 10px;
+        font-size: 11px;
+        line-height: 1.5;
+        color: var(--text);
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+        z-index: 20;
+        pointer-events: none;
+    }
+    .settings-tip-bubble .bubble-title {
+        font-weight: 600;
+        margin-bottom: 2px;
+    }
+    .settings-tip-bubble .bubble-hint {
+        margin-top: 4px;
+        color: var(--text-muted);
+        font-size: 10px;
+    }
+    .settings-tip-bubble .bubble-arrow {
+        position: absolute;
+        bottom: -5px;
+        left: 50%;
+        margin-left: -4px;
+        width: 8px;
+        height: 8px;
+        background: var(--bg-secondary);
+        border-right: 1px solid var(--border);
+        border-bottom: 1px solid var(--border);
+        transform: rotate(45deg);
     }
     .settings-modal h4 {
         margin: 0 0 16px 0;
@@ -417,37 +637,6 @@
     .settings-label {
         font-size: 12px;
         color: var(--text-muted);
-    }
-    .device-list {
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-    }
-    .device-option {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        background: var(--bg-tertiary);
-        border: 1px solid var(--border);
-        border-radius: 4px;
-        color: var(--text);
-        padding: 6px 10px;
-        font-size: 13px;
-        font-family: inherit;
-        cursor: pointer;
-        text-align: left;
-        width: 100%;
-    }
-    .device-option:hover {
-        border-color: var(--accent);
-    }
-    .device-option.active {
-        border-color: var(--accent);
-        background: color-mix(in srgb, var(--accent) 12%, var(--bg-tertiary));
-    }
-    .device-radio {
-        color: var(--accent);
-        font-size: 12px;
     }
     .settings-refresh {
         background: var(--bg-tertiary);
@@ -465,6 +654,47 @@
     .settings-row {
         display: flex;
         gap: 8px;
+        align-items: center;
+        justify-content: space-between;
+    }
+    .settings-input {
+        width: 64px;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        color: var(--text);
+        font-size: 12px;
+        font-family: inherit;
+        padding: 4px 6px;
+        outline: none;
+    }
+    .settings-select {
+        width: 100%;
+        background: var(--bg-tertiary);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        color: var(--text);
+        font-size: 12px;
+        font-family: inherit;
+        padding: 6px 8px;
+        outline: none;
+        cursor: pointer;
+        appearance: none;
+        -webkit-appearance: none;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='5' viewBox='0 0 8 5'%3E%3Cpath d='M0 0l4 5 4-5z' fill='%23565f89'/%3E%3C/svg%3E");
+        background-repeat: no-repeat;
+        background-position: right 8px center;
+        padding-right: 24px;
+    }
+    .settings-select:focus {
+        border-color: var(--accent);
+    }
+    .settings-select option {
+        background: var(--bg-tertiary);
+        color: var(--text);
+    }
+    .settings-input:focus {
+        border-color: var(--accent);
     }
     .level-meter {
         position: relative;
