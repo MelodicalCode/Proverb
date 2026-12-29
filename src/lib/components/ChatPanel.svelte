@@ -1,6 +1,8 @@
 <script>
     import { state as app } from '$lib/stores/app.svelte.js';
     import { api } from '$lib/api/tauri.js';
+    import { buildFlowProgress, updateFlowStep, parallelBranches, flowOutcomeLabel } from '$lib/flowProgress.js';
+    import { updatePendingPrompts, removePendingPrompt } from '$lib/flowPrompts.js';
     import { onMount, onDestroy } from 'svelte';
     import { listen } from '@tauri-apps/api/event';
     import { marked } from 'marked';
@@ -129,13 +131,35 @@
             }
         }
         for (const n of nodes) if (!reachable.has(n.id)) return false;
-        // Terminal nodes must be Finish nodes.
-        for (const n of nodes) {
-            if (outgoing.get(n.id).length === 0 && n.type !== 'output') return false;
-        }
+        // All terminal nodes must be the same node (paths end at a common node).
+        const terminals = nodes.filter(n => outgoing.get(n.id).length === 0);
+        if (terminals.length > 1) return false;
         // Decisions need yes/no branching.
         for (const n of nodes) {
             if (n.type === 'decision' && outgoing.get(n.id).length < 2) return false;
+        }
+        // Parallel fan-out convergence: every node with 2+ outgoing edges
+        // fans out in parallel, so all branches must rejoin at a common node.
+        const reachableFrom = (startId) => {
+            const seen = new Set([startId]);
+            const queue = [startId];
+            while (queue.length > 0) {
+                const id = queue.shift();
+                for (const ed of outgoing.get(id) || []) {
+                    if (!seen.has(ed.to) && nodes.some(n => n.id === ed.to)) {
+                        seen.add(ed.to);
+                        queue.push(ed.to);
+                    }
+                }
+            }
+            return seen;
+        };
+        for (const n of nodes) {
+            const outs = outgoing.get(n.id);
+            if (outs.length < 2) continue;
+            const branchSets = outs.map(ed => reachableFrom(ed.to));
+            const common = branchSets.reduce((acc, set) => new Set([...acc].filter(id => set.has(id))));
+            if (common.size === 0) return false;
         }
         return true;
     }
@@ -170,38 +194,7 @@
         if (!flowId) { flowNodeList = []; return; }
         try {
             const data = await api.loadFlow(flowId);
-            const nodes = data.nodes || [];
-            const edges = data.edges || [];
-            const byId = new Map(nodes.map(n => [n.id, n]));
-            const outgoing = new Map(nodes.map(n => [n.id, []]));
-            for (const e of edges) {
-                if (outgoing.has(e.from)) outgoing.get(e.from).push(e.to);
-            }
-            // BFS from the Start node; append any unreachable nodes at the end
-            // (in save order) so nothing is silently dropped.
-            const ordered = [];
-            const seen = new Set();
-            const start = nodes.find(n => n.type === 'input');
-            const queue = start ? [start.id] : nodes.map(n => n.id);
-            while (queue.length) {
-                const id = queue.shift();
-                if (seen.has(id) || !byId.has(id)) continue;
-                seen.add(id);
-                ordered.push(byId.get(id));
-                for (const next of outgoing.get(id) || []) {
-                    if (!seen.has(next)) queue.push(next);
-                }
-            }
-            for (const n of nodes) {
-                if (!seen.has(n.id)) ordered.push(n);
-            }
-            flowNodeList = ordered.map(n => ({
-                id: n.id,
-                label: n.label,
-                type: n.type,
-                agent: n.agent || 'main',
-                tools: n.tools || null,
-            }));
+            flowNodeList = buildFlowProgress(data);
         } catch (e) {
             console.error('Failed to load flow nodes:', e);
             flowNodeList = [];
@@ -329,6 +322,15 @@
         return chatFlows.find(f => f.id === activeFlow)?.name || activeFlow;
     }
 
+    const INTERNAL_SERVERS = ['Basalt', 'Ollama', 'Whisper'];
+    // Custom servers are user-defined; their ids are UUIDs, not in this list.
+    const isCustomServer = (name) => !INTERNAL_SERVERS.includes(name);
+
+    // Custom server display names keyed by id (the server list carries ids).
+    let customNames = $state({});
+    // Currently selected model per server, keyed by server name/id.
+    let serverModels = $state({});
+
     async function loadChatServers() {
         try {
             const servers = await api.listServers();
@@ -337,7 +339,36 @@
         try {
             defaultServer = await api.getDefaultServer();
         } catch (e) { console.error('Failed to load default server:', e); }
+        try {
+            const customs = await api.getCustomServerConfig();
+            customNames = Object.fromEntries(customs.map(c => [c.id, c.name]));
+        } catch (e) { /* ignore */ }
+        // Fetch the selected model for each server (best-effort; some servers
+        // don't report one, in which case the name shows without a model).
+        const models = {};
+        await Promise.all(chatServers.map(async (s) => {
+            try {
+                const m = await api.getServerModel(s.name);
+                if (m) models[s.name] = m;
+            } catch (e) { /* no model reported */ }
+        }));
+        serverModels = models;
     }
+
+    function serverDisplayName(server) {
+        return customNames[server.name] || server.name;
+    }
+
+    // "Basalt:qwen4" / "OpenRouter:openai/gpt-6.1-sol" — model appended when known.
+    function serverLabel(server) {
+        const name = serverDisplayName(server);
+        const model = serverModels[server.name];
+        return model ? `${name}:${model}` : name;
+    }
+
+    // Split the server list into internal/external sections for the dropdown.
+    const internalServers = $derived(chatServers.filter(s => INTERNAL_SERVERS.includes(s.name)));
+    const externalServers = $derived(chatServers.filter(s => isCustomServer(s.name)));
 
     // Refresh the server list each time the picker opens so running state stays current
     function toggleServerPicker() {
@@ -538,15 +569,18 @@
     let flowNarration = $state([]);
     // True once the flow run finishes successfully (green completion dot).
     let flowComplete = $state(false);
+    let flowOutcome = $state('');
     // Tool-limit prompt: { node_label, limit } while a step awaits a choice.
-    let toolLimitPrompt = $state(null);
+    let toolLimitPrompts = $state([]);
     // Tool permission mode: 'manual' asks approve/deny for every tool call,
     // 'allow_all' lets the agent run tools without prompting.
     let toolPermission = $state('manual');
     // Pending tool-approval request: { id, name, args, node_label } or null.
-    let toolApproval = $state(null);
+    let toolApprovals = $state([]);
+    let toolApproval = $derived(toolApprovals[0] || null);
     // Pending plan-node questions: { id, node_id, node_label, questions } or null.
-    let planQuestions = $state(null);
+    let planQuestionRequests = $state([]);
+    let planQuestions = $derived(planQuestionRequests[0] || null);
     // Per-question selections for the plan card, keyed by question index.
     let planAnswers = $state({});
     // Completed flow panels collapse; the user can expand to review the steps.
@@ -600,6 +634,22 @@
         } catch (e) { console.error(e); }
     }
     let liveStats = $state(null);
+
+    // Feed the performance monitor's TPS card: one entry per chat, capped at
+    // 5 with the least-recently-updated chat evicted.
+    function recordChatTps(stats) {
+        if (!stats || !session) return;
+        const entry = {
+            id: session.id,
+            title: session.title || 'Chat',
+            tokens: stats.tokens ?? 0,
+            tokensPerSec: stats.tokens_per_sec ?? 0,
+            elapsedSecs: stats.elapsed_secs ?? 0,
+            updatedAt: Date.now(),
+        };
+        const rest = app.chatTps.filter(t => t.id !== entry.id);
+        app.chatTps = [...rest, entry].slice(-5);
+    }
     // Context-window usage for the active session: { used_tokens,
     // context_window, fraction }. fraction drives the ring indicator.
     let contextUsage = $state(null);
@@ -773,6 +823,7 @@
         if (tab.id === activeTabId) return;
         cleanupListeners();
         sending = false;
+        app.processing = false;
         streamingContent = '';
         input = '';
         if (tiptapEditor) tiptapEditor.commands.clearContent();
@@ -961,7 +1012,7 @@
         // Clear the Approve/Deny prompt immediately: the backend wakes the
         // paused run on stop, so leaving the prompt up would let a late
         // click resolve an approval for a run that is already unwinding.
-        toolApproval = null;
+        toolApprovals = [];
         try {
             await api.stopChat(session.id);
         } catch (e) {
@@ -1004,6 +1055,7 @@
         pendingConflictContent = null;
 
         sending = true;
+        app.processing = true;
         messages = [...messages, { role: 'user', content, timestamp: Date.now() }];
         scrollToBottom();
 
@@ -1035,6 +1087,13 @@
                 scrollToBottom();
             };
             unlistenDelta = await listen(`chat://delta/${s.id}`, (event) => {
+                if (activeFlow && event.payload.node_id) {
+                    const p = event.payload;
+                    flowSteps = flowSteps.map(step => step.node_id === p.node_id
+                        ? { ...step, response: (step.response || '') + p.content } : step);
+                    scrollToBottom();
+                    return;
+                }
                 pendingDelta += event.payload.content;
                 // Flow runs don't emit live stats; approximate them from the
                 // streamed output so the timer/tok/s footer stays alive.
@@ -1073,10 +1132,15 @@
                 }
                 lastResponseStats = event.payload;
                 liveStats = null;
+                recordChatTps(event.payload);
                 // Mark the flow as complete (the panel stays visible, collapsed,
                 // above the response) and detach the run listeners without
                 // clearing the panel state.
-                if (activeFlow) flowComplete = true;
+                if (activeFlow) {
+                    flowComplete = true;
+                    flowOutcome = flowOutcomeLabel(flowSteps, event.payload?.stopped);
+                    if (flowOutcome !== 'Flow complete') flowProgressExpanded = true;
+                }
                 detachRunListeners();
                 // Refresh tab titles/order (session updated_at changed)
                 loadTabs();
@@ -1096,28 +1160,22 @@
                     node_type: n.type,
                     agent: n.agent,
                     status: 'pending',
+                    parallel_group: n.parallel_group,
+                    parallel_branch: n.parallel_branch,
                 }));
                 collapsedSections = {};
                 unlistenStepStart = await listen(`chat://step-start/${s.id}`, (event) => {
                     const p = event.payload || {};
-                    const idx = flowSteps.findIndex(st => st.node_id === p.node_id && st.status === 'pending');
-                    if (idx >= 0) {
-                        flowSteps = flowSteps.map((st, i) => i === idx ? { ...st, status: 'running', agent: p.agent || st.agent } : st);
-                    } else {
-                        flowSteps = [...flowSteps, { node_id: p.node_id, node_label: p.node_label, node_type: p.node_type, agent: p.agent, status: 'running' }];
-                    }
+                    flowSteps = updateFlowStep(flowSteps, p, 'running');
                     scrollToBottom();
                 });
                 unlistenStepDone = await listen(`chat://step-done/${s.id}`, (event) => {
                     const p = event.payload || {};
-                    const idx = flowSteps.findLastIndex(st => st.node_id === p.node_id && st.status === 'running');
-                    if (idx >= 0) {
-                        flowSteps = flowSteps.map((st, i) => i === idx ? { ...st, status: 'done', response: p.response || '' } : st);
-                    }
+                    flowSteps = updateFlowStep(flowSteps, p, 'done');
                 });
                 unlistenError = await listen(`chat://error/${s.id}`, (event) => {
                     messages = [...messages, { role: 'error', content: event.payload?.message || 'Flow error', timestamp: Date.now() }];
-                    cleanupListeners();
+                    finishFlowError();
                 });
                 unlistenNarration = await listen(`chat://narration/${s.id}`, (event) => {
                     flowNarration = [...flowNarration, {
@@ -1127,7 +1185,7 @@
                     scrollToBottom();
                 });
                 unlistenToolLimit = await listen(`chat://tool-limit/${s.id}`, (event) => {
-                    toolLimitPrompt = event.payload || { node_label: '', limit: 0 };
+                    toolLimitPrompts = updatePendingPrompts(toolLimitPrompts, event.payload);
                     scrollToBottom();
                 });
                 // Tool-approval requests fire in both flow and direct-chat
@@ -1136,13 +1194,11 @@
                     // Resolution acks ({ id, resolved }) must not clobber the
                     // pending request — that made the prompt jump to the
                     // orphan slot at the bottom before snapping back.
-                    if (event.payload?.resolved) return;
-                    toolApproval = event.payload || null;
+                    toolApprovals = updatePendingPrompts(toolApprovals, event.payload);
                     scrollToBottom();
                 });
                 unlistenPlanQuestions = await listen(`chat://plan-questions/${s.id}`, (event) => {
-                    planQuestions = event.payload || null;
-                    planAnswers = {};
+                    planQuestionRequests = updatePendingPrompts(planQuestionRequests, event.payload);
                     scrollToBottom();
                 });
             }
@@ -1151,14 +1207,29 @@
         } catch (e) {
             // A user-initiated stop is expected — no error bubble for it.
             const msg = String(e);
-            if (!msg.includes('Stopped by user') && !msg.includes('Flow was stopped')) {
+            if (!msg.includes('Stopped by user') && !msg.includes('Flow was stopped') && !messages.some(m => m.role === 'error' && m.content === msg)) {
                 messages = [...messages, { role: 'error', content: msg, timestamp: Date.now() }];
             }
-            cleanupListeners();
+            if (activeFlow) finishFlowError();
+            else cleanupListeners();
         }
         sending = false;
+        app.processing = false;
         dispatching = false;
         scrollToBottom();
+    }
+
+    function finishFlowError() {
+        pendingDelta = '';
+        streamingContent = '';
+        detachRunListeners();
+        toolLimitPrompts = [];
+        flowComplete = true;
+        flowOutcome = 'Flow stopped before Finish';
+        flowProgressExpanded = true;
+        sending = false;
+        app.processing = false;
+        dispatching = false;
     }
 
     // Detach event listeners without touching the flow panel state, so a
@@ -1176,8 +1247,8 @@
         if (unlistenToolLimit) { unlistenToolLimit(); unlistenToolLimit = null; }
         if (unlistenToolApproval) { unlistenToolApproval(); unlistenToolApproval = null; }
         if (unlistenPlanQuestions) { unlistenPlanQuestions(); unlistenPlanQuestions = null; }
-        toolApproval = null;
-        planQuestions = null;
+        toolApprovals = [];
+        planQuestionRequests = [];
     }
 
     function cleanupListeners() {
@@ -1185,29 +1256,42 @@
         flowSteps = [];
         flowNarration = [];
         flowComplete = false;
-        toolLimitPrompt = null;
+        flowOutcome = '';
+        toolLimitPrompts = [];
         flowProgressExpanded = false;
         collapsedSections = {};
         flowNodeList = [];
     }
 
+    function branchNeedsInput(branch) {
+        const pending = [...toolLimitPrompts, ...toolApprovals, ...planQuestionRequests];
+        const ids = new Set(branch.steps.map(step => step.node_id));
+        let previousSize;
+        do {
+            previousSize = ids.size;
+            for (const step of flowSteps) {
+                if (ids.has(step.parallel_group)) ids.add(step.node_id);
+            }
+        } while (ids.size !== previousSize);
+        return pending.some(prompt => ids.has(prompt.node_id));
+    }
+
     // Resolve the tool-limit prompt: extend by another batch or end the step.
-    async function resolveToolLimit(extend) {
+    async function resolveToolLimit(extend, req) {
         if (!session || !activeFlow) return;
         const flowId = activeFlow;
-        toolLimitPrompt = null;
         try {
-            await api.resolveToolLimitPrompt(flowId, extend);
+            await api.resolveToolLimitPrompt(flowId, extend, req.id);
+            toolLimitPrompts = removePendingPrompt(toolLimitPrompts, req);
         } catch (e) { console.error('Failed to resolve tool limit:', e); }
     }
 
     // Approve or deny a pending tool call (manual permission mode).
-    async function resolveToolApproval(approve) {
-        if (!session || !toolApproval) return;
-        const req = toolApproval;
-        toolApproval = null;
+    async function resolveToolApproval(approve, req = toolApproval) {
+        if (!session || !req) return;
         try {
             await api.resolveToolApproval(req.id, approve);
+            toolApprovals = removePendingPrompt(toolApprovals, req);
         } catch (e) { console.error('Failed to resolve tool approval:', e); }
     }
 
@@ -1215,9 +1299,10 @@
     async function resolvePlanQuestions(answer) {
         if (!session || !planQuestions) return;
         const req = planQuestions;
-        planQuestions = null;
         try {
             await api.resolvePlanQuestions(req.id, answer);
+            planQuestionRequests = removePendingPrompt(planQuestionRequests, req);
+            planAnswers = {};
         } catch (e) { console.error('Failed to resolve plan questions:', e); }
     }
 
@@ -1226,10 +1311,10 @@
     // are held until the user fills in the rest.
     function submitPlanAnswers() {
         if (!planQuestions) return;
-        const allAnswered = planQuestions.questions.every((_, i) => planAnswers[i]?.trim());
+        const allAnswered = planQuestions.questions.every((_, i) => planAnswers[`${planQuestions.id}:${i}`]?.trim());
         if (!allAnswered) return;
         const answer = planQuestions.questions
-            .map((q, i) => `Q: ${q.question} A: ${planAnswers[i]}`)
+            .map((q, i) => `Q: ${q.question} A: ${planAnswers[`${planQuestions.id}:${i}`]}`)
             .join('\n');
         resolvePlanQuestions(answer);
     }
@@ -1239,12 +1324,15 @@
         if (!stats) return '';
         const tps = stats.tokens_per_sec?.toFixed(1) ?? '?';
         const secs = stats.elapsed_secs?.toFixed(1) ?? '?';
-        return `${stats.tokens ?? 0} tokens · ${tps} tok/s · ${secs}s`;
+        // Internal servers don't report usage, so their counts are estimated.
+        const est = stats.estimated ? ' (estimated)' : '';
+        return `${stats.tokens ?? 0} tokens${est} · ${tps} tok/s · ${secs}s`;
     }
 
     async function newChat() {
         cleanupListeners();
         sending = false;
+        app.processing = false;
         streamingContent = '';
         input = '';
         lastResponseStats = null;
@@ -1394,8 +1482,9 @@
                     {/if}
                 </button>
                 {#if !flowComplete || flowProgressExpanded}
-                    {#each flowSteps as st (st.node_id)}
+                    {#snippet progressNode(st)}
                         {@const narrationForStep = flowNarration.filter(l => l.node_id === st.node_id)}
+
                         <div class="flow-section">
                             <button
                                 class="flow-section-header"
@@ -1411,14 +1500,14 @@
                                 {/if}
                                 <span class="flow-section-toggle">{collapsedSections[st.node_id] ? '▸' : '▾'}</span>
                             </button>
-                            {#if !collapsedSections[st.node_id]}
-                                {#if st.status === 'done' && st.response}
+                            {#if !collapsedSections[st.node_id] || toolLimitPrompts.some(p => p.node_id === st.node_id) || toolApprovals.some(p => p.node_id === st.node_id) || planQuestions?.node_id === st.node_id || parallelBranches(flowSteps, st.node_id).some(branchNeedsInput)}
+                                {#if st.response}
                                     <div class="flow-step-response markdown">{@html renderMarkdown(st.response)}</div>
                                 {/if}
                                 {#each narrationForStep as line}
                                     <div class="flow-narration">{@html renderMarkdown(line.message)}</div>
                                 {/each}
-                                {#if toolLimitPrompt && toolLimitPrompt.node_id === st.node_id}
+                                {#each toolLimitPrompts.filter(prompt => prompt.node_id === st.node_id) as toolLimitPrompt (toolLimitPrompt.id || toolLimitPrompt.node_id)}
                                     <div class="tool-limit-prompt">
                                         <div class="tool-limit-text">
                                             Step "{toolLimitPrompt.node_label}" hit its tool-call limit
@@ -1426,22 +1515,22 @@
                                             <span class="tool-limit-hint">(This can be adjusted via the settings gear in the top right.)</span>
                                         </div>
                                         <div class="tool-limit-buttons">
-                                            <button class="tool-limit-btn" onclick={() => resolveToolLimit(false)}>End step</button>
-                                            <button class="tool-limit-btn tool-limit-extend" onclick={() => resolveToolLimit(true)}>+ Extend {toolLimitPrompt.limit}</button>
+                                            <button class="tool-limit-btn" onclick={() => resolveToolLimit(false, toolLimitPrompt)}>End step</button>
+                                            <button class="tool-limit-btn tool-limit-extend" onclick={() => resolveToolLimit(true, toolLimitPrompt)}>+ Extend {toolLimitPrompt.limit}</button>
                                         </div>
                                     </div>
-                                {/if}
-                                {#if toolApproval && toolApproval.node_id === st.node_id}
+                                {/each}
+                                {#each toolApprovals.filter(prompt => prompt.node_id === st.node_id) as toolApproval (toolApproval.id)}
                                     <div class="tool-approval-prompt">
                                         <div class="tool-approval-text">
                                             <strong>{st.node_label}</strong> wants to {toolApproval.summary || toolApproval.name}
                                         </div>
                                         <div class="tool-limit-buttons">
-                                            <button class="tool-limit-btn" onclick={() => resolveToolApproval(false)}>Deny</button>
-                                            <button class="tool-limit-btn tool-limit-extend" onclick={() => resolveToolApproval(true)}>Approve</button>
+                                            <button class="tool-limit-btn" onclick={() => resolveToolApproval(false, toolApproval)}>Deny</button>
+                                            <button class="tool-limit-btn tool-limit-extend" onclick={() => resolveToolApproval(true, toolApproval)}>Approve</button>
                                         </div>
                                     </div>
-                                {/if}
+                                {/each}
                                 {#if planQuestions && planQuestions.node_id === st.node_id}
                                     <div class="plan-questions-card">
                                         <div class="plan-questions-header">📋 {planQuestions.node_label} — the agent has questions</div>
@@ -1452,30 +1541,61 @@
                                                     <button
                                                         class="plan-option-btn"
                                                         class:plan-option-recommended={q.recommended === oi}
-                                                        class:plan-option-selected={planAnswers[i] === option}
-                                                        onclick={() => { planAnswers[i] = option; submitPlanAnswers(); }}
+                                                        class:plan-option-selected={planAnswers[`${planQuestions.id}:${i}`] === option}
+                                                        onclick={() => { planAnswers[`${planQuestions.id}:${i}`] = option; submitPlanAnswers(); }}
                                                     >{option}{#if q.recommended === oi}<span class="plan-recommended-badge">recommended</span>{/if}</button>
                                                 {/each}
                                             </div>
                                             <input
                                                 class="plan-custom-input"
                                                 placeholder="Or type a custom answer..."
-                                                value={planAnswers[i] || ''}
-                                                oninput={(e) => { planAnswers[i] = e.currentTarget.value; }}
-                                                onkeydown={(e) => { if (e.key === 'Enter' && planAnswers[i]?.trim()) submitPlanAnswers(); }}
+                                                value={planAnswers[`${planQuestions.id}:${i}`] || ''}
+                                                oninput={(e) => { planAnswers[`${planQuestions.id}:${i}`] = e.currentTarget.value; }}
+                                                onkeydown={(e) => { if (e.key === 'Enter' && planAnswers[`${planQuestions.id}:${i}`]?.trim()) submitPlanAnswers(); }}
                                             />
                                         {/each}
                                         <div class="plan-submit-row">
                                             <button
                                                 class="plan-submit-btn"
-                                                disabled={!planQuestions.questions.every((_, i) => planAnswers[i]?.trim())}
+                                                disabled={!planQuestions.questions.every((_, i) => planAnswers[`${planQuestions.id}:${i}`]?.trim())}
                                                 onclick={submitPlanAnswers}
                                             >Submit answers</button>
                                         </div>
                                     </div>
                                 {/if}
+                                {@render progressBranches(st.node_id)}
                             {/if}
                         </div>
+                    {/snippet}
+                    {#snippet progressBranches(parentId)}
+                        {@const branches = parallelBranches(flowSteps, parentId)}
+                        {#if branches.length}
+                            <div class="flow-parallel-group">
+                                <div class="flow-parallel-header">⫸ {branches.length} parallel branches</div>
+                                {#each branches as branch, branchIndex (branch.id)}
+                                    {@const key = `branch:${parentId}:${branch.id}`}
+                                    <div class="flow-parallel-branch">
+                                        <button class="flow-section-header" onclick={() => { collapsedSections[key] = !collapsedSections[key]; }}>
+                                            {#if branch.status === 'done'}<span class="flow-step-check">●</span>
+                                            {:else if branch.status === 'running'}<span class="flow-step-spinner">◌</span>
+                                            {:else}<span class="flow-step-pending">○</span>{/if}
+                                            <span class="flow-step-label">Parallel group {branchIndex + 1}</span>
+                                            <span class="flow-section-toggle">{collapsedSections[key] ? '▸' : '▾'}</span>
+                                        </button>
+                                        {#if !collapsedSections[key] || branchNeedsInput(branch)}
+                                            <div class="flow-parallel-branch-content">
+                                                {#each branch.steps as child (child.node_id)}
+                                                    {@render progressNode(child)}
+                                                {/each}
+                                            </div>
+                                        {/if}
+                                    </div>
+                                {/each}
+                            </div>
+                        {/if}
+                    {/snippet}
+                    {#each flowSteps.filter(st => !st.parallel_group) as st (st.node_id)}
+                        {@render progressNode(st)}
                     {/each}
                     {#if planQuestions && !flowSteps.some(st => st.node_id === planQuestions.node_id)}
                         <div class="plan-questions-card">
@@ -1487,23 +1607,23 @@
                                         <button
                                             class="plan-option-btn"
                                             class:plan-option-recommended={q.recommended === oi}
-                                            class:plan-option-selected={planAnswers[i] === option}
-                                            onclick={() => { planAnswers[i] = option; submitPlanAnswers(); }}
+                                            class:plan-option-selected={planAnswers[`${planQuestions.id}:${i}`] === option}
+                                            onclick={() => { planAnswers[`${planQuestions.id}:${i}`] = option; submitPlanAnswers(); }}
                                         >{option}{#if q.recommended === oi}<span class="plan-recommended-badge">recommended</span>{/if}</button>
                                     {/each}
                                 </div>
                                 <input
                                     class="plan-custom-input"
                                     placeholder="Or type a custom answer..."
-                                    value={planAnswers[i] || ''}
-                                    oninput={(e) => { planAnswers[i] = e.currentTarget.value; }}
-                                    onkeydown={(e) => { if (e.key === 'Enter' && planAnswers[i]?.trim()) submitPlanAnswers(); }}
+                                    value={planAnswers[`${planQuestions.id}:${i}`] || ''}
+                                    oninput={(e) => { planAnswers[`${planQuestions.id}:${i}`] = e.currentTarget.value; }}
+                                    onkeydown={(e) => { if (e.key === 'Enter' && planAnswers[`${planQuestions.id}:${i}`]?.trim()) submitPlanAnswers(); }}
                                 />
                             {/each}
                             <div class="plan-submit-row">
                                 <button
                                     class="plan-submit-btn"
-                                    disabled={!planQuestions.questions.every((_, i) => planAnswers[i]?.trim())}
+                                    disabled={!planQuestions.questions.every((_, i) => planAnswers[`${planQuestions.id}:${i}`]?.trim())}
                                     onclick={submitPlanAnswers}
                                 >Submit answers</button>
                             </div>
@@ -1525,7 +1645,7 @@
                         <div class="flow-narration">{@html renderMarkdown(line.message)}</div>
                     {/each}
                     {#if flowComplete}
-                        <div class="flow-complete">● Flow complete</div>
+                        <div class="flow-complete">{flowOutcome === 'Flow complete' ? '●' : '⚠'} {flowOutcome}</div>
                     {/if}
                 {/if}
             </div>
@@ -1664,7 +1784,7 @@
         {/if}
         <div class="server-picker-wrap">
             <button class="repo-chip server" onclick={toggleServerPicker} title="Choose which AI server this chat talks to">
-                {activeServer ? '✦ ' + activeServer : '✦ ' + (defaultServer ? 'Default: ' + defaultServer : 'Default: not set')} <span class="chip-arrow">▾</span>
+                {activeServer ? '✦ ' + (customNames[activeServer] || activeServer) : '✦ ' + (defaultServer ? 'Default: ' + defaultServer : 'Default: not set')} <span class="chip-arrow">▾</span>
             </button>
             {#if serverPickerOpen}
                 <div class="repo-dropdown">
@@ -1673,11 +1793,20 @@
                         title={defaultServer ? 'Route to the default server set in Settings' : 'No default server set — pick one in Settings'}>
                         {defaultServer ? 'Default: ' + defaultServer : 'Default: not set'}
                     </button>
-                    {#each chatServers as server}
+                    <div class="repo-section-label">Internal</div>
+                    {#each internalServers as server}
                         <button class="repo-option" class:active={activeServer === server.name}
                             onclick={() => selectChatServer(server.name)}
-                            title={server.running ? server.name + ' is running' : server.name + ' is not running'}>
-                            {server.name}{#if !server.running} <span class="server-offline">●</span>{/if}
+                            title={server.running ? serverLabel(server) + ' is running' : serverLabel(server) + ' is not running'}>
+                            {serverLabel(server)}{#if !server.running} <span class="server-offline">●</span>{/if}
+                        </button>
+                    {/each}
+                    <div class="repo-section-label">External</div>
+                    {#each externalServers as server}
+                        <button class="repo-option" class:active={activeServer === server.name}
+                            onclick={() => selectChatServer(server.name)}
+                            title={server.running ? serverLabel(server) + ' is running' : serverLabel(server) + ' is not running'}>
+                            {serverLabel(server)}{#if !server.running} <span class="server-offline">●</span>{/if}
                         </button>
                     {/each}
                     {#if chatServers.length === 0}
@@ -2065,7 +2194,7 @@
     }
     .message.error {
         align-self: flex-start;
-        background: #2d1b1b;
+        background: color-mix(in srgb, var(--error) 12%, var(--bg-secondary));
         color: var(--error);
     }
     .role {
@@ -2247,6 +2376,27 @@
     .flow-section {
         margin: 2px 0;
     }
+
+    /* Parallel fan-out group: branches nested under their parent node. */
+    .flow-parallel-group {
+        margin: 4px 0 4px 14px;
+        padding-left: 10px;
+        border-left: 2px solid #4dd0e1;
+    }
+
+    .flow-parallel-branch-content {
+        margin-left: 18px;
+        padding-left: 10px;
+        border-left: 1px solid var(--border);
+    }
+
+    .flow-parallel-header {
+        font-size: 11px;
+        font-weight: 600;
+        color: #4dd0e1;
+        padding: 2px 0;
+    }
+
 
     .flow-section-header {
         display: flex;
@@ -2666,6 +2816,18 @@
     .repo-option.active { color: var(--accent); }
     .repo-option.empty { color: var(--text-muted); cursor: default; }
     .repo-option.create { color: var(--success, #9ece6a); border-top: 1px solid var(--border); border-radius: 0 0 4px 4px; }
+    .repo-section-label {
+        font-size: 9px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.5px;
+        color: var(--text-muted);
+        padding: 4px 8px 2px;
+        margin-top: 2px;
+    }
+    .repo-section-label:first-of-type {
+        margin-top: 0;
+    }
     .branch-row {
         display: flex;
         align-items: center;

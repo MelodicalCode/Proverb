@@ -1,15 +1,16 @@
 <script>
     import { state as app } from '$lib/stores/app.svelte.js';
 
-    let { onSettingsClick } = $props();
+    let { onSettingsClick, colorScheme = 'tokyo-night', colorSchemes = [] } = $props();
 </script>
 
 <div class="status-bar">
     <div class="status-item">
-        <span class="label">Model:</span>
-        <span class="value">{app.activeModel || 'None'}</span>
+        <span class="label">Status:</span>
+        <span class="status-dot" class:busy={app.processing} title={app.processing ? 'Processing' : 'Idle'}></span>
     </div>
     <div style="flex: 1;"></div>
+    <span class="theme-name" title="Color scheme">{colorSchemes.find(([k]) => k === colorScheme)?.[1].label ?? colorScheme}</span>
     <button class="settings-btn" onclick={onSettingsClick} title="Settings">⚙</button>
 </div>
 
@@ -30,9 +31,23 @@
     .label {
         color: var(--text-muted);
     }
-    .value {
-        color: var(--text);
-        font-weight: 500;
+    .status-dot {
+        width: 9px;
+        height: 9px;
+        border-radius: 50%;
+        background: var(--success);
+        align-self: center;
+    }
+    .status-dot.busy {
+        background: var(--warning);
+        animation: status-pulse 1s ease-in-out infinite;
+    }
+    @keyframes status-pulse {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.35; }
+    }
+    .theme-name {
+        color: var(--text-muted);
     }
     .settings-btn {
         background: transparent;

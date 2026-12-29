@@ -25,7 +25,184 @@
     let micNoise = $state(0);
     let micMonitoring = $state(false);
     let unlistenLevel = null;
+    let colorScheme = $state('tokyo-night');
+    // User opt-in for plain-text API key storage when the OS keyring is
+    // unavailable (see server/mod.rs store_api_key).
+    let allowPlaintextKeys = $state(false);
     app.toggleTerminal = () => { app.terminalOpen = !app.terminalOpen; };
+
+    // ---- Color schemes ----------------------------------------------------
+    // Each profile defines the full set of CSS custom properties the app
+    // styles consume. Applying one sets them on :root so every component
+    // (which all reference var(--…)) re-themes instantly.
+    const COLOR_SCHEMES = {
+        'tokyo-night': {
+            label: 'Tokyo Night',
+            vars: {
+                '--bg': '#1a1b26', '--bg-secondary': '#16161e', '--bg-tertiary': '#24283b',
+                '--text': '#c0caf5', '--text-muted': '#565f89', '--border': '#2a2e3f',
+                '--accent': '#7aa2f7', '--success': '#9ece6a', '--warning': '#e0af68', '--error': '#f7768e',
+                '--grid': '#22243a',
+            },
+        },
+        'tokyo-day': {
+            label: 'Tokyo Day',
+            vars: {
+                '--bg': '#e1e2e7', '--bg-secondary': '#d5d6db', '--bg-tertiary': '#c8cad1',
+                '--text': '#343b58', '--text-muted': '#7982a3', '--border': '#b4b5b9',
+                '--accent': '#34548a', '--success': '#385f0d', '--warning': '#8c5c1a', '--error': '#c6436e',
+                '--grid': '#d0d1d6',
+            },
+        },
+        'dracula': {
+            label: 'Dracula',
+            vars: {
+                '--bg': '#282a36', '--bg-secondary': '#21222c', '--bg-tertiary': '#343746',
+                '--text': '#f8f8f2', '--text-muted': '#6272a4', '--border': '#44475a',
+                '--accent': '#bd93f9', '--success': '#50fa7b', '--warning': '#f1fa8c', '--error': '#ff5555',
+                '--grid': '#313340',
+            },
+        },
+        'nord': {
+            label: 'Nord',
+            vars: {
+                '--bg': '#2e3440', '--bg-secondary': '#272c36', '--bg-tertiary': '#3b4252',
+                '--text': '#eceff4', '--text-muted': '#616e88', '--border': '#4c566a',
+                '--accent': '#88c0d0', '--success': '#a3be8c', '--warning': '#ebcb8b', '--error': '#bf616a',
+                '--grid': '#353b48',
+            },
+        },
+        'gruvbox': {
+            label: 'Gruvbox',
+            vars: {
+                '--bg': '#282828', '--bg-secondary': '#1d2021', '--bg-tertiary': '#3c3836',
+                '--text': '#ebdbb2', '--text-muted': '#a89984', '--border': '#504945',
+                '--accent': '#83a598', '--success': '#b8bb26', '--warning': '#fabd2f', '--error': '#fb4934',
+                '--grid': '#303030',
+            },
+        },
+        'monokai-pro': {
+            label: 'Monokai Pro',
+            vars: {
+                '--bg': '#2d2a2e', '--bg-secondary': '#221f22', '--bg-tertiary': '#403e41',
+                '--text': '#fcfcfa', '--text-muted': '#939293', '--border': '#575b61',
+                '--accent': '#ffd866', '--success': '#a9dc76', '--warning': '#fc9867', '--error': '#ff6188',
+                '--grid': '#363337',
+            },
+        },
+        'solarized-dark': {
+            label: 'Solarized Dark',
+            vars: {
+                '--bg': '#002b36', '--bg-secondary': '#00212b', '--bg-tertiary': '#073642',
+                '--text': '#839496', '--text-muted': '#586e75', '--border': '#204550',
+                '--accent': '#268bd2', '--success': '#859900', '--warning': '#b58900', '--error': '#dc322f',
+                '--grid': '#04323d',
+            },
+        },
+        'solarized-light': {
+            label: 'Solarized Light',
+            vars: {
+                '--bg': '#fdf6e3', '--bg-secondary': '#eee8d5', '--bg-tertiary': '#e3dcc6',
+                '--text': '#657b83', '--text-muted': '#93a1a1', '--border': '#d6cfae',
+                '--accent': '#268bd2', '--success': '#859900', '--warning': '#b58900', '--error': '#dc322f',
+                '--grid': '#f0e9d4',
+            },
+        },
+        'gray-dark': {
+            label: 'Dark',
+            vars: {
+                // Material Design gray scale: 900 surfaces, 800/700 elevation,
+                // gray-400 text, gray-600 muted, gray-700 borders.
+                '--bg': '#121212', '--bg-secondary': '#1e1e1e', '--bg-tertiary': '#2c2c2c',
+                '--text': '#e0e0e0', '--text-muted': '#9e9e9e', '--border': '#424242',
+                '--accent': '#82b1ff', '--success': '#b9f6ca', '--warning': '#ffe57f', '--error': '#ef9a9a',
+                '--grid': '#262626',
+            },
+        },
+        'light': {
+            label: 'Light',
+            vars: {
+                '--bg': '#fafafa', '--bg-secondary': '#f0f0f0', '--bg-tertiary': '#e4e4e7',
+                '--text': '#18181b', '--text-muted': '#71717a', '--border': '#d4d4d8',
+                '--accent': '#2563eb', '--success': '#16a34a', '--warning': '#d97706', '--error': '#dc2626',
+                '--grid': '#ececef',
+            },
+        },
+        // Mirrors the user's VS Code "Default High Contrast" setup: pure black
+        // surfaces, #dddddd borders everywhere, and the semantic-token palette
+        // from their settings.json (teal variables, blue parameters, yellow
+        // methods, green structs, red classes).
+        'high-contrast': {
+            label: 'High Contrast Dark',
+            vars: {
+                '--bg': '#000000', '--bg-secondary': '#000000', '--bg-tertiary': '#0f0f0f',
+                '--text': '#f0f0f0', '--text-muted': '#9fc8c7', '--border': '#dddddd',
+                '--accent': '#9fb6d6', '--success': '#7fbf8a', '--warning': '#d9dea5', '--error': '#e0a3a3',
+                // Canvas grid: muted dark gray — the grid is irrelevant for
+                // contrast, so it shouldn't compete with the #ddd borders.
+                '--grid': '#2a2a2a',
+            },
+        },
+        // Light counterpart of High Contrast: pure white surfaces, near-black
+        // borders, and darkened versions of the same semantic-token hues so
+        // every color keeps WCAG-level contrast against white.
+        'high-contrast-light': {
+            label: 'High Contrast Light',
+            vars: {
+                '--bg': '#ffffff', '--bg-secondary': '#ffffff', '--bg-tertiary': '#f0f0f0',
+                '--text': '#000000', '--text-muted': '#2e6b6a', '--border': '#1a1a1a',
+                '--accent': '#1f4e79', '--success': '#1e6b3a', '--warning': '#6b6a1e', '--error': '#a33030',
+                // Muted light gray grid — same reasoning as High Contrast Dark.
+                '--grid': '#d8d8d8',
+            },
+        },
+    };
+
+    function applyColorScheme(name) {
+        const scheme = COLOR_SCHEMES[name] || COLOR_SCHEMES['tokyo-night'];
+        const root = document.documentElement;
+        // Clear previous scheme's vars first so profiles without an override
+        // (e.g. --grid) fall back to the :root default instead of inheriting.
+        for (const prop of Object.keys(COLOR_SCHEMES['tokyo-night'].vars).concat(['--grid'])) {
+            root.style.removeProperty(prop);
+        }
+        for (const [prop, value] of Object.entries(scheme.vars)) {
+            root.style.setProperty(prop, value);
+        }
+        // Let components that hardcode color-scheme (scrollbars, form controls) adapt.
+        const lightSchemes = ['light', 'high-contrast-light', 'solarized-light', 'tokyo-day'];
+        root.style.colorScheme = lightSchemes.includes(name) ? 'light' : 'dark';
+        // Notify the terminal panel so xterm re-themes too.
+        app.colorScheme = name;
+    }
+
+    async function togglePlaintextKeys(checked) {
+        allowPlaintextKeys = checked;
+        try {
+            const current = await api.getAgentCanvasSettings();
+            await api.saveAgentCanvasSettings({
+                max_tool_calls_per_node: current.max_tool_calls_per_node,
+                context_compact_threshold: current.context_compact_threshold,
+                disabled_tools: current.disabled_tools || [],
+                color_scheme: current.color_scheme,
+                allow_plaintext_keys: checked,
+            });
+        } catch (e) { console.error('Failed to save key storage setting:', e); }
+    }
+
+    async function selectColorScheme(name) {
+        colorScheme = name;
+        applyColorScheme(name);
+        try {
+            const current = await api.getAgentCanvasSettings();
+            await api.saveAgentCanvasSettings({
+                max_tool_calls_per_node: current.max_tool_calls_per_node,
+                context_compact_threshold: current.context_compact_threshold,
+                disabled_tools: current.disabled_tools || [],
+                color_scheme: name,
+            });
+        } catch (e) { console.error('Failed to save color scheme:', e); }
+    }
 
     async function loadInputDevices() {
         try {
@@ -62,6 +239,9 @@
             contextCompact = s.context_compact_threshold;
             contextCompactDraft = String(s.context_compact_threshold);
             disabledTools = new Set(s.disabled_tools || []);
+            colorScheme = s.color_scheme || 'tokyo-night';
+            allowPlaintextKeys = !!s.allow_plaintext_keys;
+            applyColorScheme(colorScheme);
         } catch (e) { console.error('Failed to load canvas settings:', e); }
     }
 
@@ -159,6 +339,14 @@
     });
 
     onMount(async () => {
+        // Apply the saved color scheme as early as possible so the app doesn't
+        // flash the default palette before the settings modal is opened.
+        try {
+            const s = await api.getAgentCanvasSettings();
+            colorScheme = s.color_scheme || 'tokyo-night';
+            applyColorScheme(colorScheme);
+        } catch (e) { /* keep default */ }
+
         try {
             const stats = await api.getSystemStats();
             app.systemStats = stats;
@@ -178,7 +366,11 @@
 </script>
 
 <div class="app">
-    <StatusBar onSettingsClick={() => { settingsOpen = true; loadInputDevices(); loadDefaultServer(); loadAgentCanvasSettings(); loadToolDefs(); }} />
+    <StatusBar
+        onSettingsClick={() => { settingsOpen = true; loadInputDevices(); loadDefaultServer(); loadAgentCanvasSettings(); loadToolDefs(); }}
+        colorScheme={colorScheme}
+        colorSchemes={Object.entries(COLOR_SCHEMES)}
+    />
 
     <div class="main-layout">
         {#if sidebarOpen}
@@ -187,11 +379,13 @@
                 <span class="sidebar-title">Explorer</span>
                 <button class="sidebar-close" onclick={() => sidebarOpen = false} title="Collapse sidebar">✕</button>
             </div>
-            <div class="sidebar-section">
-                <ServerPanel />
-            </div>
-            <div class="sidebar-section">
-                <GitPanel />
+            <div class="sidebar-scroll">
+                <div class="sidebar-section">
+                    <ServerPanel />
+                </div>
+                <div class="sidebar-section">
+                    <GitPanel />
+                </div>
             </div>
         </div>
         {/if}
@@ -284,6 +478,52 @@
                         <option value={server.name}>{server.name}{server.running ? '' : ' (offline)'}</option>
                     {/each}
                 </select>
+            </div>
+            <div class="settings-section">
+                <label
+                    class="settings-label tip-target"
+                    onmouseenter={(e) => showTip(e, { title: 'Color Scheme', hint: 'The app-wide color profile. Applies instantly and is remembered across restarts.' })}
+                    onmouseleave={() => settingsTip = null}
+                >Color Scheme</label>
+                <select
+                    class="settings-select"
+                    value={colorScheme}
+                    onchange={(e) => selectColorScheme(e.currentTarget.value)}
+                >
+                    {#each Object.entries(COLOR_SCHEMES) as [key, scheme] (key)}
+                        <option value={key}>{scheme.label}</option>
+                    {/each}
+                </select>
+                <div class="scheme-swatches">
+                    {#each Object.entries(COLOR_SCHEMES) as [key, scheme] (key)}
+                        <button
+                            class="scheme-swatch"
+                            class:active={colorScheme === key}
+                            title={scheme.label}
+                            onclick={() => selectColorScheme(key)}
+                            style="background: {scheme.vars['--bg']}; border-color: {scheme.vars['--border']};"
+                        >
+                            <span class="swatch-dot" style="background: {scheme.vars['--accent']};"></span>
+                            <span class="swatch-dot" style="background: {scheme.vars['--success']};"></span>
+                            <span class="swatch-dot" style="background: {scheme.vars['--error']};"></span>
+                        </button>
+                    {/each}
+                </div>
+            </div>
+            <div class="settings-section">
+                <label
+                    class="settings-label tip-target"
+                    onmouseenter={(e) => showTip(e, { title: 'API Key Storage', hint: 'Custom server API keys are stored in the OS keyring (GNOME Keyring / KWallet). If no keyring is available, you can opt in to storing them as plain text in the config file instead.' })}
+                    onmouseleave={() => settingsTip = null}
+                >API Key Storage</label>
+                <label class="settings-row" style="cursor: pointer;">
+                    <input
+                        type="checkbox"
+                        checked={allowPlaintextKeys}
+                        onchange={(e) => togglePlaintextKeys(e.currentTarget.checked)}
+                    />
+                    <span style="font-size: 12px; color: var(--text);">Allow plain-text API keys when the keyring is unavailable</span>
+                </label>
             </div>
             <div class="settings-section">
                 <label class="settings-label">Chat</label>
@@ -380,13 +620,20 @@
     }
 
     .sidebar {
-        width: 280px;
+        width: 320px;
         flex-shrink: 0;
         border-right: 1px solid var(--border);
-        overflow-y: auto;
         background: var(--bg-secondary);
         display: flex;
         flex-direction: column;
+        overflow: hidden;
+    }
+    .sidebar-scroll {
+        flex: 1;
+        overflow-y: auto;
+        /* Keep the scrollbar off the right edge so it doesn't crowd the
+           dropdowns and rows inside the panel. */
+        padding-right: 6px;
     }
 
     .sidebar-header {
@@ -708,6 +955,31 @@
         margin-left: auto;
         font-size: 10px;
         color: var(--text-muted);
+    }
+    .scheme-swatches {
+        display: flex;
+        gap: 6px;
+        flex-wrap: wrap;
+        margin-top: 6px;
+    }
+    .scheme-swatch {
+        display: flex;
+        align-items: center;
+        gap: 3px;
+        padding: 5px 7px;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        cursor: pointer;
+    }
+    .scheme-swatch.active {
+        border-color: var(--accent);
+        box-shadow: 0 0 0 1px var(--accent);
+    }
+    .swatch-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        display: inline-block;
     }
     .settings-select {
         width: 100%;

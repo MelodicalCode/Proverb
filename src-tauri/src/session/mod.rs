@@ -498,7 +498,7 @@ async fn maybe_compact_history(
         });
         let client = reqwest::Client::new();
         let mut req = client
-            .post(format!("{}/v1/chat/completions", base_url.trim_end_matches('/')))
+            .post(crate::server::completions_url(base_url))
             .json(&body);
         if let Some(key) = api_key {
             req = req.header("Authorization", format!("Bearer {key}"));
@@ -580,18 +580,22 @@ pub async fn send_message(
     // verify here too so a stale UI can't fire a request at a dead server.
     crate::server::check_server_available(target.clone()).await?;
 
-    let config = match crate::server::resolve_chat_server(target.clone()).await {
-        Ok(resolved) => crate::model::ModelConfig {
-            base_url: resolved["base_url"].as_str().unwrap_or_default().to_string(),
-            model_id: resolved["model_id"].as_str().unwrap_or_default().to_string(),
-            context_window: resolved["context_window"].as_u64().unwrap_or(0) as usize,
-            api_key: resolved["api_key"].as_str().map(|s| s.to_string()),
-        },
+    let resolved = match crate::server::resolve_chat_server(target.clone()).await {
+        Ok(r) => r,
         Err(e) => {
             // Misconfigured server (no model set, etc.) — surface a clear message
             // instead of a raw error.
             return Err(format!("Cannot send via {target}: {e}"));
         }
+    };
+    // Custom endpoints are OpenAI-compatible and can report real token usage;
+    // internal servers (Basalt/Ollama) don't, so their counts stay estimated.
+    let is_custom_server = resolved["is_custom"].as_bool().unwrap_or(false);
+    let config = crate::model::ModelConfig {
+        base_url: resolved["base_url"].as_str().unwrap_or_default().to_string(),
+        model_id: resolved["model_id"].as_str().unwrap_or_default().to_string(),
+        context_window: resolved["context_window"].as_u64().unwrap_or(0) as usize,
+        api_key: resolved["api_key"].as_str().map(|s| s.to_string()),
     };
 
     // Register a cancellation flag so the Stop button can abort this stream.
@@ -647,12 +651,17 @@ pub async fn send_message(
     messages_with_system.extend(history);
 
     let client = reqwest::Client::new();
-    let url = format!("{}/v1/chat/completions", config.base_url.trim_end_matches('/'));
-    let body = serde_json::json!({
+    let url = crate::server::completions_url(&config.base_url);
+    let mut body = serde_json::json!({
         "model": config.model_id,
         "messages": messages_with_system,
         "stream": true,
     });
+    if is_custom_server {
+        // OpenRouter-style endpoints: request real usage counts on the final
+        // stream chunk. Servers that don't understand the field ignore it.
+        body["stream_options"] = serde_json::json!({ "include_usage": true });
+    }
 
     let mut req = client.post(&url).json(&body);
     if let Some(key) = config.api_key.as_deref().filter(|k| !k.is_empty()) {
@@ -680,6 +689,9 @@ pub async fn send_message(
     let mut buffer = String::new();
     let start = std::time::Instant::now();
     let mut last_stats_emit = std::time::Instant::now();
+    // Real token usage from the server, when it reports it (custom endpoints
+    // with stream_options.include_usage). None = fall back to estimation.
+    let mut reported_usage: Option<(u64, u64)> = None;
 
     while let Some(chunk) = stream.next().await {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -703,6 +715,15 @@ pub async fn send_message(
                 break;
             }
             let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) else { continue };
+            // Usage frame: final chunk with empty choices carrying token counts.
+            if let Some(usage) = parsed.get("usage").filter(|u| !u.is_null()) {
+                if let (Some(p), Some(c)) = (
+                    usage["prompt_tokens"].as_u64(),
+                    usage["completion_tokens"].as_u64(),
+                ) {
+                    reported_usage = Some((p, c));
+                }
+            }
             if let Some(delta) = parsed["choices"][0]["delta"]["content"].as_str() {
                 if !delta.is_empty() {
                     full_response.push_str(delta);
@@ -714,20 +735,26 @@ pub async fn send_message(
             }
         }
 
-        // Emit live stats (tokens/sec) at most every 250ms
+        // Live stats: prefer server-reported usage when it arrives mid-stream,
+        // otherwise estimate from the streamed text.
         if last_stats_emit.elapsed().as_millis() >= 250 {
             last_stats_emit = std::time::Instant::now();
             let elapsed = start.elapsed().as_secs_f64().max(0.001);
-            let tokens = estimate_tokens(&full_response);
+            let (tokens, estimated) = match reported_usage {
+                Some((_, completion)) => (completion, false),
+                None => (estimate_tokens(&full_response) as u64, true),
+            };
             let _ = app.emit(
                 &format!("chat://stats/{session_id}"),
                 serde_json::json!({
                     "tokens": tokens,
                     "tokens_per_sec": (tokens as f64 / elapsed),
                     "elapsed_secs": elapsed,
+                    "estimated": estimated,
                 }),
             );
         }
+
     }
 
     crate::flow_runner::clear_chat_cancel_flag(&session_id);
@@ -738,13 +765,18 @@ pub async fn send_message(
         store_message(&db, &session_id, "assistant", &full_response)?;
     }
     let elapsed = start.elapsed().as_secs_f64().max(0.001);
-    let tokens = estimate_tokens(&full_response);
+    // Prefer the server's real usage counts; estimate only when unavailable.
+    let (tokens, estimated) = match reported_usage {
+        Some((_, completion)) => (completion as usize, false),
+        None => (estimate_tokens(&full_response), true),
+    };
     let _ = app.emit(
         &format!("chat://done/{session_id}"),
         serde_json::json!({
             "tokens": tokens,
             "tokens_per_sec": (tokens as f64 / elapsed),
             "elapsed_secs": elapsed,
+            "estimated": estimated,
         }),
     );
 

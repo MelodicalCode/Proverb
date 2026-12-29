@@ -8,6 +8,7 @@
     let pollTimer = null;
     let expanded = $state({});
     let collapsed = $state(false);
+    let sectionCollapsed = $state({ internal: false, external: false });
     let modelDetails = $state({});
     let serverLogs = $state({});
     let logTimers = {};
@@ -31,11 +32,15 @@
     let basaltActiveConfig = $state(''); // active Basalt config filename
     let basaltConfigModels = $state([]); // [{ config_file, model, alias }] for per-model assignment
     let basaltSwitching = $state(false);
-    let customModal = $state(null); // { url, apiKey, model } or null
+    let customModal = $state(null); // { id, name, url, apiKey, model } or null (id null = adding new)
     let customSaving = $state(false);
     let customFetchStatus = $state('');
     let customFetching = $state(false);
-    let customHasApiKey = $state(false);
+    let renamingId = $state(null); // id of the custom server being renamed inline
+    let renameValue = $state('');
+    const INTERNAL_SERVERS = ['Basalt', 'Ollama', 'Whisper'];
+    // Custom servers are user-defined; their ids are UUIDs, not in this list.
+    const isCustomServer = (name) => !INTERNAL_SERVERS.includes(name);
     let colWidths = $state([28, 8, 10, 10, 10, 10, 12]);
     let draggingCol = $state(null);
     let dragStartX = 0;
@@ -156,17 +161,19 @@
     }
 
     async function loadModelDetails(name, url) {
-        // Custom server: backend proxy handles the API key header
-        if (name === 'Custom') {
-            if (!url) {
+        // Custom server: show the model the user configured, not whatever the
+        // endpoint lists first (e.g. OpenRouter returns hundreds of models).
+        if (isCustomServer(name)) {
+            const cfg = customConfigs[name];
+            if (!cfg?.url) {
                 modelDetails[name] = { model: 'unconfigured', ctx: '' };
                 return;
             }
-            try {
-                modelDetails[name] = await api.probeServerModels(url);
-            } catch {
-                modelDetails[name] = { model: 'unavailable', ctx: '' };
+            if (!cfg.model) {
+                modelDetails[name] = { model: 'no model set', ctx: '' };
+                return;
             }
+            modelDetails[name] = { model: cfg.model, ctx: '' };
             return;
         }
         try {
@@ -292,19 +299,58 @@
         downloading = false;
     }
 
-    async function openCustomModal() {
-        try {
-            const cfg = await api.getCustomServerConfig();
-            customModal = {
-                url: cfg.url || '',
-                apiKey: cfg.apiKey || '',
-                model: cfg.model || '',
-            };
-            customHasApiKey = Boolean(cfg.apiKey);
-        } catch (e) {
-            alert('Failed to load custom server config: ' + e);
-            customModal = { url: '', apiKey: '', model: '' };
+    // Open the custom-server modal. Pass an existing server to edit it, or
+    // nothing to add a new one.
+    // Pre-built provider presets: picking one auto-fills the URL and name.
+    const PROVIDER_PRESETS = [
+        { name: 'OpenRouter', url: 'https://openrouter.ai/api/v1' },
+        { name: 'OpenAI', url: 'https://api.openai.com/v1' },
+        { name: 'Anthropic', url: 'https://api.anthropic.com/v1' },
+        { name: 'Google Gemini', url: 'https://generativelanguage.googleapis.com/v1beta' },
+        { name: 'Azure OpenAI', url: '' }, // account-specific endpoint
+        { name: 'xAI (Grok)', url: 'https://api.x.ai/v1' },
+        { name: 'Groq', url: 'https://api.groq.com/openai/v1' },
+        { name: 'Mistral', url: 'https://api.mistral.ai/v1' },
+        { name: 'DeepSeek', url: 'https://api.deepseek.com/v1' },
+        { name: 'Custom URL', url: '' },
+    ];
+    let presetSelected = $state('');
+    let customModalModels = $state([]); // model ids fetched for the add/edit modal
+
+    async function openCustomModal(server = null) {
+        if (server) {
+            try {
+                const all = await api.getCustomServerConfig();
+                const cfg = all.find(c => c.id === server.name);
+                // The API key never comes back from the backend (it lives in
+                // the OS keyring); the field starts empty and a placeholder
+                // shows when a key is already stored.
+                customModal = {
+                    id: server.name,
+                    name: cfg?.name || server.name,
+                    url: cfg?.url || server.url || '',
+                    apiKey: '',
+                    model: cfg?.model || '',
+                };
+            } catch (e) {
+                alert('Failed to load custom server config: ' + e);
+                customModal = { id: server.name, name: server.name, url: server.url || '', apiKey: '', model: '' };
+            }
+            presetSelected = '';
+        } else {
+            customModal = { id: null, name: '', url: '', apiKey: '', model: '' };
+            presetSelected = '';
         }
+        customModalModels = [];
+        customFetchStatus = '';
+    }
+
+    function applyPreset(presetName) {
+        presetSelected = presetName;
+        const preset = PROVIDER_PRESETS.find(p => p.name === presetName);
+        if (!preset || !customModal) return;
+        customModal.url = preset.url;
+        if (!customModal.name.trim()) customModal.name = preset.name;
         customFetchStatus = '';
     }
 
@@ -320,14 +366,21 @@
         }
         customFetching = true;
         customFetchStatus = '';
+        customModalModels = [];
         try {
-            const models = await api.listServerModels('Custom');
-            if (models.length) {
-                customModal.model = models[0];
-                customFetchStatus = `Found ${models.length} model${models.length > 1 ? 's' : ''} — selected ${models[0]}`;
-            } else {
-                customFetchStatus = 'No models returned by the endpoint';
-            }
+            // Fetch the full model list via the backend proxy (avoids CORS).
+            // When editing an existing server with no typed key, pass the
+            // server id so the backend uses the stored keyring key.
+            const models = await api.listCustomServerModels(
+                customModal.url.trim(),
+                customModal.apiKey.trim() || null,
+                customModal.id || null,
+            );
+            // Sort alphabetically (case-insensitive) for easy scanning.
+            customModalModels = [...models].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+            // Auto-select the first model; the user can pick another from the list.
+            customModal.model = models[0];
+            customFetchStatus = `Found ${models.length} model${models.length > 1 ? 's' : ''} — pick one below or keep ${models[0]}`;
         } catch (e) {
             customFetchStatus = 'Fetch failed: ' + e;
         }
@@ -340,38 +393,75 @@
             customFetchStatus = 'URL is required';
             return;
         }
+        if (!customModal.name.trim()) {
+            customFetchStatus = 'Name is required';
+            return;
+        }
         customSaving = true;
+        const savedId = customModal.id;
         try {
-            await api.saveCustomServerConfig({
-                url: customModal.url.trim(),
-                apiKey: customModal.apiKey.trim() || null,
-                model: customModal.model.trim() || null,
-            });
-            customHasApiKey = Boolean(customModal.apiKey.trim());
+            if (savedId) {
+                // Empty API key field means "keep the existing key" — send null
+                // so the backend leaves it untouched. Only a typed key rotates it.
+                const keyInput = customModal.apiKey.trim();
+                await api.updateCustomServer(
+                    savedId,
+                    customModal.name.trim(),
+                    customModal.url.trim(),
+                    keyInput ? keyInput : null,
+                    customModal.model.trim() || null,
+                );
+            } else {
+                await api.addCustomServer({
+                    name: customModal.name.trim(),
+                    url: customModal.url.trim(),
+                    apiKey: customModal.apiKey.trim() || null,
+                    model: customModal.model.trim() || null,
+                });
+            }
             closeCustomModal();
             await refresh();
-            loadModels('Custom');
+            // Drop cached details so the card re-reads the saved config.
+            if (savedId) delete modelDetails[savedId];
         } catch (e) {
             customFetchStatus = 'Save failed: ' + e;
         }
         customSaving = false;
     }
 
-    async function activateCustomServer() {
-        const server = app.servers.find(s => s.name === 'Custom');
-        if (!server || !server.url) return;
+    async function deleteCustomServer(id) {
+        const server = app.servers.find(s => s.name === id);
+        const name = server?.name || 'this server';
+        if (!confirm(`Remove "${name}"? This cannot be undone.`)) return;
         try {
-            const cfg = await api.getCustomServerConfig();
-            if (!cfg.model) {
-                alert('Set a model name in the Custom server config first.');
-                return;
-            }
-            await api.setActiveModel(cfg.url, cfg.model, null, cfg.apiKey || null);
-            app.activeModel = cfg.model;
+            await api.removeCustomServer(id);
+            await refresh();
         } catch (e) {
-            alert('Failed to activate custom server: ' + e);
+            alert('Failed to remove custom server: ' + e);
         }
     }
+
+    function startRename(server) {
+        renamingId = server.name;
+        renameValue = customConfigs[server.name]?.name || server.name;
+    }
+
+    async function commitRename() {
+        if (!renamingId) return;
+        const id = renamingId;
+        const name = renameValue.trim();
+        renamingId = null;
+        // Skip when the name is empty or unchanged — no point calling the backend.
+        const current = customConfigs[id]?.name;
+        if (!name || name === current) return;
+        try {
+            await api.updateCustomServer(id, name, null, null, null);
+            await refresh();
+        } catch (e) {
+            alert('Rename failed: ' + e);
+        }
+    }
+
 
     async function openConfigModal(name) {
         configLoading = true;
@@ -478,10 +568,25 @@
         }
     });
 
+    // Custom server configs keyed by id — used to show display names and
+    // whether an API key is set (the server list only carries the id).
+    let customConfigs = $state({});
+
+    async function refreshCustomConfigs() {
+        try {
+            const all = await api.getCustomServerConfig();
+            // Normalize the backend's snake_case fields to camelCase.
+            customConfigs = Object.fromEntries(all.map(c => [c.id, {
+                id: c.id, name: c.name, url: c.url, model: c.model, hasApiKey: c.has_api_key,
+            }]));
+        } catch (e) { /* ignore */ }
+    }
+
     async function refresh() {
         try {
             app.servers = await api.listServers();
         } catch (e) { /* ignore */ }
+        refreshCustomConfigs();
     }
 
     let unlistenProgress = null;
@@ -507,16 +612,6 @@
     async function toggleServer(name) {
         const server = app.servers.find(s => s.name === name);
         if (!server) return;
-
-        // Custom server is remote: no start/stop, just configure or activate
-        if (name === 'Custom') {
-            if (server.running) {
-                await activateCustomServer();
-            } else {
-                await openCustomModal();
-            }
-            return;
-        }
 
         starting[name] = true;
         app.serverStarting[name] = true;
@@ -559,7 +654,11 @@
         <span class="panel-arrow">{collapsed ? '▸' : '▾'}</span>
     </div>
     {#if !collapsed}
-    {#each app.servers as server}
+    <div class="server-section-label" onclick={() => { sectionCollapsed.internal = !sectionCollapsed.internal; }}>
+        Internal <span class="panel-arrow">{sectionCollapsed.internal ? '▸' : '▾'}</span>
+    </div>
+    {#if !sectionCollapsed.internal}
+    {#each app.servers.filter(s => INTERNAL_SERVERS.includes(s.name)) as server}
         <div class="server-card">
             <div class="server-item" onclick={() => toggleExpand(server.name, server.url)}>
                 <div class="server-info">
@@ -577,38 +676,21 @@
                     </span>
                 </div>
                 <div class="server-actions">
-                    {#if server.name === 'Custom'}
-                        <button
-                            class="swap-btn"
-                            title="Configure custom server"
-                            onclick={(e) => { e.stopPropagation(); openCustomModal(); }}
-                        >
-                            ⚙
-                        </button>
-                        <button
-                            onclick={(e) => { e.stopPropagation(); toggleServer(server.name); }}
-                            disabled={starting[server.name]}
-                            class={server.running ? 'stop' : 'start'}
-                        >
-                            {server.running ? 'Use' : 'Configure'}
-                        </button>
-                    {:else}
-                        <button
-                            class="swap-btn"
-                            title="Switch model"
-                            disabled={switching[server.name]}
-                            onclick={(e) => { e.stopPropagation(); openModelModal(server.name); }}
-                        >
-                            ⇄
-                        </button>
-                        <button
-                            onclick={(e) => { e.stopPropagation(); toggleServer(server.name); }}
-                            disabled={starting[server.name]}
-                            class={server.running ? 'stop' : 'start'}
-                        >
-                            {starting[server.name] ? '...' : server.running ? 'Stop' : 'Start'}
-                        </button>
-                    {/if}
+                    <button
+                        class="swap-btn"
+                        title="Switch model"
+                        disabled={switching[server.name]}
+                        onclick={(e) => { e.stopPropagation(); openModelModal(server.name); }}
+                    >
+                        ⇄
+                    </button>
+                    <button
+                        onclick={(e) => { e.stopPropagation(); toggleServer(server.name); }}
+                        disabled={starting[server.name]}
+                        class={server.running ? 'stop' : 'start'}
+                    >
+                        {starting[server.name] ? '...' : server.running ? 'Stop' : 'Start'}
+                    </button>
                 </div>
             </div>
             {#if loading[server.name]}
@@ -645,12 +727,7 @@
                             <span class="detail-value">{server.pid}</span>
                         </div>
                     {/if}
-                    {#if server.name === 'Custom'}
-                        <div class="detail-row">
-                            <span class="detail-label">API key</span>
-                            <span class="detail-value">{customHasApiKey ? 'Set (hidden)' : 'None'}</span>
-                        </div>
-                    {:else if serverLogs[server.name] !== undefined}
+                    {#if serverLogs[server.name] !== undefined}
                         <div class="server-terminal" bind:this={logEl} onscroll={onLogScroll}>
                             <pre>{serverLogs[server.name] || 'Restart the server from Proverb to enable live log output.'}</pre>
                         </div>
@@ -659,6 +736,89 @@
             {/if}
         </div>
     {/each}
+    {/if}
+    <div class="server-section-label" onclick={() => { sectionCollapsed.external = !sectionCollapsed.external; }}>
+        External <span class="panel-arrow">{sectionCollapsed.external ? '▸' : '▾'}</span>
+    </div>
+    {#if !sectionCollapsed.external}
+    {#each app.servers.filter(s => isCustomServer(s.name)) as server}
+        <div class="server-card">
+            <div class="server-item" onclick={() => toggleExpand(server.name, server.url)}>
+                <div class="server-info">
+                    {#if renamingId === server.name}
+                        <span class="server-name">
+                            <input
+                                class="rename-input"
+                                bind:value={renameValue}
+                                onclick={(e) => e.stopPropagation()}
+                                onkeydown={(e) => {
+                                    if (e.key === 'Enter') { e.currentTarget.blur(); commitRename(); }
+                                    if (e.key === 'Escape') { renamingId = null; e.currentTarget.blur(); }
+                                }}
+                                onblur={commitRename}
+                                autofocus
+                            />
+                        </span>
+                    {:else}
+                        <span
+                            class="server-name"
+                            title="Double-click to rename"
+                            ondblclick={(e) => { e.stopPropagation(); startRename(server); }}
+                        >
+                            {customConfigs[server.name]?.name || server.name}
+                        </span>
+                    {/if}
+                    <span class="server-status {loading[server.name] ? 'starting' : server.running ? 'running' : 'stopped'}">
+                        {loading[server.name] ? '◐ Starting' : server.running ? '● ' + server.status_message : '○ ' + (server.status_message || 'Stopped')}
+                    </span>
+                </div>
+                <div class="server-actions">
+                    <button
+                        class="swap-btn"
+                        title="Configure custom server"
+                        onclick={(e) => { e.stopPropagation(); openCustomModal(server); }}
+                    >
+                        ⚙
+                    </button>
+                    <button
+                        class="swap-btn delete-btn"
+                        title="Remove this server"
+                        onclick={(e) => { e.stopPropagation(); deleteCustomServer(server.name); }}
+                    >
+                        ✕
+                    </button>
+                </div>
+            </div>
+            {#if loading[server.name]}
+                <div class="loading-bar">
+                    <div class="loading-fill"></div>
+                    <span class="loading-text">Starting {server.name}...</span>
+                </div>
+            {/if}
+            {#if expanded[server.name]}
+                <div class="server-details">
+                    <div class="detail-row">
+                        <span class="detail-label">URL</span>
+                        <span class="detail-value">{server.url}</span>
+                    </div>
+                    <div class="detail-row">
+                        <span class="detail-label">Model</span>
+                        <span class="detail-value">{modelDetails[server.name]?.model ?? 'loading...'}</span>
+                    </div>
+                    {#if modelDetails[server.name]?.ctx}
+                        <div class="detail-row">
+                            <span class="detail-label">Context</span>
+                            <span class="detail-value">{modelDetails[server.name].ctx} tokens</span>
+                        </div>
+                    {/if}
+                </div>
+            {/if}
+        </div>
+    {/each}
+    <button class="add-server-btn" onclick={() => openCustomModal(null)}>
+        + Add custom server
+    </button>
+    {/if}
     {#if app.servers.length === 0}
         <p class="empty">No servers configured</p>
     {/if}
@@ -800,7 +960,9 @@
                 <div class="download-status">{downloadStatus}</div>
             {/if}
             <div class="modal-actions">
-                <button class="modal-add" title="Download new model" onclick={() => { downloading = !downloading; if (downloading && !downloadCatalog.length) loadCatalog(modelModal.name); }}>+</button>
+                {#if !isCustomServer(modelModal.name)}
+                    <button class="modal-add" title="Download new model" onclick={() => { downloading = !downloading; if (downloading && !downloadCatalog.length) loadCatalog(modelModal.name); }}>+</button>
+                {/if}
                 <div class="modal-actions-right">
                     {#if modelModal.name === 'Basalt'}
                         <button class="modal-config" onclick={() => openConfigModal(modelModal.name)}>Config</button>
@@ -816,15 +978,40 @@
 {#if customModal}
     <div class="modal-overlay" onclick={closeCustomModal} role="presentation">
         <div class="modal config-modal" onclick={(e) => e.stopPropagation()} role="dialog" aria-label="Custom server config">
-            <h4>Custom server</h4>
+            <h4>{customModal.id ? 'Edit custom server' : 'Add custom server'}</h4>
             <div class="config-form">
+                {#if !customModal.id}
+                    <div class="config-row" title="Pick a provider to auto-fill its API URL">
+                        <label>Provider</label>
+                        <select
+                            class="preset-select"
+                            value={presetSelected}
+                            onchange={(e) => applyPreset(e.currentTarget.value)}
+                        >
+                            <option value="">Choose a provider…</option>
+                            {#each PROVIDER_PRESETS as preset (preset.name)}
+                                <option value={preset.name}>{preset.name}</option>
+                            {/each}
+                        </select>
+                    </div>
+                {/if}
+                <div class="config-row" title="Display name for this server">
+                    <label>Name</label>
+                    <input type="text" placeholder="e.g. My vLLM" bind:value={customModal.name} />
+                </div>
                 <div class="config-row" title="Base URL of an OpenAI-compatible server, e.g. http://host:port">
                     <label>URL</label>
                     <input type="text" placeholder="http://host:port" bind:value={customModal.url} />
                 </div>
                 <div class="config-row" title="Optional API key, sent as Authorization: Bearer header">
                     <label>API key</label>
-                    <input type="password" placeholder="Optional" bind:value={customModal.apiKey} />
+                    <input
+                        type="password"
+                        placeholder={customModal.id && customConfigs[customModal.id]?.hasApiKey
+                            ? '•••••••• (set — leave blank to keep)'
+                            : 'Optional'}
+                        bind:value={customModal.apiKey}
+                    />
                 </div>
                 <div class="config-row" title="Model name to use for chat completions">
                     <label>Model</label>
@@ -836,6 +1023,23 @@
                         {customFetching ? 'Fetching...' : 'Fetch models from URL'}
                     </button>
                 </div>
+                {#if customModalModels.length > 0}
+                    <div class="config-row" title="Pick a model from the fetched list — it fills the Model field">
+                        <label>Pick</label>
+                        <select
+                            class="preset-select"
+                            value={customModal.model}
+                            onchange={(e) => { customModal.model = e.currentTarget.value; }}
+                        >
+                            {#if !customModalModels.includes(customModal.model)}
+                                <option value={customModal.model}>{customModal.model || '(type a model name)'}</option>
+                            {/if}
+                            {#each customModalModels as m (m)}
+                                <option value={m}>{m}</option>
+                            {/each}
+                        </select>
+                    </div>
+                {/if}
                 {#if customFetchStatus}
                     <div class="download-status">{customFetchStatus}</div>
                 {/if}
@@ -957,6 +1161,23 @@
     .panel-header:hover h3 { color: var(--text); }
     .panel-header h3 { margin: 0; }
     .panel-arrow { color: var(--text-muted); font-size: 12px; }
+    .server-section-label {
+        font-size: 9px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.5px;
+        color: var(--text-muted);
+        padding: 6px 0 4px;
+        cursor: pointer;
+        user-select: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        margin-top: 4px;
+    }
+    .server-section-label:first-of-type {
+        margin-top: 0;
+    }
     .server-card {
         margin-bottom: 8px;
     }
@@ -1045,6 +1266,36 @@
     .swap-btn:hover:not(:disabled) {
         color: var(--text);
         border-color: var(--accent);
+    }
+    .delete-btn:hover:not(:disabled) {
+        color: var(--danger, #e5534b);
+        border-color: var(--danger, #e5534b);
+    }
+    .add-server-btn {
+        width: 100%;
+        margin: 4px 0 8px;
+        padding: 6px;
+        background: transparent;
+        color: var(--text-muted);
+        border: 1px dashed var(--border);
+        border-radius: 6px;
+        font-size: 12px;
+        cursor: pointer;
+    }
+    .add-server-btn:hover {
+        color: var(--text);
+        border-color: var(--accent);
+    }
+    .rename-input {
+        width: 100%;
+        font: inherit;
+        font-weight: 600;
+        font-size: 13px;
+        color: var(--text);
+        background: var(--bg-secondary);
+        border: 1px solid var(--accent);
+        border-radius: 4px;
+        padding: 2px 6px;
     }
     .modal-overlay {
         position: fixed;
@@ -1403,6 +1654,12 @@
         background: var(--bg-secondary);
         color: var(--text);
     }
+    /* Provider/model pickers can hold long names — let them stretch. */
+    .config-row select.preset-select {
+        width: 100%;
+        max-width: 260px;
+        text-overflow: ellipsis;
+    }
     .config-row select:focus,
     .config-row input:focus {
         outline: none;
@@ -1417,7 +1674,7 @@
         margin-top: 8px;
         max-height: 200px;
         overflow-y: auto;
-        background: #0d1117;
+        background: var(--bg-secondary);
         border: 1px solid var(--border);
         border-radius: 6px;
         padding: 8px;
@@ -1427,7 +1684,7 @@
         font-family: 'JetBrains Mono', 'Fira Code', monospace;
         font-size: 11px;
         line-height: 1.4;
-        color: #c9d1d9;
+        color: var(--text);
         white-space: pre-wrap;
         word-break: break-all;
     }

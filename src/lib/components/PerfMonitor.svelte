@@ -48,6 +48,9 @@
             const readMb = (stats.disk_read_bytes ?? 0) / (1024 * 1024);
             const writeMb = (stats.disk_write_bytes ?? 0) / (1024 * 1024);
             diskIoHistory = push(diskIoHistory, Math.min(100, readMb + writeMb));
+            // TPS: the most recently updated chat's current throughput.
+            const latest = app.chatTps.length ? app.chatTps.reduce((a, b) => (a.updatedAt > b.updatedAt ? a : b)) : null;
+            tpsHistory = push(tpsHistory, latest?.tokensPerSec ?? 0);
         } catch (e) { /* ignore poll errors */ }
     }
 
@@ -68,6 +71,21 @@
     });
 
     onDestroy(stopPolling);
+
+    // Tokens/sec card: sample each chat's latest throughput on the same 1s
+    // poll so the line graph scrolls like the others.
+    let tpsHistory = $state([]);
+    let tpsTotalTokens = $derived(app.chatTps.reduce((sum, t) => sum + t.tokens, 0));
+    let tpsAvgResponse = $derived.by(() => {
+        if (!app.chatTps.length) return '--';
+        const avg = app.chatTps.reduce((sum, t) => sum + t.elapsedSecs, 0) / app.chatTps.length;
+        return avg.toFixed(1) + 's avg';
+    });
+    let tpsSubtitle = $derived(
+        app.chatTps.length
+            ? app.chatTps.map(t => t.title + ' ' + (t.tokensPerSec?.toFixed(1) ?? '?')).join(' · ')
+            : 'No responses yet'
+    );
 
     let diskReadText = $derived(app.systemStats ? formatBytes(app.systemStats.disk_read_bytes ?? 0) + '/s' : '--');
     let diskWriteText = $derived(app.systemStats ? formatBytes(app.systemStats.disk_write_bytes ?? 0) + '/s' : '--');
@@ -93,6 +111,7 @@
                 <Graph title="GPU" value={gpuVramPercent} value2={gpuUtilPercent} subtitle={(app.systemStats?.gpu_name ?? '') + (app.systemStats?.gpu_vram_total ? ' · ' + formatBytes(app.systemStats.gpu_vram_used) + ' / ' + formatBytes(app.systemStats.gpu_vram_total) : '')} data={gpuHistory} color="var(--error)" data2={gpuUtilHistory} color2="var(--warning)" label2="Util" />
             {/if}
             <Graph title="Disk I/O" value="" subtitle={'R ' + diskReadText + ' · W ' + diskWriteText} data={diskIoHistory} color="var(--warning)" />
+            <Graph title="Tokens | Tokens/sec" value={tpsTotalTokens ? tpsTotalTokens.toLocaleString() : '0'} value2={app.chatTps.length ? (app.chatTps.reduce((a, b) => (a.updatedAt > b.updatedAt ? a : b)).tokensPerSec?.toFixed(1) ?? '0') : '0'} subtitle={tpsSubtitle} data={tpsHistory} color="var(--accent)" label2={'Total tokens · ' + tpsAvgResponse} />
     </div>
 </aside>
 

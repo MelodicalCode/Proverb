@@ -121,37 +121,202 @@ fn known_servers() -> Vec<(&'static str, &'static str, Vec<&'static str>)> {
         ("Basalt", "http://127.0.0.1:8080", vec![]),
         ("Ollama", "http://127.0.0.1:11434", vec![]),
         ("Whisper", "http://127.0.0.1:8178", vec![]),
-        ("Custom", "http://127.0.0.1:0", vec![]),
     ]
 }
 
-/// Persisted config for the "Custom" remote OpenAI-compatible server.
+/// Persisted config for one user-defined remote OpenAI-compatible server.
+/// Users can add unlimited of these; each gets a unique id and a display name.
+/// API keys are NOT stored here — they live in the OS keyring (or, when the
+/// user accepts the risk, in the JSON as a fallback). See the keyring module
+/// below.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CustomServerConfig {
-    pub url: String,
+    // Optional on input: the backend generates it when adding a new server.
     #[serde(default)]
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    /// Fallback plaintext key, only present when the keyring is unavailable
+    /// and the user explicitly accepted plain-text storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
 }
 
-fn custom_config_path() -> Option<std::path::PathBuf> {
-    dirs::data_dir().map(|d| d.join("proverb").join("custom_server.json"))
+/// What the frontend sees for one custom server: the JSON fields plus whether
+/// an API key exists (in the keyring or as the plaintext fallback). The key
+/// itself is never sent to the frontend.
+#[derive(Debug, Clone, Serialize)]
+pub struct CustomServerView {
+    pub id: String,
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub has_api_key: bool,
 }
 
-fn load_custom_config() -> Option<CustomServerConfig> {
-    let path = custom_config_path()?;
-    let content = std::fs::read_to_string(path).ok()?;
-    serde_json::from_str(&content).ok()
+impl From<&CustomServerConfig> for CustomServerView {
+    fn from(c: &CustomServerConfig) -> Self {
+        Self {
+            id: c.id.clone(),
+            name: c.name.clone(),
+            url: c.url.clone(),
+            model: c.model.clone(),
+            has_api_key: load_api_key(&c.id).is_some(),
+        }
+    }
 }
 
-fn save_custom_config(config: &CustomServerConfig) -> Result<(), String> {
-    let path = custom_config_path().ok_or("No data dir")?;
+// ---------------------------------------------------------------------------
+// API key storage: OS keyring with an opt-in plaintext fallback.
+// ---------------------------------------------------------------------------
+
+/// Service name for all proverb keyring entries.
+const KEYRING_SERVICE: &str = "proverb";
+
+/// Whether the OS keyring is usable on this machine. Checked once per call;
+/// a failure here (no daemon, locked keyring) routes to the plaintext path.
+fn keyring_available() -> bool {
+    keyring::Entry::new(KEYRING_SERVICE, "__probe__").is_ok()
+}
+
+/// Store an API key for a custom server. Prefers the OS keyring; when the
+/// keyring is unavailable, falls back to plaintext JSON only if the user has
+/// accepted the risk (`allow_plaintext_keys` in settings).
+fn store_api_key(id: &str, key: &str) -> Result<(), String> {
+    if keyring_available() {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, id).map_err(|e| e.to_string())?;
+        entry.set_password(key).map_err(|e| format!("Keyring write failed: {e}"))?;
+        return Ok(());
+    }
+    if load_settings().allow_plaintext_keys {
+        // Plaintext fallback: write the key into the JSON entry directly.
+        let mut all = load_custom_servers();
+        if let Some(entry) = all.iter_mut().find(|s| s.id == id) {
+            entry.api_key = Some(key.to_string());
+            return save_custom_servers(&all);
+        }
+        return Err(format!("Unknown custom server: {id}"));
+    }
+    Err(
+        "The OS keyring is unavailable on this system. Enable plain-text key \
+         storage in Settings to save API keys without it."
+            .to_string(),
+    )
+}
+
+/// Read an API key for a custom server: keyring first, then the plaintext
+/// fallback field. Returns None when no key is stored anywhere.
+fn load_api_key(id: &str) -> Option<String> {
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, id) {
+        if let Ok(key) = entry.get_password() {
+            if !key.trim().is_empty() {
+                return Some(key);
+            }
+        }
+    }
+    find_custom_server(id).and_then(|c| c.api_key).filter(|k| !k.trim().is_empty())
+}
+
+/// Remove a stored API key (keyring entry and/or plaintext fallback).
+fn delete_api_key(id: &str) {
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, id) {
+        let _ = entry.delete_credential();
+    }
+    let mut all = load_custom_servers();
+    if let Some(entry) = all.iter_mut().find(|s| s.id == id) {
+        if entry.api_key.take().is_some() {
+            let _ = save_custom_servers(&all);
+        }
+    }
+}
+
+/// One-time migration: move any plaintext keys left in custom_servers.json
+/// into the keyring (when available) and strip them from the file.
+fn migrate_plaintext_keys() {
+    if !keyring_available() {
+        return; // nothing to migrate into; plaintext stays as-is
+    }
+    let Some(path) = custom_servers_path() else { return };
+    let Ok(content) = std::fs::read_to_string(&path) else { return };
+    let Ok(mut servers) = serde_json::from_str::<Vec<serde_json::Value>>(&content) else { return };
+    let mut moved = false;
+    for server in servers.iter_mut() {
+        if let Some(key) = server.get("api_key").and_then(|k| k.as_str()).filter(|k| !k.trim().is_empty()) {
+            if let Some(id) = server.get("id").and_then(|i| i.as_str()) {
+                if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, id) {
+                    if entry.set_password(key).is_ok() {
+                        moved = true;
+                    }
+                }
+            }
+            if let Some(obj) = server.as_object_mut() {
+                obj.remove("api_key");
+            }
+        }
+    }
+    if moved {
+        if let Ok(json) = serde_json::to_string_pretty(&servers) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+}
+
+fn custom_servers_path() -> Option<std::path::PathBuf> {
+    dirs::data_dir().map(|d| d.join("proverb").join("custom_servers.json"))
+}
+
+/// Load all user-defined custom servers. Returns an empty vec when the file
+/// is missing or unreadable (first run, or a fresh install).
+fn load_custom_servers() -> Vec<CustomServerConfig> {
+    migrate_legacy_custom_server();
+    migrate_plaintext_keys();
+    let Some(path) = custom_servers_path() else { return vec![] };
+    let Ok(content) = std::fs::read_to_string(path) else { return vec![] };
+    serde_json::from_str(&content).unwrap_or_default()
+}
+
+fn save_custom_servers(servers: &[CustomServerConfig]) -> Result<(), String> {
+    let path = custom_servers_path().ok_or("No data dir")?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&path, serde_json::to_string_pretty(config).unwrap())
-        .map_err(|e| format!("Cannot write custom server config: {e}"))
+    std::fs::write(&path, serde_json::to_string_pretty(servers).unwrap())
+        .map_err(|e| format!("Cannot write custom servers config: {e}"))
+}
+
+/// Find a custom server by id.
+fn find_custom_server(id: &str) -> Option<CustomServerConfig> {
+    load_custom_servers().into_iter().find(|s| s.id == id)
+}
+
+/// Migrate the legacy single-custom-server file (custom_server.json) into the
+/// new multi-server list on first access. Idempotent: once migrated, the old
+/// file is left in place but never read again.
+fn migrate_legacy_custom_server() {
+    let Some(new_path) = custom_servers_path() else { return };
+    if new_path.exists() {
+        return; // already migrated (or already populated)
+    }
+    let Some(old_path) = dirs::data_dir().map(|d| d.join("proverb").join("custom_server.json")) else { return };
+    let Ok(content) = std::fs::read_to_string(old_path) else { return };
+    // The legacy file is a bare CustomServerConfig without id/name.
+    #[derive(Deserialize)]
+    struct Legacy { url: String, api_key: Option<String>, model: Option<String> }
+    if let Ok(legacy) = serde_json::from_str::<Legacy>(&content) {
+        if !legacy.url.trim().is_empty() {
+            let migrated = vec![CustomServerConfig {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: "Custom".to_string(),
+                url: legacy.url,
+                api_key: legacy.api_key,
+                model: legacy.model,
+            }];
+            let _ = save_custom_servers(&migrated);
+        }
+    }
 }
 
 /// Build a GET request against the custom server URL with optional auth header.
@@ -161,6 +326,32 @@ fn custom_request(client: &reqwest::Client, url: &str, api_key: Option<&str>) ->
         req = req.header("Authorization", format!("Bearer {key}"));
     }
     req
+}
+
+/// Normalize a user-entered custom server URL into an OpenAI-compatible base.
+/// Accepts forms like "https://openrouter.ai/api/v1", ".../api/v1/", or a bare
+/// host, and always returns a base ending in "/v1" so callers can append
+/// "/models" or "/chat/completions" uniformly.
+pub fn normalize_custom_base_url(url: &str) -> String {
+    let url = url.trim().trim_end_matches('/');
+    if url.ends_with("/v1") {
+        url.to_string()
+    } else {
+        format!("{url}/v1")
+    }
+}
+
+/// Build a chat-completions URL from a base URL. The base may or may not
+/// already end in "/v1" (e.g. "https://openrouter.ai/api/v1" vs
+/// "http://127.0.0.1:8080"); appending "/v1/chat/completions" blindly would
+/// produce a doubled "/v1/v1/..." path that some providers reject.
+pub fn completions_url(base_url: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    if base.ends_with("/v1") {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    }
 }
 
 /// Probe a URL; running if it responds at all (even 404 means the server is up).
@@ -193,40 +384,30 @@ async fn probe_detailed(url: &str) -> Result<u16, String> {
 
 /// Check that a chat server is reachable before sending. Returns Ok(()) when
 /// the server is up, or a clear user-facing message when it is not.
+/// `name` is either a built-in server name ("Basalt", "Ollama", "Whisper") or
+/// a custom server id (a UUID string).
 #[tauri::command]
 pub async fn check_server_available(name: String) -> Result<(), String> {
-    match name.as_str() {
-        "Basalt" | "Ollama" | "Whisper" => {
-            let url = known_servers()
-                .into_iter()
-                .find(|(n, _, _)| *n == name)
-                .map(|(_, url, _)| url.to_string())
-                .ok_or_else(|| format!("Unknown server \"{name}\""))?;
-            let name = name.as_str();
-            match probe_detailed(&url).await {
-                Ok(_) => Ok(()),
-                Err(_) => Err(format!(
-                    "{name} is not running — start it from the Servers panel"
-                )),
-            }
+    // Built-in servers first.
+    if let Some((_, url, _)) = known_servers().into_iter().find(|(n, _, _)| *n == name) {
+        match probe_detailed(url).await {
+            Ok(_) => Ok(()),
+            Err(_) => Err(format!(
+                "{name} is not running — start it from the Servers panel"
+            )),
         }
-        "Custom" => {
-            let cfg = load_custom_config().ok_or_else(|| {
-                "Custom server is not configured — set a URL in the Servers panel".to_string()
-            })?;
-            if cfg.url.trim().is_empty() {
-                return Err(
-                    "Custom server is not configured — set a URL in the Servers panel".to_string()
-                );
-            }
-            match probe_detailed(cfg.url.trim()).await {
-                Ok(status) => Ok(()),
-                Err(reason) => Err(format!(
-                    "We tried to contact the configured server and it didn't respond ({reason})"
-                )),
-            }
+    } else if let Some(cfg) = find_custom_server(&name) {
+        if cfg.url.trim().is_empty() {
+            return Err(format!("\"{}\" has no URL configured", cfg.name));
         }
-        other => Err(format!("Cannot use \"{other}\" as a chat server")),
+        match probe_detailed(cfg.url.trim()).await {
+            Ok(_) => Ok(()),
+            Err(reason) => Err(format!(
+                "We tried to contact \"{}\" and it didn't respond ({reason})", cfg.name
+            )),
+        }
+    } else {
+        Err(format!("Cannot use \"{name}\" as a chat server"))
     }
 }
 
@@ -273,30 +454,9 @@ fn find_pid_by_inode(inode: &str) -> Option<u32> {
 
 #[tauri::command]
 pub async fn list_servers(state: tauri::State<'_, ServerState>) -> Result<Vec<ServerStatus>, String> {
+    migrate_legacy_custom_server();
     let mut out = vec![];
     for (name, url, _) in known_servers() {
-        // Custom server: remote endpoint from the saved config
-        if name == "Custom" {
-            let cfg = load_custom_config();
-            let url = cfg.as_ref().map(|c| c.url.clone()).unwrap_or_default();
-            let configured = !url.is_empty();
-            let running = configured && probe(&url).await;
-            out.push(ServerStatus {
-                name: name.to_string(),
-                running,
-                url,
-                pid: None,
-                started_by: String::new(),
-                status_message: if running {
-                    "Running".to_string()
-                } else if configured {
-                    "Stopped".to_string()
-                } else {
-                    "Not configured".to_string()
-                },
-            });
-            continue;
-        }
         let running = probe(url).await;
         let port: u16 = url.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(0);
         let pid = if running { find_pid_by_port(port) } else { None };
@@ -316,22 +476,40 @@ pub async fn list_servers(state: tauri::State<'_, ServerState>) -> Result<Vec<Se
             status_message: if running { "Running".to_string() } else { "Stopped".to_string() },
         });
     }
+    // User-defined custom servers: each is a remote endpoint, probed for reachability.
+    for cfg in load_custom_servers() {
+        let configured = !cfg.url.trim().is_empty();
+        let running = configured && probe(cfg.url.trim()).await;
+        out.push(ServerStatus {
+            name: cfg.id.clone(),
+            running,
+            url: cfg.url.clone(),
+            pid: None,
+            started_by: String::new(),
+            status_message: if running {
+                "Running".to_string()
+            } else if configured {
+                "Stopped".to_string()
+            } else {
+                "Not configured".to_string()
+            },
+        });
+    }
     Ok(out)
 }
 
 #[tauri::command]
 pub async fn start_server(state: tauri::State<'_, ServerState>, name: String) -> Result<ServerStatus, String> {
-    // Custom server is remote — nothing to spawn locally
-    if name == "Custom" {
-        let cfg = load_custom_config().ok_or("Custom server is not configured")?;
-        if cfg.url.is_empty() {
-            return Err("Custom server URL is not set".to_string());
+    // Custom server is remote — nothing to spawn locally, just probe it.
+    if let Some(cfg) = find_custom_server(&name) {
+        if cfg.url.trim().is_empty() {
+            return Err(format!("\"{}\" has no URL configured", cfg.name));
         }
-        let running = probe(&cfg.url).await;
+        let running = probe(cfg.url.trim()).await;
         return Ok(ServerStatus {
-            name,
+            name: cfg.id.clone(),
             running,
-            url: cfg.url,
+            url: cfg.url.clone(),
             pid: None,
             started_by: "external".to_string(),
             status_message: if running { "Running".to_string() } else { "Unreachable".to_string() },
@@ -407,7 +585,7 @@ pub async fn start_server(state: tauri::State<'_, ServerState>, name: String) ->
 #[tauri::command]
 pub async fn stop_server(state: tauri::State<'_, ServerState>, name: String) -> Result<(), String> {
     // Custom server is remote — Proverb never started it, nothing to stop
-    if name == "Custom" {
+    if find_custom_server(&name).is_some() {
         return Ok(());
     }
     // If we own the process, kill it directly
@@ -446,18 +624,56 @@ pub async fn server_status(state: tauri::State<'_, ServerState>, name: String) -
     servers.into_iter().find(|s| s.name == name).ok_or_else(|| format!("Unknown server: {name}"))
 }
 
-/// Probe a server's model info from Rust (bypasses webview CORS restrictions).
+/// List all model ids from a custom server's /models endpoint.
+/// Used by the add/edit modal so the user can pick one instead of typing it.
+/// `server_id` optionally names an existing custom server whose stored API key
+/// (keyring or plaintext fallback) is used when no explicit key is passed.
 #[tauri::command]
-pub async fn probe_server_models(url: String, api_key: Option<String>) -> Result<serde_json::Value, String> {
+pub async fn list_custom_server_models(url: String, api_key: Option<String>, server_id: Option<String>) -> Result<Vec<String>, String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let api_key = match api_key {
+        Some(k) => Some(k),
+        None => server_id.as_deref().and_then(load_api_key),
+    };
+    let base = normalize_custom_base_url(&url);
+    let resp = custom_request(&client, &format!("{base}/models"), api_key.as_deref())
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach {url}: {e}"))?;
+    let status = resp.status();
+    let data: serde_json::Value = resp.json().await
+        .map_err(|e| format!("Server returned non-JSON (HTTP {status}): {e}"))?;
+    if !status.is_success() {
+        let msg = data["error"]["message"].as_str().unwrap_or("unknown error");
+        return Err(format!("Server responded HTTP {status}: {msg}"));
+    }
+    let models: Vec<String> = data["data"].as_array().map(|arr| {
+        arr.iter().filter_map(|m| m["id"].as_str()).map(|s| s.to_string()).collect()
+    }).unwrap_or_default();
+    if models.is_empty() {
+        return Err(format!("The endpoint {base}/models returned no models — check the URL and API key"));
+    }
+    Ok(models)
+}
+
+/// Probe a server's model info from Rust (bypasses webview CORS restrictions).
+/// `server_id` optionally names a custom server whose saved API key is used
+/// when no explicit `api_key` is passed.
+#[tauri::command]
+pub async fn probe_server_models(url: String, api_key: Option<String>, server_id: Option<String>) -> Result<serde_json::Value, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(5))
         .build()
         .map_err(|e| e.to_string())?;
 
-    // Custom server: use the saved API key when none is passed explicitly
+    // Custom server: use the saved API key (keyring or plaintext fallback)
+    // when none is passed explicitly.
     let api_key = match api_key {
         Some(k) => Some(k),
-        None => load_custom_config().and_then(|c| c.api_key),
+        None => server_id.as_deref().and_then(load_api_key),
     };
 
     // Whisper: read the model file from the running process cmdline
@@ -487,7 +703,8 @@ pub async fn probe_server_models(url: String, api_key: Option<String>) -> Result
         return Ok(serde_json::json!({ "model": if models.is_empty() { "unknown" } else { &models }, "ctx": "" }));
     }
 
-    let resp = custom_request(&client, &format!("{}/v1/models", url), api_key.as_deref())
+    let base = normalize_custom_base_url(&url);
+    let resp = custom_request(&client, &format!("{base}/models"), api_key.as_deref())
         .send().await.map_err(|e| e.to_string())?;
     let data: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
     let m = &data["data"][0];
@@ -522,26 +739,35 @@ pub async fn server_log(name: String, lines: Option<usize>) -> Result<String, St
 }
 
 /// List available models for a server by scanning its model directory.
+/// `name` is a built-in server name or a custom server id.
 #[tauri::command]
 pub async fn list_server_models(name: String) -> Result<Vec<String>, String> {
     // Custom server: query the remote /v1/models endpoint
-    if name == "Custom" {
-        let cfg = load_custom_config().ok_or("Custom server is not configured")?;
-        if cfg.url.is_empty() {
-            return Err("Custom server URL is not set".to_string());
+    if let Some(cfg) = find_custom_server(&name) {
+        if cfg.url.trim().is_empty() {
+            return Err(format!("\"{}\" has no URL configured", cfg.name));
         }
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(5))
             .build()
             .map_err(|e| e.to_string())?;
-        let resp = custom_request(&client, &format!("{}/v1/models", cfg.url.trim_end_matches('/')), cfg.api_key.as_deref())
+        let base = normalize_custom_base_url(&cfg.url);
+        let resp = custom_request(&client, &format!("{base}/models"), load_api_key(&cfg.id).as_deref())
             .send()
             .await
             .map_err(|e| format!("Failed to reach {}: {e}", cfg.url))?;
-        let data: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+        let status = resp.status();
+        let data: serde_json::Value = resp.json().await.map_err(|e| format!("Server returned non-JSON (HTTP {status}): {e}"))?;
+        if !status.is_success() {
+            let msg = data["error"]["message"].as_str().unwrap_or("unknown error");
+            return Err(format!("Server responded HTTP {status}: {msg}"));
+        }
         let models: Vec<String> = data["data"].as_array().map(|arr| {
             arr.iter().filter_map(|m| m["id"].as_str()).map(|s| s.to_string()).collect()
         }).unwrap_or_default();
+        if models.is_empty() {
+            return Err(format!("The endpoint {base}/models returned no models — check the URL and API key"));
+        }
         return Ok(models);
     }
     match name.as_str() {
@@ -622,8 +848,8 @@ pub async fn list_server_models(name: String) -> Result<Vec<String>, String> {
 #[tauri::command]
 pub async fn get_server_model(name: String) -> Result<Option<String>, String> {
     // Custom server: return the saved model name
-    if name == "Custom" {
-        return Ok(load_custom_config().and_then(|c| c.model));
+    if let Some(cfg) = find_custom_server(&name) {
+        return Ok(cfg.model);
     }
     match name.as_str() {
         "Whisper" => {
@@ -667,13 +893,16 @@ pub async fn switch_server_model(
     config_file: Option<String>,
 ) -> Result<ServerStatus, String> {
     // Custom server: just persist the model name in the config
-    if name == "Custom" {
-        let mut cfg = load_custom_config().ok_or("Custom server is not configured")?;
+    if let Some(mut cfg) = find_custom_server(&name) {
         cfg.model = Some(model);
-        save_custom_config(&cfg)?;
-        let running = probe(&cfg.url).await;
+        let mut all = load_custom_servers();
+        if let Some(entry) = all.iter_mut().find(|s| s.id == cfg.id) {
+            entry.model = cfg.model.clone();
+        }
+        save_custom_servers(&all)?;
+        let running = probe(cfg.url.trim()).await;
         return Ok(ServerStatus {
-            name,
+            name: cfg.id,
             running,
             url: cfg.url,
             pid: None,
@@ -1074,7 +1303,9 @@ pub async fn fetch_available_models(name: String) -> Result<Vec<ModelInfo>, Stri
             models.append(&mut basalt);
         }
         // Custom server: models come from its own endpoint, not a catalog
-        "Custom" => return Err("Custom server models are fetched from its URL".to_string()),
+        _ if find_custom_server(&name).is_some() => {
+            return Err("Custom server models are fetched from its URL".to_string())
+        }
         _ => return Err(format!("Unknown server: {name}")),
     }
     Ok(models)
@@ -1503,10 +1734,106 @@ pub async fn set_basalt_config(filename: String) -> Result<String, String> {
     Ok(path)
 }
 
-/// Get the custom server config (url, api key, model).
+/// Get all user-defined custom servers.
 #[tauri::command]
-pub async fn get_custom_server_config() -> Result<CustomServerConfig, String> {
-    Ok(load_custom_config().unwrap_or_default())
+pub async fn get_custom_server_config() -> Result<Vec<CustomServerView>, String> {
+    migrate_legacy_custom_server();
+    Ok(load_custom_servers().iter().map(CustomServerView::from).collect())
+}
+
+/// Add a new custom server. Returns the saved list (without API keys).
+#[tauri::command]
+pub async fn add_custom_server(config: CustomServerConfig) -> Result<Vec<CustomServerView>, String> {
+    let url = config.url.trim().to_string();
+    if url.is_empty() {
+        return Err("URL is required".to_string());
+    }
+    let name = config.name.trim().to_string();
+    if name.is_empty() {
+        return Err("Name is required".to_string());
+    }
+    let mut all = load_custom_servers();
+    // Reject duplicate names (case-insensitive) so the UI stays unambiguous.
+    if all.iter().any(|s| s.name.eq_ignore_ascii_case(&name)) {
+        return Err(format!("A server named \"{name}\" already exists"));
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    all.push(CustomServerConfig {
+        id: id.clone(),
+        name,
+        url,
+        api_key: None, // keys never live in the JSON unless the plaintext fallback is on
+        model: config.model.filter(|m| !m.trim().is_empty()),
+    });
+    save_custom_servers(&all)?;
+    if let Some(key) = config.api_key.filter(|k| !k.trim().is_empty()) {
+        store_api_key(&id, &key)?;
+    }
+    Ok(all.iter().map(CustomServerView::from).collect())
+}
+
+/// Update an existing custom server (rename, change url/key/model).
+/// Pass `None` for a field to leave it unchanged. Returns the list without keys.
+#[tauri::command]
+pub async fn update_custom_server(
+    id: String,
+    name: Option<String>,
+    url: Option<String>,
+    api_key: Option<Option<String>>,
+    model: Option<Option<String>>,
+) -> Result<Vec<CustomServerView>, String> {
+    let mut all = load_custom_servers();
+    if !all.iter().any(|s| s.id == id) {
+        return Err(format!("Unknown custom server: {id}"));
+    }
+    if let Some(n) = &name {
+        let n = n.trim();
+        if n.is_empty() {
+            return Err("Name cannot be empty".to_string());
+        }
+        if all.iter().any(|s| s.id != id && s.name.eq_ignore_ascii_case(n)) {
+            return Err(format!("A server named \"{n}\" already exists"));
+        }
+    }
+    if let Some(u) = &url {
+        if u.trim().is_empty() {
+            return Err("URL cannot be empty".to_string());
+        }
+    }
+    let entry = all.iter_mut().find(|s| s.id == id).unwrap();
+    if let Some(n) = name {
+        entry.name = n.trim().to_string();
+    }
+    if let Some(u) = url {
+        entry.url = u.trim().to_string();
+    }
+    if let Some(m) = model {
+        entry.model = m.filter(|m| !m.trim().is_empty());
+    }
+    save_custom_servers(&all)?;
+    // Key changes go to the keyring (or the plaintext fallback), never the
+    // struct field above. `None` = keep the existing key.
+    if let Some(k) = api_key {
+        match k.filter(|k| !k.trim().is_empty()) {
+            Some(key) => store_api_key(&id, &key)?,
+            None => delete_api_key(&id),
+        }
+    }
+    Ok(all.iter().map(CustomServerView::from).collect())
+}
+
+/// Remove a custom server by id. Returns the remaining list (without keys).
+#[tauri::command]
+pub async fn remove_custom_server(id: String) -> Result<Vec<CustomServerView>, String> {
+    let mut all = load_custom_servers();
+    let before = all.len();
+    all.retain(|s| s.id != id);
+    if all.len() == before {
+        return Err(format!("Unknown custom server: {id}"));
+    }
+    save_custom_servers(&all)?;
+    delete_api_key(&id);
+    Ok(all.iter().map(CustomServerView::from).collect())
 }
 
 /// Resolve a chat server (Basalt, Ollama, Custom) into the settings needed to
@@ -1574,17 +1901,21 @@ pub async fn resolve_chat_server(name: String) -> Result<serde_json::Value, Stri
                 "context_window": null,
             }))
         }
-        "Custom" => {
-            let cfg = load_custom_config().ok_or("Custom server is not configured")?;
+        // Custom server: resolve by id from the user-defined list.
+        _ if find_custom_server(&name).is_some() => {
+            let cfg = find_custom_server(&name).unwrap();
             if cfg.url.trim().is_empty() {
-                return Err("Custom server URL is not set".to_string());
+                return Err(format!("\"{}\" has no URL configured", cfg.name));
             }
-            let model = cfg.model.ok_or("Custom server has no model configured")?;
+            let model = cfg.model.ok_or(format!("\"{}\" has no model configured", cfg.name))?;
             Ok(serde_json::json!({
-                "base_url": cfg.url,
+                "base_url": normalize_custom_base_url(&cfg.url),
                 "model_id": model,
-                "api_key": cfg.api_key,
+                "api_key": load_api_key(&cfg.id),
                 "context_window": null,
+                // Custom endpoints are OpenAI-compatible: ask for real usage
+                // counts on streaming responses instead of estimating.
+                "is_custom": true,
             }))
         }
         other => Err(format!("Cannot use \"{other}\" as a chat server")),
@@ -1612,6 +1943,19 @@ pub struct AppSettings {
     /// Globally disabled tool names (empty = every tool allowed).
     #[serde(default)]
     pub disabled_tools: Vec<String>,
+    /// Color scheme profile name (e.g. "tokyo-night", "dracula"). Defaults to
+    /// "tokyo-night" when unset.
+    #[serde(default = "default_color_scheme")]
+    pub color_scheme: String,
+    /// User accepted storing custom-server API keys as plain text in
+    /// custom_servers.json when the OS keyring is unavailable. Defaults to
+    /// false (keyring only).
+    #[serde(default)]
+    pub allow_plaintext_keys: bool,
+}
+
+fn default_color_scheme() -> String {
+    "tokyo-night".to_string()
 }
 
 fn default_max_tool_calls() -> u32 {
@@ -1679,6 +2023,14 @@ pub struct AgentCanvasSettings {
     /// "disable everything" and IS persisted.
     #[serde(default)]
     pub disabled_tools: Option<Vec<String>>,
+    /// Color scheme profile name. `None` means the caller did not send this
+    /// field — leave the persisted value untouched.
+    #[serde(default)]
+    pub color_scheme: Option<String>,
+    /// Whether the user accepted plain-text API key storage when the OS
+    /// keyring is unavailable. `None` = leave the persisted value untouched.
+    #[serde(default)]
+    pub allow_plaintext_keys: Option<bool>,
 }
 
 #[tauri::command]
@@ -1688,6 +2040,8 @@ pub async fn get_agent_canvas_settings() -> Result<AgentCanvasSettings, String> 
         max_tool_calls_per_node: s.max_tool_calls_per_node,
         context_compact_threshold: s.context_compact_threshold,
         disabled_tools: Some(s.disabled_tools),
+        color_scheme: Some(s.color_scheme),
+        allow_plaintext_keys: Some(s.allow_plaintext_keys),
     })
 }
 
@@ -1709,21 +2063,14 @@ pub async fn save_agent_canvas_settings(settings: AgentCanvasSettings) -> Result
     if let Some(disabled) = settings.disabled_tools {
         current.disabled_tools = disabled;
     }
+    // Same partial-update rule for the color scheme: None leaves it untouched.
+    if let Some(scheme) = settings.color_scheme.filter(|s| !s.trim().is_empty()) {
+        current.color_scheme = scheme;
+    }
+    // Same partial-update rule for the plaintext-key opt-in.
+    if let Some(allow) = settings.allow_plaintext_keys {
+        current.allow_plaintext_keys = allow;
+    }
     save_settings(&current)
 }
 
-/// Save the custom server config.
-#[tauri::command]
-pub async fn save_custom_server_config(config: CustomServerConfig) -> Result<String, String> {
-    let url = config.url.trim().to_string();
-    if url.is_empty() {
-        return Err("URL is required".to_string());
-    }
-    let config = CustomServerConfig {
-        url,
-        api_key: config.api_key.filter(|k| !k.trim().is_empty()),
-        model: config.model.filter(|m| !m.trim().is_empty()),
-    };
-    save_custom_config(&config)?;
-    Ok("Custom server config saved".to_string())
-}

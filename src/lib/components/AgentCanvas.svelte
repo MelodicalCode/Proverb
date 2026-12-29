@@ -2,6 +2,7 @@
     import { onDestroy, tick } from 'svelte';
     import { listen } from '@tauri-apps/api/event';
     import { api } from '$lib/api/tauri.js';
+    import { simulateFlowPass } from '$lib/flowSimulation.js';
     import { save as saveFileDialog, open as openFileDialog } from '@tauri-apps/plugin-dialog';
 
     let { onClose } = $props();
@@ -41,6 +42,10 @@
     let edgeDropPicker = $state(null);
     let loaded = $state(false);
     let servers = $state([]); // available servers for subagent node selection
+    // Custom server display names keyed by id (listServers carries ids for customs).
+    let customNames = $state({});
+    const INTERNAL_SERVERS = ['Basalt', 'Ollama', 'Whisper'];
+    const serverDisplayName = (name) => customNames[name] || name;
     let armedType = $state(null); // palette shape type awaiting placement on the canvas
     let panning = $state(false); // true while click-and-drag panning the canvas view
 
@@ -72,11 +77,15 @@
     let activeFlowName = $state('');
     let saveBubbleOpen = $state(false);
     let saveBubbleName = $state('');
+    // Viewport position of the Save As button, captured when the bubble opens
+    // so the bubble can anchor directly below it.
+    let saveBubbleAnchor = $state({ top: 0, left: 0 });
     // Unsaved-work guard: set when the user tries to close a "New Flow" canvas
     // that has content but hasn't been saved yet.
     let unsavedPromptOpen = $state(false);
     let flowMessage = $state(''); // transient status line for export/import feedback
     let flowMessageOk = $state(null); // true = success (green), false = error (red), null = default
+    let validationDropdownOpen = $state(false); // expands the error pill into the full list
     let flowMessageTimer = null;
     let dragDepth = 0; // dragenter/leave counter for the drop overlay
 
@@ -192,7 +201,7 @@
         try {
             const data = await api.loadFlow(id);
             nodes = data.nodes || [];
-            edges = data.edges || [];
+            edges = withParallel(data.edges || []);
         } catch (e) {
             // Load failed: the canvas still holds the PREVIOUS flow's
             // content. Mark it as belonging to no flow so autosaves can't
@@ -226,8 +235,8 @@
         runError = '';
         runDone = false;
         runPanelOpen = false;
-        simActiveNodeId = null;
-        simActiveEdgeId = null;
+        simActiveNodeIds = new Set();
+        simActiveEdgeIds = [];
         // Re-seed bounds around the new content, then center on it.
         seedBounds();
         // Snapshot the navigation epoch and pan AT swap time (before any
@@ -298,6 +307,12 @@
             console.error('Failed to list servers:', e);
             servers = [];
         }
+        try {
+            const customs = await api.getCustomServerConfig();
+            customNames = Object.fromEntries(customs.map(c => [c.id, c.name]));
+        } catch (e) {
+            customNames = {};
+        }
     }
 
     loadServers();
@@ -340,8 +355,11 @@
         await loadFlowIntoCanvas(id);
     }
 
-    function openSaveBubble() {
+    function openSaveBubble(e) {
         saveBubbleName = activeFlowName || 'Untitled Flow';
+        // Anchor the bubble under the button that opened it.
+        const rect = e?.currentTarget?.getBoundingClientRect?.();
+        if (rect) saveBubbleAnchor = { top: rect.bottom + 6, left: rect.left };
         saveBubbleOpen = true;
     }
 
@@ -451,7 +469,10 @@
     function showFlowMessage(text, ok = null) {
         flowMessage = text;
         flowMessageOk = ok;
+        // The validation-error pill stays until dismissed; other messages
+        // auto-expire.
         if (flowMessageTimer) clearTimeout(flowMessageTimer);
+        if (validationErrors.length > 0) return;
         flowMessageTimer = setTimeout(() => { flowMessage = ''; flowMessageOk = null; }, 4000);
     }
 
@@ -581,24 +602,49 @@
 
     const PALETTE = [
         { type: 'input', label: 'Start', title: 'Start node — entry point the chat window hits' },
-        { type: 'step', label: 'Step', title: 'Process gate / step' },
         { type: 'plan', label: 'Plan', title: 'Plan node — probes the user with clarifying questions before proceeding' },
-        { type: 'decision', label: 'Decision', title: 'Decision branch' },
+        { type: 'step', label: 'Step', title: 'Process gate / step' },
         { type: 'review', label: 'Review', title: 'Review gate — results sent back to the main model for approval before continuing' },
+        { type: 'decision', label: 'Decision', title: 'Decision branch' },
         { type: 'output', label: 'Finish', title: 'Finish node' },
     ];
 
     // Per-type node dimensions: the single source of truth for node sizing.
     // Rendering, edge geometry, drag clamping, and placement all derive from
     // these, so changing a size here updates everything consistently.
-    const NODE_SIZES = {
-        input: { w: NODE_W, h: NODE_H },
-        step: { w: NODE_W, h: NODE_H },
-        decision: { w: NODE_W, h: NODE_H },
-        plan: { w: 100, h: 84 },
-        review: { w: 160, h: 88 },
-        output: { w: NODE_W, h: NODE_H },
+    //
+    // Each type stores a BASE size plus a SCALE factor. To resize a node
+    // type (e.g. when adding inline controls), change only its scale — the
+    // height follows the width through the base aspect ratio, so the shape's
+    // proportions are preserved automatically.
+    const NODE_BASE = { w: NODE_W, h: NODE_H };
+    const NODE_SCALES = {
+        input: 1,
+        step: 1,
+        decision: 1,
+        plan: 1,
+        // Review nodes carry the Main/Sub agent toggle, server dropdown, loop
+        // button, and screenshot gear inline, so they get extra room to keep
+        // the controls from stacking on top of each other.
+        review: 1,
+        output: 1,
     };
+    // Base dimensions per type, captured once at the currently-approved look.
+    // Scaling multiplies these, keeping each shape's width:height ratio fixed.
+    const NODE_BASE_SIZES = {
+        input: { w: NODE_BASE.w, h: NODE_BASE.h },
+        step: { w: NODE_BASE.w, h: NODE_BASE.h },
+        decision: { w: 140, h: 120 },
+        plan: { w: 100, h: 84 },
+        review: { w: 220, h: 124 },
+        output: { w: NODE_BASE.w, h: NODE_BASE.h },
+    };
+    const NODE_SIZES = Object.fromEntries(
+        Object.entries(NODE_BASE_SIZES).map(([type, base]) => {
+            const s = NODE_SCALES[type] ?? 1;
+            return [type, { w: Math.round(base.w * s), h: Math.round(base.h * s) }];
+        })
+    );
     function nodeSize(type) {
         return NODE_SIZES[type] || { w: NODE_W, h: NODE_H };
     }
@@ -792,7 +838,7 @@
         const { w, h } = nodeSize(type);
         const pos = clampToCanvas(x - w / 2, y - h / 2, w, h);
         const node = { id: uid('n'), type, label: PALETTE.find(p => p.type === type)?.label || type, x: pos.x, y: pos.y };
-        if (type === 'step' || type === 'plan') node.agent = 'main';
+        if (type === 'step' || type === 'plan' || type === 'review' || type === 'decision') node.agent = 'main';
         nodes = [...nodes, node];
         selectedNodeId = nodes[nodes.length - 1].id;
         selectedEdgeId = null;
@@ -885,8 +931,19 @@
     }
 
     function edgeLabel(edge) {
+        // Parallel edges are automatic (source node fans out): they always
+        // show a "Parallel" label and can't be manually labeled.
+        if (edge.parallel === true) return 'parallel';
         const l = (edge.label || '').toLowerCase();
         return l === 'yes' || l === 'no' ? l : null;
+    }
+
+    // The Yes/No label picker only applies to edges stemming from a
+    // decision node; parallel edges are auto-labeled and never pickable.
+    function canLabelEdge(edge) {
+        if (edge.parallel === true) return false;
+        const from = nodes.find(n => n.id === edge.from);
+        return from?.type === 'decision';
     }
 
     function setEdgeLabel(edgeId, label) {
@@ -1169,6 +1226,27 @@
 
     // ---- edge creation ----
 
+    // Auto-mark parallel fan-out: every edge whose source node has >= 2
+    // outgoing edges gets parallel: true; edges whose source has exactly 1
+    // outgoing edge lose the flag. Decision nodes are excluded — their
+    // yes/no branches are labeled, not parallel. Applied after every
+    // edge-creation site AND on load, so the flag always matches the
+    // current graph shape.
+    function withParallel(list) {
+        const counts = new Map();
+        for (const ed of list) counts.set(ed.from, (counts.get(ed.from) || 0) + 1);
+        return list.map(ed => {
+            const fromNode = nodes.find(n => n.id === ed.from);
+            if (fromNode?.type === 'decision') {
+                const { parallel: _drop, ...rest } = ed;
+                return rest;
+            }
+            if ((counts.get(ed.from) || 0) >= 2) return { ...ed, parallel: true };
+            const { parallel: _drop, ...rest } = ed;
+            return rest;
+        });
+    }
+
     function startEdgeDrag(e, node) {
         if (e.button !== 0) return;
         e.stopPropagation();
@@ -1187,7 +1265,7 @@
             if (targetId && targetId !== pendingEdge.fromId) {
                 const exists = edges.some(ed => ed.from === pendingEdge.fromId && ed.to === targetId);
                 if (!exists) {
-                    edges = [...edges, { id: uid('e'), from: pendingEdge.fromId, to: targetId }];
+                    edges = withParallel([...edges, { id: uid('e'), from: pendingEdge.fromId, to: targetId }]);
                     mutate();
                 }
             } else if (!targetId) {
@@ -1209,11 +1287,11 @@
         const { w, h } = nodeSize(type);
         const pos = clampToCanvas(x - w / 2, y - h / 2, w, h);
         const node = { id: uid('n'), type, label: PALETTE.find(p => p.type === type)?.label || type, x: pos.x, y: pos.y };
-        if (type === 'step' || type === 'plan') node.agent = 'main';
+        if (type === 'step' || type === 'plan' || type === 'review' || type === 'decision') node.agent = 'main';
         nodes = [...nodes, node];
         const exists = edges.some(ed => ed.from === fromId && ed.to === node.id);
         if (!exists) {
-            edges = [...edges, { id: uid('e'), from: fromId, to: node.id }];
+            edges = withParallel([...edges, { id: uid('e'), from: fromId, to: node.id }]);
         }
         selectedNodeId = node.id;
         selectedEdgeId = null;
@@ -1420,7 +1498,9 @@
     function deleteNode(id) {
         pushUndoSnapshot();
         nodes = nodes.filter(n => n.id !== id);
-        edges = edges.filter(ed => ed.from !== id && ed.to !== id);
+        // Re-run withParallel so surviving nodes that drop below 2 outgoing
+        // edges reset their remaining line(s) back to regular.
+        edges = withParallel(edges.filter(ed => ed.from !== id && ed.to !== id));
         if (selectedNodeId === id) selectedNodeId = null;
         if (editingInstructionId === id) editingInstructionId = null;
         if (editingToolsId === id) editingToolsId = null;
@@ -1429,7 +1509,9 @@
 
     function deleteEdge(id) {
         pushUndoSnapshot();
-        edges = edges.filter(ed => ed.id !== id);
+        // Re-run withParallel so a node that drops below 2 outgoing edges
+        // resets its remaining line(s) back to regular (no parallel flag).
+        edges = withParallel(edges.filter(ed => ed.id !== id));
         if (selectedEdgeId === id) selectedEdgeId = null;
         mutate();
     }
@@ -1483,10 +1565,12 @@
             }
         }
 
-        // Every terminal node (no outgoing edges) must be a Finish node.
-        for (const n of nodes) {
-            if (outgoing.get(n.id).length === 0 && n.type !== 'output') {
-                errors.push(`Node "${n.label}" is a dead end — all paths must end at a Finish node.`);
+        // Every terminal node (no outgoing edges) must be a common end node:
+        // all terminal nodes must be the same node, so every path ends together.
+        const terminals = nodes.filter(n => outgoing.get(n.id).length === 0);
+        if (terminals.length > 1) {
+            for (const n of terminals) {
+                errors.push(`Node "${n.label}" is a dead end — all paths must end at a common node.`);
                 badNodeIds.add(n.id);
             }
         }
@@ -1499,12 +1583,46 @@
             }
         }
 
+        // Parallel fan-out convergence: every node with 2+ outgoing edges
+        // fans out in parallel, so all branches must rejoin at a common node.
+        const reachableFrom = (startId) => {
+            const seen = new Set([startId]);
+            const queue = [startId];
+            while (queue.length > 0) {
+                const id = queue.shift();
+                for (const ed of outgoing.get(id) || []) {
+                    if (!seen.has(ed.to) && nodes.some(n => n.id === ed.to)) {
+                        seen.add(ed.to);
+                        queue.push(ed.to);
+                    }
+                }
+            }
+            return seen;
+        };
+        for (const n of nodes) {
+            const outs = outgoing.get(n.id);
+            if (outs.length < 2) continue;
+            const branchSets = outs.map(ed => reachableFrom(ed.to));
+            const common = branchSets.reduce((acc, set) => new Set([...acc].filter(id => set.has(id))));
+            if (common.size === 0) {
+                errors.push(`Parallel branches from "${n.label}" never converge — every branch must rejoin at a common node.`);
+                badNodeIds.add(n.id);
+            }
+        }
+
         return { errors, badNodeIds };
     }
 
     function clearValidation() {
         validationErrors = [];
         validationBadNodeIds = [];
+        validationDropdownOpen = false;
+        flowMessage = '';
+        flowMessageOk = null;
+        if (flowMessageTimer) {
+            clearTimeout(flowMessageTimer);
+            flowMessageTimer = null;
+        }
         if (validationTimer) {
             clearTimeout(validationTimer);
             validationTimer = null;
@@ -1521,6 +1639,7 @@
         }
         validationErrors = errors;
         validationBadNodeIds = [...badNodeIds];
+        validationDropdownOpen = false; // collapsed by default; click the pill to expand
         if (validationTimer) clearTimeout(validationTimer);
         validationTimer = setTimeout(() => {
             validationBadNodeIds = [];
@@ -1584,8 +1703,12 @@
     // ---- visual simulation (no AI — walks the graph with highlights) ----
 
     let simulating = $state(false);
-    let simActiveNodeId = $state(null);
-    let simActiveEdgeId = $state(null);
+    // Set of lit node ids during the simulation walk. A Set (not a single
+    // id) so parallel branches can light every in-flight node at once.
+    let simActiveNodeIds = $state(new Set());
+    // Active connectors during the simulation walk. An array so parallel
+    // fan-out can light every outgoing edge at once.
+    let simActiveEdgeIds = $state([]);
     let simTimeouts = [];
 
     const canSimulate = $derived(
@@ -1611,8 +1734,8 @@
     function endSimulation(message) {
         clearSimTimeouts();
         simulating = false;
-        simActiveNodeId = null;
-        simActiveEdgeId = null;
+        simActiveNodeIds = new Set();
+        simActiveEdgeIds = [];
         if (message) showFlowMessage(message, true);
     }
 
@@ -1629,65 +1752,22 @@
         const start = nodes.find(n => n.type === 'input');
         if (!start) return;
         simulating = true;
-        simActiveNodeId = start.id;
-        simActiveEdgeId = null;
+        simActiveNodeIds = new Set([start.id]);
+        simActiveEdgeIds = [];
 
-        // Loop forever until stopped
+        const graph = JSON.parse(JSON.stringify({ nodes, edges }));
         while (simulating) {
-            const MAX_STEPS = 50;
-            let current = start;
-            for (let step = 0; step < MAX_STEPS; step++) {
-                if (!simulating) return; // stopped mid-walk
-                if (current.type === 'output') {
-                    await simDelay(600);
-                    if (!simulating) return;
-                    // Restart: brief pause then loop again
-                    simActiveNodeId = start.id;
-                    simActiveEdgeId = null;
-                    await simDelay(400);
-                    break;
-                }
-                const outgoing = edges.filter(ed => ed.from === current.id);
-                if (outgoing.length === 0) {
-                    await simDelay(600);
-                    if (!simulating) return;
-                    simActiveNodeId = start.id;
-                    simActiveEdgeId = null;
-                    await simDelay(400);
-                    break;
-                }
-                // Decision nodes flip a coin; other nodes follow their first edge.
-                const edge = current.type === 'decision'
-                    ? outgoing[Math.floor(Math.random() * outgoing.length)]
-                    : outgoing[0];
-                await simDelay(800);
-                if (!simulating) return;
-                simActiveEdgeId = edge.id;
-                await simDelay(800);
-                if (!simulating) return;
-                const next = nodes.find(n => n.id === edge.to);
-                if (!next) {
-                    simActiveNodeId = start.id;
-                    simActiveEdgeId = null;
-                    await simDelay(400);
-                    break;
-                }
-                simActiveNodeId = next.id;
-                // Loop-enabled review nodes flip a coin like decisions: on
-                // "fail" they light the return path back to the node before
-                // them, then re-traverse forward to the review again.
-                if (next.type === 'review' && next.loop_on_fail !== false && Math.random() < 0.5) {
-                    const backTarget = current;
-                    if (backTarget) {
-                        await simDelay(700);
-                        if (!simulating) return;
-                        simActiveNodeId = backTarget.id;
-                        current = backTarget;
-                        continue;
-                    }
-                }
-                current = next;
-            }
+            await simulateFlowPass({
+                ...graph,
+                delay: simDelay,
+                isRunning: () => simulating,
+                onUpdate: ({ nodeIds, edgeIds }) => {
+                    simActiveNodeIds = nodeIds;
+                    simActiveEdgeIds = edgeIds;
+                },
+            });
+            if (!simulating) return;
+            await simDelay(400);
         }
     }
 
@@ -1802,9 +1882,10 @@
             from: idMap.get(ed.from),
             to: idMap.get(ed.to),
             ...(ed.label ? { label: ed.label } : {}),
+            ...(ed.parallel ? { parallel: true } : {}),
         }));
         nodes = [...nodes, ...newNodes];
-        edges = [...edges, ...newEdges];
+        edges = withParallel([...edges, ...newEdges]);
         // Select the pasted group so it can be dragged immediately.
         selectedNodeIds = new Set(newNodes.map(n => n.id));
         selectedNodeId = newNodes[newNodes.length - 1].id;
@@ -2037,6 +2118,9 @@
                     <marker id="arrowhead-no" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto" markerUnits="userSpaceOnUse">
                         <path d="M0,0 L10,4 L0,8 z" fill="#f44336" />
                     </marker>
+                    <marker id="arrowhead-parallel" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+                        <path d="M0,0 L10,4 L0,8 z" fill="#4dd0e1" />
+                    </marker>
                 </defs>
                 {#each edges as edge (edge.id)}
                     {@const geo = edgeGeometry(edge)}
@@ -2055,22 +2139,26 @@
                             <line
                                 class="edge"
                                 class:selected={selectedEdgeId === edge.id}
-                                class:sim-edge-active={simActiveEdgeId === edge.id}
+                                class:sim-edge-active={simActiveEdgeIds.includes(edge.id)}
+                                class:edge-parallel={edge.parallel === true}
                                 x1={ret.x1} y1={ret.y1} x2={ret.x2} y2={ret.y2}
                                 markerEnd={selectedEdgeId === edge.id
                                     ? 'url(#arrowhead-selected)'
+                                    : edge.parallel === true ? 'url(#arrowhead-parallel)'
                                     : 'url(#arrowhead)'}
                             />
                         {/if}
                         <line
                             class="edge"
                             class:selected={selectedEdgeId === edge.id}
-                            class:sim-edge-active={simActiveEdgeId === edge.id}
+                            class:sim-edge-active={simActiveEdgeIds.includes(edge.id)}
+                            class:edge-parallel={edge.parallel === true}
                             class:edge-yes={lbl === 'yes'}
                             class:edge-no={lbl === 'no'}
                             x1={fwd.x1} y1={fwd.y1} x2={fwd.x2} y2={fwd.y2}
                             markerEnd={selectedEdgeId === edge.id
                                 ? 'url(#arrowhead-selected)'
+                                : edge.parallel === true ? 'url(#arrowhead-parallel)'
                                 : lbl === 'yes' ? 'url(#arrowhead-yes)'
                                 : lbl === 'no' ? 'url(#arrowhead-no)'
                                 : 'url(#arrowhead)'}
@@ -2078,9 +2166,9 @@
                         {#if lbl}
                             {@const mx = (geo.x1 + geo.x2) / 2}
                             {@const my = (geo.y1 + geo.y2) / 2}
-                            <g class="edge-label" class:edge-label-yes={lbl === 'yes'} class:edge-label-no={lbl === 'no'}>
-                                <rect x={mx - 16} y={my - 9} width="32" height="18" rx="4" />
-                                <text x={mx} y={my} text-anchor="middle" dy="4">{lbl === 'yes' ? 'Yes' : 'No'}</text>
+                            <g class="edge-label" class:edge-label-yes={lbl === 'yes'} class:edge-label-no={lbl === 'no'} class:edge-label-parallel={lbl === 'parallel'}>
+                                <rect x={mx - (lbl === 'parallel' ? 30 : 16)} y={my - 9} width={lbl === 'parallel' ? 60 : 32} height="18" rx="4" />
+                                <text x={mx} y={my} text-anchor="middle" dy="4">{lbl === 'yes' ? 'Yes' : lbl === 'no' ? 'No' : 'Parallel'}</text>
                             </g>
                         {/if}
                         {#if selectedEdgeId === edge.id}
@@ -2115,7 +2203,7 @@
                 {@const nw = nodeW(node)}
                 {@const nh = nodeH(node)}
                 <div
-                    class={['node', `node-${node.type}`, (selectedNodeId === node.id || selectedNodeIds.has(node.id)) ? 'selected' : '', shotMenuFor === node.id ? 'menu-open' : '', runStatus ? `run-${runStatus}` : '', simActiveNodeId === node.id ? 'sim-active' : '', validationBadNodeIds.includes(node.id) ? 'validation-error' : '', draggingNodeId === node.id ? 'dragging' : ''].join(' ')}
+                    class={['node', `node-${node.type}`, (selectedNodeId === node.id || selectedNodeIds.has(node.id)) ? 'selected' : '', shotMenuFor === node.id ? 'menu-open' : '', runStatus ? `run-${runStatus}` : '', simActiveNodeIds.has(node.id) ? 'sim-active' : '', validationBadNodeIds.includes(node.id) ? 'validation-error' : '', draggingNodeId === node.id ? 'dragging' : ''].join(' ')}
                     data-node-id={node.id}
                     style="left: {node.x}px; top: {node.y}px; width: {nw}px; height: {nh}px;"
                     onpointerdown={(e) => startNodeDrag(e, node)}
@@ -2153,7 +2241,7 @@
                         {:else}
                             <span class="node-label">{node.label}</span>
                         {/if}
-                        {#if node.type === 'plan' || node.type === 'step'}
+                        {#if node.type === 'plan' || node.type === 'step' || node.type === 'review' || node.type === 'decision'}
                             <div
                                 class="node-agent-toggle"
                                 onpointerdown={(e) => e.stopPropagation()}
@@ -2181,14 +2269,18 @@
                                 >
                                     <option value="">Chat Default</option>
                                     {#each servers as s (s.name)}
-                                        <option value={s.name}>{s.name}</option>
+                                        <option value={s.name}>{serverDisplayName(s.name)}</option>
                                     {/each}
                                 </select>
                             {/if}
-                        {:else if node.type === 'review'}
+                        {/if}
+                        {#if node.type === 'review'}
                             <!-- Opening the gear does not enable capture. -->
                             <button
                                 class="node-loop-btn"
+                                title={node.loop_on_fail !== false
+                                    ? 'Loop until the review passes its checks'
+                                    : 'Continue to the next node regardless of the review passing'}
                                 onpointerdown={(e) => e.stopPropagation()}
                                 onclick={(e) => { e.stopPropagation(); setNodeLoop(node); }}
                             >{node.loop_on_fail !== false ? '↩ Loop' : '→ Continue'}</button>
@@ -2235,12 +2327,13 @@
                                                     setNodeServer(node, s.name);
                                                     shotMenuFor = null;
                                                 }}
-                                            >{s.name}</button>
+                                            >{serverDisplayName(s.name)}</button>
                                         {/each}
                                     </div>
                                 {/if}
                             </div>
-                        {:else if node.type === 'input' || node.type === 'decision'}
+                        {/if}
+                        {#if node.type === 'input' || node.type === 'output'}
                             <div class="node-agent-toggle" aria-hidden="true">
                                 <span class="agent-opt active">Main</span>
                             </div>
@@ -2371,7 +2464,7 @@
             {#if selectedEdgeId}
                 {@const selEdge = edges.find(ed => ed.id === selectedEdgeId)}
                 {@const selGeo = selEdge ? edgeGeometry(selEdge) : null}
-                {#if selEdge && selGeo}
+                {#if selEdge && selGeo && canLabelEdge(selEdge)}
                     <div
                         class="edge-label-picker"
                         style="left: {(selGeo.x1 + selGeo.x2) / 2 + 18}px; top: {(selGeo.y1 + selGeo.y2) / 2 + 14}px;"
@@ -2500,7 +2593,24 @@
             </div>
         </div>
         {#if flowMessage}
-            <div class="canvas-pill flow-message" class:msg-ok={flowMessageOk === true} class:msg-err={flowMessageOk === false}>{flowMessage}</div>
+            <div class="flow-message-wrap">
+                <button
+                    class="canvas-pill flow-message"
+                    class:msg-ok={flowMessageOk === true}
+                    class:msg-err={flowMessageOk === false}
+                    class:expandable={validationErrors.length > 0}
+                    disabled={validationErrors.length === 0}
+                    onclick={() => { validationDropdownOpen = !validationDropdownOpen; }}
+                >{flowMessage}{#if validationErrors.length > 0} <span class="flow-message-caret">{validationDropdownOpen ? '▾' : '▸'}</span>{/if}</button>
+                {#if validationDropdownOpen && validationErrors.length > 0}
+                    <div class="validation-dropdown">
+                        {#each validationErrors as err}
+                            <div class="validation-panel-item">{err}</div>
+                        {/each}
+                        <button class="validation-dropdown-dismiss" onclick={() => { validationDropdownOpen = false; clearValidation(); }}>Dismiss</button>
+                    </div>
+                {/if}
+            </div>
         {/if}
         {#if armedType}
             <div class="canvas-pill placement-hint">Click on the canvas to place the {PALETTE.find(p => p.type === armedType)?.label || armedType} · Esc to cancel</div>
@@ -2511,20 +2621,6 @@
         <div class="autosave-sticky">
             <span class="autosave-dot"></span> Auto-save on
             <span class="autosave-tooltip">Every change made within this canvas is automatically saved</span>
-        </div>
-    {/if}
-
-    {#if validationErrors.length > 0}
-        <div class="validation-panel">
-            <div class="run-panel-header">
-                <span class="validation-panel-title">Flow validation failed</span>
-                <button class="run-panel-close" onclick={clearValidation} title="Dismiss">✕</button>
-            </div>
-            <div class="validation-panel-list">
-                {#each validationErrors as err (err)}
-                    <div class="validation-panel-item">{err}</div>
-                {/each}
-            </div>
         </div>
     {/if}
 
@@ -2596,7 +2692,12 @@
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div class="flow-bubble-backdrop" onkeydown={onBubbleKeydown}>
-            <div class="flow-bubble" role="dialog" onclick={(e) => e.stopPropagation()}>
+            <div
+                class="flow-bubble save-bubble"
+                role="dialog"
+                style="top: {saveBubbleAnchor.top}px; left: {saveBubbleAnchor.left}px;"
+                onclick={(e) => e.stopPropagation()}
+            >
                 <label class="flow-bubble-label">Save as new flow</label>
                 <input
                     class="flow-bubble-input"
@@ -2880,6 +2981,12 @@
         min-width: 220px;
     }
 
+    /* Save-as bubble: anchored directly below the Save As button (position
+       captured from the button's bounding rect when it opens). */
+    .save-bubble {
+        position: fixed;
+    }
+
     /* Delete confirmation: anchored just below the bottom toolbar (the flow
        picker / Save As / Export / ✕ row) instead of the default top-left
        position. The toolbar sits at the top of the canvas body, which starts
@@ -3024,7 +3131,7 @@
         border: none;
         width: 10px;
         height: 10px;
-        background: #9ece6a;
+        background: var(--success);
         clip-path: polygon(25% 0, 75% 0, 100% 50%, 75% 100%, 25% 100%, 0 50%);
     }
     .shape-icon.shield {
@@ -3152,8 +3259,8 @@
         position: relative;
         overflow: hidden;
         background-image:
-            linear-gradient(var(--border) 1px, transparent 1px),
-            linear-gradient(90deg, var(--border) 1px, transparent 1px);
+            linear-gradient(var(--grid, var(--border)) 1px, transparent 1px),
+            linear-gradient(90deg, var(--grid, var(--border)) 1px, transparent 1px);
         background-size: 24px 24px;
         background-color: var(--bg);
     }
@@ -3257,6 +3364,11 @@
         stroke: #f44336;
     }
 
+    /* Parallel fan-out edges (source node has 2+ outgoing edges). */
+    .edge.edge-parallel {
+        stroke: #4dd0e1;
+    }
+
     .edge-label rect {
         fill: var(--bg-tertiary);
         stroke: var(--border);
@@ -3284,6 +3396,14 @@
 
     .edge-label-no text {
         fill: #f44336;
+    }
+
+    .edge-label-parallel rect {
+        stroke: #4dd0e1;
+    }
+
+    .edge-label-parallel text {
+        fill: #4dd0e1;
     }
 
     .edge-label-picker {
@@ -3411,6 +3531,7 @@
         color: #f44336;
     }
 
+
     .edge-hit {
         stroke: transparent;
         stroke-width: 10;
@@ -3515,16 +3636,16 @@
     /* Per-type hue for the default stroke (currentColor) and gradient stops.
        Same color mixes as the old ::before gradients; step keeps its gray
        base gradient, finish its muted red. */
-    .node-input .shape-path { color: #9ece6a; }
+    .node-input .shape-path { color: var(--success); }
     .node-plan .shape-path { color: #dcc050; }
     .node-decision .shape-path { color: #f0a35e; }
     .node-review .shape-path { color: #9a7ccb; }
     .node-step .shape-path { color: var(--text-muted); }
     .node-output .shape-path { color: #d98a94; }
 
-    .stop-a.type-input { stop-color: color-mix(in srgb, #9ece6a 26%, var(--bg-tertiary)); }
-    .stop-b.type-input { stop-color: color-mix(in srgb, #9ece6a 16%, var(--bg-tertiary)); }
-    .stop-c.type-input { stop-color: color-mix(in srgb, #9ece6a 10%, var(--bg-tertiary)); }
+    .stop-a.type-input { stop-color: color-mix(in srgb, var(--success) 26%, var(--bg-tertiary)); }
+    .stop-b.type-input { stop-color: color-mix(in srgb, var(--success) 16%, var(--bg-tertiary)); }
+    .stop-c.type-input { stop-color: color-mix(in srgb, var(--success) 10%, var(--bg-tertiary)); }
     .stop-a.type-plan { stop-color: color-mix(in srgb, #dcc050 30%, var(--bg-tertiary)); }
     .stop-b.type-plan { stop-color: color-mix(in srgb, #dcc050 19%, var(--bg-tertiary)); }
     .stop-c.type-plan { stop-color: color-mix(in srgb, #dcc050 12%, var(--bg-tertiary)); }
@@ -3545,7 +3666,7 @@
     .stop-c.type-output { stop-color: color-mix(in srgb, #d98a94 10%, var(--bg-tertiary)); }
 
     /* Selected: brighter fill (bump the top stop) + accent stroke. */
-    .node-input.selected .stop-a.type-input { stop-color: color-mix(in srgb, #9ece6a 32%, var(--bg-tertiary)); }
+    .node-input.selected .stop-a.type-input { stop-color: color-mix(in srgb, var(--success) 32%, var(--bg-tertiary)); }
     .node-plan.selected .stop-a.type-plan { stop-color: color-mix(in srgb, #dcc050 36%, var(--bg-tertiary)); }
     .node-decision.selected .stop-a.type-decision { stop-color: color-mix(in srgb, #f0a35e 38%, var(--bg-tertiary)); }
     .node-review.selected .stop-a.type-review { stop-color: color-mix(in srgb, #9a7ccb 36%, var(--bg-tertiary)); }
@@ -3676,7 +3797,7 @@
         top: 50%;
         left: 50%;
         transform: translate(-50%, -50%);
-        margin-left: -40px;
+        margin-left: -50px;
     }
 
     .node-review {
@@ -3687,9 +3808,21 @@
         pointer-events: none;
     }
 
+    /* Review nodes only: cap the server dropdown tighter so it stays inside
+       the review shape's sidelines (other node types keep the default). */
+    .node-review .node-server-select {
+        width: calc(100% - 113px);
+    }
+
+    /* Decision nodes only: the diamond's sidelines converge, so the dropdown
+       needs extra inset to stay inside the shape. */
+    .node-decision .node-server-select {
+        width: calc(100% - 58px);
+    }
+
     .node-review .node-delete {
         top: 4px;
-        right: 28px;
+        right: 41px;
         z-index: 2;
     }
 
@@ -3698,10 +3831,10 @@
     }
 
     .node-review .node-instruction {
-        top: 10px;
+        top: 14px;
         left: 50%;
         transform: translateX(-50%);
-        margin-left: -34px;
+        margin-left: -47px;
     }
 
     /* Step and finish render through the shared SVG shape
@@ -3741,11 +3874,21 @@
         z-index: 1;
     }
 
+    /* Decision and plan nodes: shift the whole inline group (label + agent
+       toggle + optional server dropdown) up together by pulling the label
+       up, keeping the spacing between the items unchanged. */
+    .node-decision .node-label {
+        margin-top: -8px;
+    }
+    .node-plan .node-label {
+        margin-top: -4px;
+    }
+
     /* Compact agent-type picker inside step nodes. */
     .node-agent-toggle {
         position: relative;
         z-index: 1;
-        margin-top: 3px;
+        margin-top: 5px;
         display: flex;
         gap: 0;
         border-radius: 3px;
@@ -3783,11 +3926,11 @@
     .node-loop-btn {
         position: relative;
         z-index: 1;
-        margin-top: 2px;
-        background: color-mix(in srgb, #e0af68 18%, var(--bg-secondary));
-        border: 1px solid color-mix(in srgb, #e0af68 40%, var(--border));
+        margin-top: 4px;
+        background: color-mix(in srgb, var(--warning) 18%, var(--bg-secondary));
+        border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border));
         border-radius: 3px;
-        color: #e0af68;
+        color: var(--warning);
         font-size: 9px;
         font-weight: 600;
         font-family: inherit;
@@ -3800,7 +3943,7 @@
     .review-controls {
         position: relative;
         z-index: 1;
-        margin-top: 3px;
+        margin-top: 5px;
         display: flex;
         align-items: center;
     }
@@ -3892,8 +4035,13 @@
     .node-server-select {
         position: relative;
         z-index: 1;
-        margin-top: 2px;
+        margin-top: 4px;
+        /* Contain the dropdown inside the node shape: the node is a flex
+           column, so min-width: 0 lets the select shrink below its content
+           width and respect the width constraint. */
         width: calc(100% - 12px);
+        min-width: 0;
+        box-sizing: border-box;
         background: var(--bg-secondary);
         color: var(--text-muted);
         border: 1px solid var(--border);
@@ -4309,47 +4457,59 @@
         80% { transform: translateX(3px); }
     }
 
-    .validation-panel {
-        position: absolute;
-        right: 12px;
-        bottom: 12px;
-        width: 320px;
-        max-height: 45%;
+    /* Collapsible validation list hanging under the error pill. */
+    .flow-message-wrap {
         display: flex;
         flex-direction: column;
-        gap: 6px;
-        background: color-mix(in srgb, var(--bg-secondary) 88%, transparent);
+        align-items: center;
+        gap: 4px;
+        pointer-events: auto;
+        max-width: 90%;
+    }
+
+    .flow-message.expandable {
+        cursor: pointer;
+    }
+
+    .flow-message-caret {
+        font-size: 9px;
+    }
+
+    .validation-dropdown {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        max-height: 220px;
+        overflow-y: auto;
+        background: color-mix(in srgb, var(--bg-secondary) 92%, transparent);
         -webkit-backdrop-filter: blur(8px);
         backdrop-filter: blur(8px);
         border: 1px solid color-mix(in srgb, var(--error) 55%, var(--border));
         border-radius: 8px;
         padding: 8px 10px;
         box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
-        z-index: 26;
-        pointer-events: auto;
-        cursor: default;
-    }
-
-    .validation-panel-title {
-        font-size: 10px;
-        font-weight: 600;
-        color: var(--error);
-        text-transform: uppercase;
-        letter-spacing: 0.5px;
-    }
-
-    .validation-panel-list {
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-        overflow-y: auto;
-        min-height: 0;
     }
 
     .validation-panel-item {
         font-size: 11px;
         color: var(--error);
         word-break: break-word;
+    }
+
+    .validation-dropdown-dismiss {
+        align-self: flex-end;
+        background: transparent;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        color: var(--text-muted);
+        font-size: 10px;
+        padding: 2px 8px;
+        cursor: pointer;
+    }
+
+    .validation-dropdown-dismiss:hover {
+        color: var(--text);
+        border-color: var(--text-muted);
     }
 
     .run-panel {

@@ -46,6 +46,17 @@ pub struct CanvasEdge {
     /// Optional routing label ("yes" / "no") for decision-node edges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Parallel fan-out marker: true when the source node has 2+ outgoing
+    /// edges and all branches run concurrently. Old saved flows without this
+    /// field deserialize as None (sequential behavior).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel: Option<bool>,
+}
+
+/// Whether a node fans out in parallel: true when it has 2 or more
+/// outgoing edges (all of them are then treated as parallel branches).
+pub fn node_is_parallel(edges: &[CanvasEdge], from: &str) -> bool {
+    edges.iter().filter(|e| e.from == from).count() >= 2
 }
 
 /// The full persisted canvas document.
@@ -430,8 +441,8 @@ mod review_screenshot_migration_tests {
         for case in 0..4 {
             let mut flow = legacy_flow();
             match case {
-                0 => flow.edges.push(CanvasEdge { id: "branch".into(), from: "capture".into(), to: "work".into(), label: None }),
-                1 => flow.edges.push(CanvasEdge { id: "merge".into(), from: "work".into(), to: "review".into(), label: None }),
+                0 => flow.edges.push(CanvasEdge { id: "branch".into(), from: "capture".into(), to: "work".into(), label: None, parallel: None }),
+                1 => flow.edges.push(CanvasEdge { id: "merge".into(), from: "work".into(), to: "review".into(), label: None, parallel: None }),
                 2 => flow.nodes[2].server = Some("Basalt".into()),
                 _ => flow.nodes[2].screenshot = Some(false),
             }
