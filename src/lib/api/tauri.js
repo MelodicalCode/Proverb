@@ -13,6 +13,7 @@ export const api = {
     setSessionServer: (sessionId, server = null) => invoke('set_session_server', { sessionId, server }),
     setSessionFlow: (sessionId, flowId = null) => invoke('set_session_flow', { sessionId, flowId }),
     setSessionDisabledTools: (sessionId, disabled) => invoke('set_session_disabled_tools', { sessionId, disabled }),
+    setSessionForcedManualTools: (sessionId, forced) => invoke('set_session_forced_manual_tools', { sessionId, forced }),
     getSessionFlow: (sessionId) => invoke('get_session_flow', { sessionId }),
     closeSession: (sessionId) => invoke('close_session', { sessionId }),
     renameSession: (sessionId, title) => invoke('rename_session', { sessionId, title }),
@@ -74,6 +75,7 @@ export const api = {
     resolveToolApproval: (id, approve) => invoke('resolve_tool_approval', { id, approve }),
     setToolPermission: (sessionId, manual) => invoke('set_tool_permission', { sessionId, manual }),
     setChatDisabledTools: (sessionId, disabled) => invoke('set_chat_disabled_tools', { sessionId, disabled }),
+    setChatForcedManualTools: (sessionId, forced) => invoke('set_chat_forced_manual_tools', { sessionId, forced }),
     resolvePlanQuestions: (id, answer) => invoke('resolve_plan_questions', { id, answer }),
 
     // Terminal

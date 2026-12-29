@@ -94,7 +94,7 @@
     let gpuUtilPercent = $derived(app.systemStats?.gpu_usage != null ? app.systemStats.gpu_usage.toFixed(0) + '%' : '--');
 </script>
 
-<aside class="perf-panel" class:hidden={!expanded}>
+<aside class={["perf-panel", { "hidden": !expanded }]}>
     <div class="graphs">
             <Graph title="CPU" value={(app.systemStats?.cpu_usage?.toFixed(0) ?? 0) + '%'} subtitle={(app.systemStats?.cpu_cores ?? 0) + ' cores'} data={cpuHistory} color="var(--accent)">
                 <div class="core-grid">
@@ -128,20 +128,6 @@
     }
     .perf-panel.hidden {
         display: none;
-    }
-    .panel-header {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        padding: 8px 12px;
-        border-bottom: 1px solid var(--border);
-    }
-    .panel-title {
-        font-size: 12px;
-        font-weight: 600;
-        color: var(--text);
-        text-transform: uppercase;
-        letter-spacing: 0.5px;
     }
     .graphs {
         display: flex;

@@ -128,7 +128,7 @@ fn parse_diff(diff: &str) -> Vec<FileDiff> {
     let mut current_file: Option<FileDiff> = None;
     let mut current_hunk: Option<DiffHunk> = None;
 
-    let mut push_hunk = |h: &mut Option<DiffHunk>, f: &mut Option<FileDiff>| {
+    let push_hunk = |h: &mut Option<DiffHunk>, f: &mut Option<FileDiff>| {
         if let Some(hunk) = h.take() {
             if let Some(file) = f.as_mut() {
                 file.hunks.push(hunk);
@@ -569,6 +569,7 @@ pub async fn git_abort_merge(repo_path: String) -> Result<String, String> {
 #[tauri::command]
 pub async fn git_log(repo_path: String, limit: usize) -> Result<Vec<GitCommitInfo>, String> {
     // TODO: Use git2 crate
+    let _ = (repo_path, limit);
     Ok(vec![])
 }
 
@@ -866,7 +867,7 @@ pub async fn git_graph_log(repo_path: String, limit: usize) -> Result<Vec<GitGra
 
         // Assign graph column: find a free column for the first parent,
         // reuse the column if this commit continues an existing line.
-        let mut col = 0usize;
+        let col;
         if let Some(pos) = columns.iter().position(|c| c.as_deref() == Some(hash.as_str())) {
             col = pos;
         } else {

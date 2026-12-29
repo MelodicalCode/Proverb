@@ -71,6 +71,7 @@
 
 
     let input = $state('');
+    /** @type {import('@tiptap/core').Editor | null} */
     let tiptapEditor = $state(null);
     let showLangPicker = $state(false);
 
@@ -165,6 +166,8 @@
     }
 
     async function loadChatFlows() {
+        const tabId = activeTabId;
+        const selectedFlow = activeFlow;
         try {
             const list = await api.listFlows();
             // Validate each flow so unproven ones aren't selectable.
@@ -178,8 +181,9 @@
             chatFlows = checked;
             // If the current chat's flow became invalid (edited in the canvas),
             // reset it to no flow so a broken flow can't be run by accident.
-            if (activeFlow && !checked.some(f => f.id === activeFlow && f.valid)) {
+            if (!dispatching && tabId === activeTabId && selectedFlow === activeFlow && activeFlow && !checked.some(f => f.id === activeFlow && f.valid)) {
                 activeFlow = null;
+                updateSessionMetadata({ flow: null });
                 if (session) api.setSessionFlow(session.id, null).catch(e => console.error(e));
             }
         } catch (e) { console.error('Failed to load flows:', e); }
@@ -236,11 +240,23 @@
         toolPickerOpen = false;
     }
 
+    /** @param {Record<string, unknown>} patch */
+    function updateSessionMetadata(patch) {
+        if (!session) return;
+        const current = session;
+        const updated = { ...current, ...patch };
+        session = updated;
+        Object.assign(app, { activeSession: updated });
+        chatTabs = chatTabs.map(tab => tab.id === current.id ? { ...tab, ...patch } : tab);
+    }
+
     function toggleChatTool(name) {
+        if (dispatching || tabLoading) return;
         const next = new Set(chatDisabledTools);
         if (next.has(name)) next.delete(name);
         else next.add(name);
         chatDisabledTools = next;
+        updateSessionMetadata({ disabled_tools: [...next] });
         if (session) {
             api.setChatDisabledTools(session.id, [...next]).catch(e => console.error(e));
             // Persist per-session so the toolbar reflects the real filter
@@ -249,10 +265,25 @@
         }
     }
 
+    // Force manual approval for a single tool: it always prompts, even when
+    // the chat is in allow-all mode. Only meaningful for enabled tools.
+    function toggleChatToolForced(name) {
+        if (dispatching || tabLoading) return;
+        const next = new Set(chatForcedManualTools);
+        if (next.has(name)) next.delete(name);
+        else next.add(name);
+        chatForcedManualTools = next;
+        updateSessionMetadata({ forced_manual_tools: [...next] });
+        if (session) {
+            api.setChatForcedManualTools(session.id, [...next]).catch(e => console.error(e));
+            api.setSessionForcedManualTools(session.id, [...next]).catch(e => console.error(e));
+        }
+    }
+
     function chatToolsLabel() {
         const total = chatToolDefs.length;
         const enabled = total - chatDisabledTools.size;
-        if (chatDisabledTools.size === 0) return 'All tools';
+        if (chatDisabledTools.size === 0) return 'Allowed tools';
         return `${enabled}/${total} tools`;
     }
 
@@ -265,10 +296,11 @@
     // are still validated).
     let toolConflictAcked = $state('');
 
-    async function findToolConflicts() {
-        if (!activeFlow) return null;
+    /** @param {string | null} flowId @param {Set<string>} disabledTools */
+    async function findToolConflicts(flowId, disabledTools) {
+        if (!flowId) return null;
         try {
-            const data = await api.loadFlow(activeFlow);
+            const data = await api.loadFlow(flowId);
             const nodes = data.nodes || [];
             const settings = await api.getAgentCanvasSettings();
             const globalDisabled = new Set(settings.disabled_tools || []);
@@ -276,7 +308,7 @@
             for (const n of nodes) {
                 if (!n.tools || !Array.isArray(n.tools)) continue; // no selection = all allowed
                 for (const tool of n.tools) {
-                    if (globalDisabled.has(tool) || chatDisabledTools.has(tool)) {
+                    if (globalDisabled.has(tool) || disabledTools.has(tool)) {
                         if (!conflicts.has(tool)) conflicts.set(tool, []);
                         conflicts.get(tool).push(n.label);
                     }
@@ -312,8 +344,10 @@
     }
 
     function selectChatFlow(flow) {
+        if (dispatching || tabLoading) return;
         activeFlow = flow ? flow.id : null;
         flowPickerOpen = false;
+        updateSessionMetadata({ flow: activeFlow });
         if (session) api.setSessionFlow(session.id, activeFlow).catch(e => console.error(e));
     }
 
@@ -382,8 +416,10 @@
     }
 
     async function selectChatServer(name) {
+        if (dispatching || tabLoading) return;
         activeServer = name;
         serverPickerOpen = false;
+        updateSessionMetadata({ server: name });
         if (session) api.setSessionServer(session.id, name).catch(e => console.error(e));
     }
 
@@ -598,7 +634,11 @@
     // selection). The picker sits next to the Manual/Allow-all toggle.
     let chatToolPickerOpen = $state(false);
     let chatDisabledTools = $state(new Set());
+    // Tools forced to always ask for approval (per-tool 🔒), regardless of
+    // the Manual/Allow-all toggle.
+    let chatForcedManualTools = $state(new Set());
     let chatToolDefs = $state([]);
+    /** @type {{id: string, title?: string, updated_at?: string, server?: string | null, flow?: string | null, disabled_tools?: string[], forced_manual_tools?: string[], repo?: {name: string, path: string, branch?: string}} | null} */
     let session = $state(null);
     // Chat tabs: every session is a tab; switching tabs preserves each chat
     let chatTabs = $state([]); // [{ id, title, updated_at }]
@@ -655,13 +695,16 @@
     let contextUsage = $state(null);
     // Hover state for the context ring's popup bubble.
     let contextRingHover = $state(false);
+    let contextRingFocused = $state(false);
 
     async function refreshContextUsage() {
+        const tabId = activeTabId;
         if (!session) { contextUsage = null; return; }
         try {
-            contextUsage = await api.getSessionContextUsage(session.id, activeServer);
+            const usage = await api.getSessionContextUsage(session.id, activeServer);
+            if (tabId === activeTabId) contextUsage = usage;
         } catch (e) {
-            contextUsage = null;
+            if (tabId === activeTabId) contextUsage = null;
         }
     }
     // Wall-clock start of the current flow run (for live stats approximation).
@@ -805,7 +848,7 @@
     async function ensureSession() {
         if (session) return session;
         session = await api.createSession('New Chat');
-        app.activeSession = session;
+        Object.assign(app, { activeSession: session });
         activeTabId = session.id;
         chatTabs = [...chatTabs, { id: session.id, title: session.title, updated_at: session.updated_at }];
         // New chats start with no repo context of their own
@@ -813,53 +856,97 @@
     }
 
     async function loadTabs() {
+        const token = tabLoadToken;
+        const currentSession = session;
         try {
-            chatTabs = await api.listSessions();
+            const tabs = await api.listSessions();
+            if (token !== tabLoadToken) return;
+            chatTabs = tabs;
+            if (session && session !== currentSession) {
+                updateSessionMetadata({
+                    server: session.server,
+                    flow: session.flow,
+                    disabled_tools: session.disabled_tools,
+                    forced_manual_tools: session.forced_manual_tools,
+                });
+            }
         } catch (e) { console.error(e); }
     }
 
-    // Switch to an existing chat tab — loads its history without erasing anything
-    async function switchTab(tab) {
-        if (tab.id === activeTabId) return;
+    let tabLoadToken = 0;
+    let tabLoading = $state(false);
+    /** @typedef {{flowId: string | null, server: string | null, permission: string, disabledTools: Set<string>, cancelled: boolean, started: boolean, sessionId: string | null, completion: Promise<void> | null}} ChatRun */
+    /** @type {ChatRun | null} */
+    let activeDispatch = null;
+
+    // Keep listeners attached until cancellation has unwound the old dispatch,
+    // including approval waits and listener setup that has not sent yet.
+    async function cancelActiveDispatch() {
+        const run = activeDispatch;
+        if (!run) return;
+        run.cancelled = true;
+        try {
+            if (run.started) await api.stopChat(run.sessionId);
+            await run.completion;
+        } catch (e) {
+            if (activeDispatch === run) run.cancelled = false;
+            throw e;
+        }
+    }
+
+    function resetTabView() {
         cleanupListeners();
-        sending = false;
-        app.processing = false;
         streamingContent = '';
         input = '';
-        if (tiptapEditor) tiptapEditor.commands.clearContent();
+        tiptapEditor?.commands.clearContent();
+        lastResponseStats = null;
+        liveStats = null;
+        contextUsage = null;
+        toolConflict = null;
+        pendingConflictContent = null;
+        pendingConflictDraft = null;
+        toolConflictAcked = '';
+        planAnswers = {};
+    }
+
+    async function switchTab(tab) {
+        if (tab.id === activeTabId && !tabLoading) return;
+        const token = ++tabLoadToken;
+        tabLoading = true;
         try {
+            await cancelActiveDispatch();
+            if (token !== tabLoadToken) return;
             const history = await api.getSessionMessages(tab.id);
+            if (token !== tabLoadToken) return;
+            resetTabView();
+            // Prefer local metadata: a caller may hold an older tab object.
+            tab = chatTabs.find(t => t.id === tab.id) || tab;
             session = tab;
             activeTabId = tab.id;
             app.activeSession = tab;
             messages = history.map(m => ({ role: m.role, content: m.content, timestamp: m.timestamp || Date.now() }));
-            lastResponseStats = null;
-            liveStats = null;
             activeServer = tab.server || null;
             activeFlow = tab.flow || null;
-            // Restore this tab's persisted tool filter so the toolbar matches
-            // what the backend will actually enforce for this session.
             chatDisabledTools = new Set(tab.disabled_tools || []);
-            // Make sure the flow list is loaded so the id resolves to its name
-            // (loadChatFlows also resets the selection if the flow is invalid).
+            chatForcedManualTools = new Set(tab.forced_manual_tools || []);
             if (activeFlow) loadChatFlows();
             scrollToBottom();
             applyTabContext(tab);
             refreshContextUsage();
         } catch (e) { console.error(e); }
+        finally { if (token === tabLoadToken) tabLoading = false; }
     }
 
     async function closeTab(tabId) {
-        // Mark the session closed so it isn't restored on the next launch
+        if (activeTabId === tabId) {
+            const next = chatTabs.find(t => t.id !== tabId);
+            if (next) await switchTab(next);
+            else await newChat();
+            // A failed cancellation must leave the active run reachable.
+            if (activeTabId === tabId) return;
+        }
         api.closeSession(tabId).catch(e => console.error(e));
         chatTabs = chatTabs.filter(t => t.id !== tabId);
-        if (activeTabId === tabId) {
-            if (chatTabs.length > 0) {
-                await switchTab(chatTabs[0]);
-            } else {
-                await newChat();
-            }
-        }
     }
 
     // True while the user is in the bottom ~15% of the chat. Streaming only
@@ -879,8 +966,6 @@
             if (messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
         });
     }
-
-    const URL_RE = /https?:\/\/[^\s<>"')]+/g;
 
     function htmlToMarkdown(html) {
         if (!html) return '';
@@ -926,8 +1011,8 @@
     // Pre-send gating: verify the target server (per-chat pick, or the settings
     // default when this chat is on "Default model") is actually reachable.
     // Returns null when the send may proceed, or a user-facing block message.
-    async function checkServerReady() {
-        const target = activeServer || defaultServer;
+    /** @param {string | null} target */
+    async function checkServerReady(target) {
         if (!target) {
             return 'No default AI server selected — choose one in Settings';
         }
@@ -942,55 +1027,53 @@
     // Synchronous re-entrancy guard: `sending` is only set inside
     // dispatchMessage after an await, so two rapid Enter presses could both
     // pass the guard and double-send. This flag is set before any await.
-    let dispatching = false;
+    let dispatching = $state(false);
 
     async function send() {
         // Get markdown from tiptap editor
         if (tiptapEditor) {
             input = htmlToMarkdown(tiptapEditor.getHTML());
         }
-        if (!input.trim() || sending || dispatching) return;
+        if (!input.trim() || sending || dispatching || tabLoading) return;
         const content = input.trim();
-        // Clear the editor immediately so the prompt doesn't linger while
-        // the message dispatches.
+        const draft = tiptapEditor ? tiptapEditor.getHTML() : input;
+        await dispatchMessage(content, draft);
+    }
+
+    /** @param {string | null} draft */
+    function consumeDraft(draft) {
+        if (draft === null) return;
+        const current = tiptapEditor ? tiptapEditor.getHTML() : input;
+        if (current !== draft) return;
         input = '';
-        if (tiptapEditor) tiptapEditor.commands.clearContent();
-        await dispatchMessage(content);
+        tiptapEditor?.commands.clearContent();
     }
 
-    // Acknowledge the tool-conflict warning and send the pending message
-    // anyway (the disabled tools simply won't be offered to the model).
-    // The ack is scoped to this exact message content so a resend of a
-    // different prompt still gets validated.
     async function acceptToolConflict() {
-        if (!toolConflict) return;
-        toolConflictAcked = pendingConflictContent || '';
+        if (!toolConflict || dispatching || tabLoading) return;
+        const content = pendingConflictContent;
+        const draft = pendingConflictDraft;
+        toolConflictAcked = content || '';
         toolConflict = null;
-        // Re-dispatch the last user message: it was cleared from the editor
-        // when send() ran, so keep a copy for the retry.
-        if (pendingConflictContent) {
-            const content = pendingConflictContent;
-            pendingConflictContent = null;
-            await dispatchMessage(content);
-        }
+        pendingConflictContent = null;
+        pendingConflictDraft = null;
+        if (content) await dispatchMessage(content, draft);
     }
 
-    // Dismiss the warning without sending — the draft stays cleared, so put
-    // the message back in the editor for the user to adjust.
     function cancelToolConflict() {
         toolConflict = null;
-        if (pendingConflictContent && tiptapEditor) {
-            tiptapEditor.commands.setContent(pendingConflictContent);
-            input = pendingConflictContent;
-        }
         pendingConflictContent = null;
+        pendingConflictDraft = null;
     }
 
+    /** @type {string | null} */
     let pendingConflictContent = $state(null);
+    /** @type {string | null} */
+    let pendingConflictDraft = null;
 
     // Resend a previously sent user prompt (hover ↻ button on a bubble).
     async function resendMessage(content) {
-        if (!content || sending || dispatching) return;
+        if (!content || sending || dispatching || tabLoading) return;
         await dispatchMessage(content);
     }
 
@@ -1008,72 +1091,88 @@
     // Stop whatever the AI is currently doing for this chat: an in-flight
     // flow run or a direct streaming response.
     async function stopChat() {
-        if (!session) return;
-        // Clear the Approve/Deny prompt immediately: the backend wakes the
-        // paused run on stop, so leaving the prompt up would let a late
-        // click resolve an approval for a run that is already unwinding.
-        toolApprovals = [];
-        try {
-            await api.stopChat(session.id);
-        } catch (e) {
-            console.error('stopChat failed:', e);
-        }
+        try { await cancelActiveDispatch(); }
+        catch (e) { console.error('stopChat failed:', e); }
     }
 
-    async function dispatchMessage(content) {
-        if (dispatching) return;
+    /** @param {string} content @param {string | null} draft */
+    function dispatchMessage(content, draft = null) {
+        if (dispatching || tabLoading) return;
         dispatching = true;
-        // A new message starts a fresh run: clear the previous flow panel.
-        cleanupListeners();
-        flowRunStart = null;
-
-        // Block the send (without consuming the draft) if the target server
-        // isn't up — show an inline notice in the chat instead.
-        const blocked = await checkServerReady();
-        if (blocked) {
-            messages = [...messages, { role: 'error', content: blocked, timestamp: Date.now() }];
-            dispatching = false;
-            scrollToBottom();
-            return;
-        }
-
-        // Warn before sending if the flow's nodes need tools this chat has
-        // disabled — unless the user already acknowledged the conflict for
-        // this exact message (resends of other prompts are re-checked).
-        if (toolConflictAcked !== content) {
-            const conflict = await findToolConflicts();
-            if (conflict) {
-                toolConflict = conflict;
-                pendingConflictContent = content;
+        /** @type {ChatRun} */
+        const run = {
+            flowId: activeFlow,
+            server: activeServer || defaultServer,
+            permission: toolPermission,
+            disabledTools: new Set(chatDisabledTools),
+            cancelled: false,
+            started: false,
+            sessionId: null,
+            completion: null,
+        };
+        activeDispatch = run;
+        run.completion = Promise.resolve().then(() => executeDispatch(content, draft, run)).finally(() => {
+            if (activeDispatch === run) {
+                activeDispatch = null;
                 dispatching = false;
+                sending = false;
+                app.processing = false;
+            }
+        });
+        return run.completion;
+    }
+
+    /**
+     * @param {string} content
+     * @param {string | null} draft
+     * @param {ChatRun} run
+     */
+    async function executeDispatch(content, draft, run) {
+        try {
+            // A new message starts a fresh run: clear the previous flow panel.
+            cleanupListeners();
+            flowRunStart = null;
+
+            // Block the send (without consuming the draft) if the target server
+            // isn't up — show an inline notice in the chat instead.
+            const blocked = await checkServerReady(run.server);
+            if (run.cancelled) return;
+            if (blocked) {
+                messages = [...messages, { role: 'error', content: blocked, timestamp: Date.now() }];
                 scrollToBottom();
                 return;
             }
-        }
-        toolConflict = null;
-        toolConflictAcked = '';
-        pendingConflictContent = null;
 
-        sending = true;
-        app.processing = true;
-        messages = [...messages, { role: 'user', content, timestamp: Date.now() }];
-        scrollToBottom();
-
-        try {
-            const s = await ensureSession();
-            streamingContent = '';
-
-            // Auto-fetch any URLs the user pasted and include content in the message
-            let messageContent = content;
-            const urls = content.match(URL_RE) || [];
-            for (const url of urls.slice(0, 3)) {
-                try {
-                    const page = await api.fetchUrl(url);
-                    messageContent += `\n\n[Content fetched from ${page.url}]\nTitle: ${page.title}\n\n${page.content.slice(0, 8000)}`;
-                } catch (e) {
-                    messageContent += `\n\n[Failed to fetch ${url}: ${e}]`;
+            // Warn before sending if the flow's nodes need tools this chat has
+            // disabled — unless the user already acknowledged the conflict for
+            // this exact message (resends of other prompts are re-checked).
+            if (toolConflictAcked !== content) {
+                const conflict = await findToolConflicts(run.flowId, run.disabledTools);
+                if (run.cancelled) return;
+                if (conflict) {
+                    toolConflict = conflict;
+                    pendingConflictContent = content;
+                    pendingConflictDraft = draft;
+                    scrollToBottom();
+                    return;
                 }
             }
+            toolConflict = null;
+            toolConflictAcked = '';
+            pendingConflictContent = null;
+            pendingConflictDraft = null;
+            consumeDraft(draft);
+
+            sending = true;
+            app.processing = true;
+            messages = [...messages, { role: 'user', content, timestamp: Date.now() }];
+            scrollToBottom();
+
+            const s = await ensureSession();
+            if (!s) return;
+            run.sessionId = s.id;
+            if (run.cancelled) return;
+            streamingContent = '';
 
             // Streaming is throttled: re-parsing + re-highlighting the whole
             // response on every delta froze the UI on large outputs. Buffer
@@ -1087,7 +1186,7 @@
                 scrollToBottom();
             };
             unlistenDelta = await listen(`chat://delta/${s.id}`, (event) => {
-                if (activeFlow && event.payload.node_id) {
+                if (run.flowId && event.payload.node_id) {
                     const p = event.payload;
                     flowSteps = flowSteps.map(step => step.node_id === p.node_id
                         ? { ...step, response: (step.response || '') + p.content } : step);
@@ -1097,7 +1196,7 @@
                 pendingDelta += event.payload.content;
                 // Flow runs don't emit live stats; approximate them from the
                 // streamed output so the timer/tok/s footer stays alive.
-                if (activeFlow) {
+                if (run.flowId) {
                     if (!flowRunStart) flowRunStart = Date.now();
                     const secs = (Date.now() - flowRunStart) / 1000;
                     const tokens = Math.floor(streamingContent.length / 4);
@@ -1136,7 +1235,7 @@
                 // Mark the flow as complete (the panel stays visible, collapsed,
                 // above the response) and detach the run listeners without
                 // clearing the panel state.
-                if (activeFlow) {
+                if (run.flowId) {
                     flowComplete = true;
                     flowOutcome = flowOutcomeLabel(flowSteps, event.payload?.stopped);
                     if (flowOutcome !== 'Flow complete') flowProgressExpanded = true;
@@ -1147,10 +1246,10 @@
                 // Context usage grew with the new messages.
                 refreshContextUsage();
             });
-            if (activeFlow) {
+            if (run.flowId) {
                 // Flow mode: load the full node list so pending nodes (e.g.
                 // Finish) show from the start, then track progress + errors.
-                await loadFlowNodeList(activeFlow);
+                await loadFlowNodeList(run.flowId);
                 api.getAgentCanvasSettings()
                     .then(s => { if (s?.max_tool_calls_per_node) maxToolCalls = s.max_tool_calls_per_node >= 1000 ? 0 : s.max_tool_calls_per_node; })
                     .catch(e => console.error(e));
@@ -1203,20 +1302,25 @@
                 });
             }
 
-            await api.sendMessage(s.id, messageContent, activeServer, activeFlow, toolPermission);
+            if (run.cancelled) return;
+            run.started = true;
+            // The bridge accepts nullable server/flow IDs; its untyped defaults
+            // otherwise infer null-only arguments under checkJs.
+            const sendMessage = /** @type {(id: string, content: string, server: string | null, flow: string | null, permission: string) => Promise<unknown>} */ (api.sendMessage);
+            await sendMessage(s.id, content, run.server, run.flowId, run.permission);
         } catch (e) {
             // A user-initiated stop is expected — no error bubble for it.
             const msg = String(e);
             if (!msg.includes('Stopped by user') && !msg.includes('Flow was stopped') && !messages.some(m => m.role === 'error' && m.content === msg)) {
                 messages = [...messages, { role: 'error', content: msg, timestamp: Date.now() }];
             }
-            if (activeFlow) finishFlowError();
+            if (run.flowId) finishFlowError();
             else cleanupListeners();
         }
-        sending = false;
-        app.processing = false;
-        dispatching = false;
-        scrollToBottom();
+        finally {
+            detachRunListeners();
+            scrollToBottom();
+        }
     }
 
     function finishFlowError() {
@@ -1229,7 +1333,6 @@
         flowProgressExpanded = true;
         sending = false;
         app.processing = false;
-        dispatching = false;
     }
 
     // Detach event listeners without touching the flow panel state, so a
@@ -1248,6 +1351,7 @@
         if (unlistenToolApproval) { unlistenToolApproval(); unlistenToolApproval = null; }
         if (unlistenPlanQuestions) { unlistenPlanQuestions(); unlistenPlanQuestions = null; }
         toolApprovals = [];
+        toolLimitPrompts = [];
         planQuestionRequests = [];
     }
 
@@ -1278,20 +1382,22 @@
 
     // Resolve the tool-limit prompt: extend by another batch or end the step.
     async function resolveToolLimit(extend, req) {
-        if (!session || !activeFlow) return;
-        const flowId = activeFlow;
+        if (!session || !activeDispatch?.flowId || activeDispatch.cancelled) return;
+        const run = activeDispatch;
+        const flowId = run.flowId;
         try {
             await api.resolveToolLimitPrompt(flowId, extend, req.id);
-            toolLimitPrompts = removePendingPrompt(toolLimitPrompts, req);
+            if (activeDispatch === run) toolLimitPrompts = removePendingPrompt(toolLimitPrompts, req);
         } catch (e) { console.error('Failed to resolve tool limit:', e); }
     }
 
     // Approve or deny a pending tool call (manual permission mode).
     async function resolveToolApproval(approve, req = toolApproval) {
-        if (!session || !req) return;
+        if (!session || !req || activeDispatch?.cancelled) return;
+        const run = activeDispatch;
         try {
             await api.resolveToolApproval(req.id, approve);
-            toolApprovals = removePendingPrompt(toolApprovals, req);
+            if (activeDispatch === run) toolApprovals = removePendingPrompt(toolApprovals, req);
         } catch (e) { console.error('Failed to resolve tool approval:', e); }
     }
 
@@ -1299,10 +1405,14 @@
     async function resolvePlanQuestions(answer) {
         if (!session || !planQuestions) return;
         const req = planQuestions;
+        const run = activeDispatch;
+        if (run?.cancelled) return;
         try {
             await api.resolvePlanQuestions(req.id, answer);
-            planQuestionRequests = removePendingPrompt(planQuestionRequests, req);
-            planAnswers = {};
+            if (activeDispatch === run) {
+                planQuestionRequests = removePendingPrompt(planQuestionRequests, req);
+                planAnswers = {};
+            }
         } catch (e) { console.error('Failed to resolve plan questions:', e); }
     }
 
@@ -1330,31 +1440,27 @@
     }
 
     async function newChat() {
-        cleanupListeners();
-        sending = false;
-        app.processing = false;
-        streamingContent = '';
-        input = '';
-        lastResponseStats = null;
-        liveStats = null;
-        if (tiptapEditor) tiptapEditor.commands.clearContent();
-        // Create the session immediately so its tab appears right away
+        const token = ++tabLoadToken;
+        tabLoading = true;
         try {
-            session = await api.createSession('New Chat');
-            app.activeSession = session;
-            activeTabId = session.id;
-            // Append to the right so existing tabs keep their position
-            chatTabs = [...chatTabs.filter(t => t.id !== session.id), session];
-            // New chat starts with its own empty context — don't inherit the previous tab's repo or server
-            activeRepo = null;
-            branches = [];
-            activeBranch = '';
-            app.selectedRepo = null;
+            await cancelActiveDispatch();
+            if (token !== tabLoadToken) return;
+            const created = await api.createSession('New Chat');
+            chatTabs = [...chatTabs, created];
+            if (token !== tabLoadToken) return;
+            resetTabView();
+            session = created;
+            app.activeSession = created;
+            activeTabId = created.id;
             activeServer = null;
             activeFlow = null;
+            chatDisabledTools = new Set();
+            chatForcedManualTools = new Set();
+            messages = [];
+            applyTabContext(created);
+            scrollToBottom();
         } catch (e) { console.error(e); }
-        messages = [];
-        scrollToBottom();
+        finally { if (token === tabLoadToken) tabLoading = false; }
     }
 
     // Apply a tab's saved repo + branch context directly (no shared-state
@@ -1388,30 +1494,18 @@
         try {
             // Restore exactly the tabs that were open when the app last closed
             const sessions = await api.listSessions();
+            if (tabLoadToken !== 0 || activeDispatch) return;
             chatTabs = sessions;
             if (sessions.length > 0) {
-                session = sessions[0];
-                activeTabId = sessions[0].id;
-                app.activeSession = session;
-                activeServer = sessions[0].server || null;
-                activeFlow = sessions[0].flow || null;
-                // Restore the persisted per-chat tool filter for the tab.
-                chatDisabledTools = new Set(sessions[0].disabled_tools || []);
-                // loadChatFlows() (called below) resets the selection if the
-                // restored flow is no longer valid.
-                const history = await api.getSessionMessages(session.id);
-                messages = history.map(m => ({ role: m.role, content: m.content, timestamp: m.timestamp || Date.now() }));
-                scrollToBottom();
-                // Restore the repo + branch this session was targeting
-                applyTabContext(session);
-                refreshContextUsage();
+                await switchTab(sessions[0]);
             }
         } catch (e) { console.error(e); }
     });
 
     onDestroy(() => {
         if (whisperPoll) clearInterval(whisperPoll);
-        cleanupListeners();
+        ++tabLoadToken;
+        cancelActiveDispatch().then(cleanupListeners).catch(e => console.error(e));
         unlistenChunk?.();
         unlistenSpeechText?.();
         unlistenSpeechError?.();
@@ -1424,12 +1518,12 @@
     <div class="chat-header">
         <div class="chat-tabs" bind:this={chatTabsEl} onwheel={tabsWheel}>
             {#each chatTabs as tab}
-                <div class="chat-tab" class:active={tab.id === activeTabId}>
+                <div class={["chat-tab", { "active": tab.id === activeTabId }]}>
                     {#if renamingTabId === tab.id}
                         <input type="text" class="tab-rename" bind:value={renameValue}
                             onkeydown={(e) => { if (e.key === 'Enter') commitRename(); if (e.key === 'Escape') renamingTabId = ''; }}
                             onblur={commitRename}
-                            autofocus />
+                            {@attach (element) => { element.focus(); }} />
                     {:else}
                         <button class="tab-label"
                             onclick={() => switchTab(tab)}
@@ -1470,11 +1564,10 @@
             </div>
         {/each}
         {#if flowSteps.length || flowNarration.length}
-            <div class="flow-progress" class:collapsed={flowComplete && !flowProgressExpanded}>
+            <div class={["flow-progress", { "collapsed": flowComplete && !flowProgressExpanded }]}>
                 <button
-                    class="flow-progress-title"
+                    class={["flow-progress-title", { "clickable": flowComplete }]}
                     onclick={() => { if (flowComplete) flowProgressExpanded = !flowProgressExpanded; }}
-                    class:clickable={flowComplete}
                 >
                     ⧉ Flow progress
                     {#if flowComplete}
@@ -1483,7 +1576,7 @@
                 </button>
                 {#if !flowComplete || flowProgressExpanded}
                     {#snippet progressNode(st)}
-                        {@const narrationForStep = flowNarration.filter(l => l.node_id === st.node_id)}
+                        {const narrationForStep = $derived(flowNarration.filter(l => l.node_id === st.node_id))}
 
                         <div class="flow-section">
                             <button
@@ -1539,9 +1632,7 @@
                                             <div class="plan-options">
                                                 {#each q.options || [] as option, oi}
                                                     <button
-                                                        class="plan-option-btn"
-                                                        class:plan-option-recommended={q.recommended === oi}
-                                                        class:plan-option-selected={planAnswers[`${planQuestions.id}:${i}`] === option}
+                                                        class={["plan-option-btn", { "plan-option-recommended": q.recommended === oi, "plan-option-selected": planAnswers[`${planQuestions.id}:${i}`] === option }]}
                                                         onclick={() => { planAnswers[`${planQuestions.id}:${i}`] = option; submitPlanAnswers(); }}
                                                     >{option}{#if q.recommended === oi}<span class="plan-recommended-badge">recommended</span>{/if}</button>
                                                 {/each}
@@ -1568,12 +1659,12 @@
                         </div>
                     {/snippet}
                     {#snippet progressBranches(parentId)}
-                        {@const branches = parallelBranches(flowSteps, parentId)}
+                        {const branches = $derived(parallelBranches(flowSteps, parentId))}
                         {#if branches.length}
                             <div class="flow-parallel-group">
                                 <div class="flow-parallel-header">⫸ {branches.length} parallel branches</div>
                                 {#each branches as branch, branchIndex (branch.id)}
-                                    {@const key = `branch:${parentId}:${branch.id}`}
+                                    {const key = $derived(`branch:${parentId}:${branch.id}`)}
                                     <div class="flow-parallel-branch">
                                         <button class="flow-section-header" onclick={() => { collapsedSections[key] = !collapsedSections[key]; }}>
                                             {#if branch.status === 'done'}<span class="flow-step-check">●</span>
@@ -1605,9 +1696,7 @@
                                 <div class="plan-options">
                                     {#each q.options || [] as option, oi}
                                         <button
-                                            class="plan-option-btn"
-                                            class:plan-option-recommended={q.recommended === oi}
-                                            class:plan-option-selected={planAnswers[`${planQuestions.id}:${i}`] === option}
+                                            class={["plan-option-btn", { "plan-option-recommended": q.recommended === oi, "plan-option-selected": planAnswers[`${planQuestions.id}:${i}`] === option }]}
                                             onclick={() => { planAnswers[`${planQuestions.id}:${i}`] = option; submitPlanAnswers(); }}
                                         >{option}{#if q.recommended === oi}<span class="plan-recommended-badge">recommended</span>{/if}</button>
                                     {/each}
@@ -1640,7 +1729,7 @@
                             </div>
                         </div>
                     {/if}
-                    {@const orphanNarration = flowNarration.filter(l => !l.node_id || !flowSteps.some(st => st.node_id === l.node_id))}
+                    {const orphanNarration = $derived(flowNarration.filter(l => !l.node_id || !flowSteps.some(st => st.node_id === l.node_id)))}
                     {#each orphanNarration as line}
                         <div class="flow-narration">{@html renderMarkdown(line.message)}</div>
                     {/each}
@@ -1703,7 +1792,7 @@
             {#if repoPickerOpen}
                 <div class="repo-dropdown">
                     {#each localRepos as repo}
-                        <button class="repo-option" class:active={activeRepo?.name === repo.name}
+                        <button class={["repo-option", { "active": activeRepo?.name === repo.name }]}
                             onclick={() => { selectRepo(repo); persistUserRepoPick(repo); }}>
                             {repo.name}
                         </button>
@@ -1723,9 +1812,9 @@
                     <div class="repo-dropdown">
                         <div class="branch-list-label">Local branches</div>
                         {#each branches as branch}
-                            {@const isCurrent = branch === activeBranch}
-                            <div class="branch-row" class:active={isCurrent}>
-                                <button class="repo-option branch-select" class:active={isCurrent}
+                            {const isCurrent = $derived(branch === activeBranch)}
+                            <div class={["branch-row", { "active": isCurrent }]}>
+                                <button class={["repo-option branch-select", { "active": isCurrent }]}
                                     onclick={() => selectBranch(branch)}
                                     title={isCurrent ? 'Current branch' : 'Checkout ' + branch}>
                                     {branch}
@@ -1745,7 +1834,7 @@
                             <div class="new-branch-row">
                                 <input type="text" bind:value={newBranchName} placeholder="new-branch-name"
                                     onkeydown={(e) => { if (e.key === 'Enter') createBranch(); if (e.key === 'Escape') { newBranchMode = false; newBranchName = ''; } }}
-                                    autofocus />
+                                    {@attach (element) => { element.focus(); }} />
                                 <button class="repo-option create" onclick={createBranch} disabled={!newBranchName.trim()}>Create</button>
                             </div>
                             <button class="branch-base-toggle" onclick={toggleRemoteList}>
@@ -1753,21 +1842,20 @@
                             </button>
                             {#if showRemoteList}
                                 <div class="branch-base-list">
-                                    <button class="repo-option base-option" class:active={newBranchBase === activeBranch}
+                                    <button class={["repo-option base-option", { "active": newBranchBase === activeBranch }]}
                                         onclick={() => { newBranchBase = activeBranch; showRemoteList = false; }}>
                                         {activeBranch || 'HEAD'} (current)
                                     </button>
                                     {#each branches as b}
                                         {#if b !== activeBranch}
-                                            <button class="repo-option base-option" class:active={newBranchBase === b}
+                                            <button class={["repo-option base-option", { "active": newBranchBase === b }]}
                                                 onclick={() => { newBranchBase = b; showRemoteList = false; }}>
                                                 {b}
                                             </button>
                                         {/if}
                                     {/each}
                                     {#each remoteBranches as rb}
-                                        {@const localName = rb.includes('/') ? rb.split('/').slice(1).join('/') : rb}
-                                        <button class="repo-option base-option remote" class:active={newBranchBase === rb}
+                                        <button class={["repo-option base-option remote", { "active": newBranchBase === rb }]}
                                             onclick={() => { newBranchBase = rb; showRemoteList = false; }}
                                             title="Create from remote branch">
                                             {rb}
@@ -1783,19 +1871,19 @@
             </div>
         {/if}
         <div class="server-picker-wrap">
-            <button class="repo-chip server" onclick={toggleServerPicker} title="Choose which AI server this chat talks to">
+            <button disabled={dispatching || tabLoading} class="repo-chip server" onclick={toggleServerPicker} title="Choose which AI server this chat talks to">
                 {activeServer ? '✦ ' + (customNames[activeServer] || activeServer) : '✦ ' + (defaultServer ? 'Default: ' + defaultServer : 'Default: not set')} <span class="chip-arrow">▾</span>
             </button>
             {#if serverPickerOpen}
                 <div class="repo-dropdown">
-                    <button class="repo-option" class:active={activeServer === null}
+                    <button class={["repo-option", { "active": activeServer === null }]}
                         onclick={() => selectChatServer(null)}
                         title={defaultServer ? 'Route to the default server set in Settings' : 'No default server set — pick one in Settings'}>
                         {defaultServer ? 'Default: ' + defaultServer : 'Default: not set'}
                     </button>
                     <div class="repo-section-label">Internal</div>
                     {#each internalServers as server}
-                        <button class="repo-option" class:active={activeServer === server.name}
+                        <button class={["repo-option", { "active": activeServer === server.name }]}
                             onclick={() => selectChatServer(server.name)}
                             title={server.running ? serverLabel(server) + ' is running' : serverLabel(server) + ' is not running'}>
                             {serverLabel(server)}{#if !server.running} <span class="server-offline">●</span>{/if}
@@ -1803,7 +1891,7 @@
                     {/each}
                     <div class="repo-section-label">External</div>
                     {#each externalServers as server}
-                        <button class="repo-option" class:active={activeServer === server.name}
+                        <button class={["repo-option", { "active": activeServer === server.name }]}
                             onclick={() => selectChatServer(server.name)}
                             title={server.running ? serverLabel(server) + ' is running' : serverLabel(server) + ' is not running'}>
                             {serverLabel(server)}{#if !server.running} <span class="server-offline">●</span>{/if}
@@ -1816,18 +1904,18 @@
             {/if}
         </div>
         <div class="flow-picker-wrap">
-            <button class="repo-chip flow" onclick={toggleFlowPicker} title="Route this chat's messages through a flow">
+            <button disabled={dispatching || tabLoading} class="repo-chip flow" onclick={toggleFlowPicker} title="Route this chat's messages through a flow">
                 {activeFlow ? '⧉ ' + (activeFlowName() || 'Flow') : '⧉ No flow'} <span class="chip-arrow">▾</span>
             </button>
             {#if flowPickerOpen}
                 <div class="repo-dropdown">
-                    <button class="repo-option" class:active={activeFlow === null}
+                    <button class={["repo-option", { "active": activeFlow === null }]}
                         onclick={() => selectChatFlow(null)}
                         title="Send messages directly to the AI server">
                         No flow
                     </button>
                     {#each chatFlows.filter(f => f.valid) as flow}
-                        <button class="repo-option" class:active={activeFlow === flow.id}
+                        <button class={["repo-option", { "active": activeFlow === flow.id }]}
                             onclick={() => selectChatFlow(flow)}
                             title={'Route messages through the "' + flow.name + '" flow'}>
                             {flow.name}
@@ -1848,7 +1936,7 @@
             {#if toolPickerOpen}
                 <div class="repo-dropdown">
                     {#each TOOL_ROUND_OPTIONS as opt}
-                        <button class="repo-option" class:active={maxToolCalls === opt}
+                        <button class={["repo-option", { "active": maxToolCalls === opt }]}
                             onclick={() => selectToolRounds(opt)}
                             title={opt === 0 ? 'No per-node tool-call limit' : 'Up to ' + opt + ' tool rounds per node'}>
                             {opt === 0 ? '∞ Unlimited' : opt + ' rounds'}
@@ -1884,41 +1972,46 @@
             <button class="toolbar-btn" title="Horizontal rule" onclick={() => insertMd('hr')}>―</button>
             <span class="toolbar-sep"></span>
             <button
-                class="toolbar-btn perm-btn"
-                class:perm-manual={toolPermission === 'manual'}
-                class:perm-allow={toolPermission !== 'manual'}
+                disabled={dispatching || tabLoading}
+                class={["toolbar-btn perm-btn", { "perm-manual": toolPermission === 'manual', "perm-allow": toolPermission !== 'manual' }]}
                 title={toolPermission === 'manual'
                     ? 'Tool calls: manual — every tool call asks for approval. Click to allow all.'
                     : 'Tool calls: allow all — the agent runs tools without asking. Click to require manual approval.'}
                 onclick={() => {
                     const next = toolPermission === 'manual' ? 'allow_all' : 'manual';
                     toolPermission = next;
-                    // Push the change to an in-flight flow run immediately so
-                    // switching to allow all takes effect on the next tool
-                    // call without waiting for another approval prompt.
-                    if (session && sending) {
-                        api.setToolPermission(session.id, next === 'manual').catch(() => {});
-                    }
                 }}
             >{toolPermission === 'manual' ? '🔒 Manual' : '🔓 Allow all'}</button>
             <div class="chat-tool-picker-wrap">
                 <button
-                    class="toolbar-btn"
-                    class:chat-tools-filtered={chatDisabledTools.size > 0}
+                    class={["toolbar-btn", { "chat-tools-filtered": chatDisabledTools.size > 0 }]}
                     onclick={toggleChatToolPicker}
                     title="Tools available to this chat — narrows the global allow-list and per-node selections"
                 >🧰 {chatToolsLabel()} <span class="chip-arrow">▾</span></button>
                 {#if chatToolPickerOpen}
                     <div class="chat-tool-dropdown">
                         {#each chatToolDefs as tool (tool.name)}
+                            {const enabled = $derived(!chatDisabledTools.has(tool.name))}
                             <label class="chat-tool-option">
                                 <input
                                     type="checkbox"
-                                    checked={!chatDisabledTools.has(tool.name)}
+                                    disabled={dispatching || tabLoading}
+                                    checked={enabled}
                                     onchange={() => toggleChatTool(tool.name)}
                                 />
                                 <span class="chat-tool-name">{tool.name}</span>
                                 {#if tool.dangerous}<span class="chat-tool-warn">⚠</span>{/if}
+                                {#if enabled}
+                                    <button
+                                        type="button"
+                                        disabled={dispatching || tabLoading}
+                                        class={["chat-tool-force", { "active": chatForcedManualTools.has(tool.name) }]}
+                                        title={chatForcedManualTools.has(tool.name)
+                                            ? 'Force manual approval ON — this tool always asks before running, even in allow-all mode. Click to remove.'
+                                            : 'Force manual approval — this tool always asks before running, even in allow-all mode.'}
+                                        onclick={(e) => { e.preventDefault(); toggleChatToolForced(tool.name); }}
+                                    >🔒</button>
+                                {/if}
                             </label>
                         {/each}
                         {#if chatToolDefs.length === 0}
@@ -1928,14 +2021,29 @@
                 {/if}
             </div>
             {#if contextUsage && contextUsage.context_window > 0}
-                {@const frac = contextUsage.fraction}
-                {@const pct = Math.round(frac * 100)}
-                {@const ringColor = frac >= 0.85 ? 'var(--error)' : frac >= 0.6 ? 'var(--warning)' : 'var(--accent)'}
+                {const frac = $derived(contextUsage.fraction)}
+                {const pct = $derived(Math.round(frac * 100))}
+                {const ringColor = $derived(frac >= 0.85 ? 'var(--error)' : frac >= 0.6 ? 'var(--warning)' : 'var(--accent)')}
                 <div
-                    class="context-ring"
-                    class:compacting={frac >= 0.85}
+                    class={["context-ring", { "compacting": frac >= 0.85 }]}
+                    role="button"
+                    tabindex="0"
+                    aria-label={`Context window: ${pct}% used`}
+                    aria-expanded={contextRingHover || contextRingFocused}
                     onmouseenter={() => contextRingHover = true}
                     onmouseleave={() => contextRingHover = false}
+                    onfocus={() => contextRingFocused = true}
+                    onblur={() => contextRingFocused = false}
+                    onclick={() => contextRingFocused = !contextRingFocused}
+                    onkeydown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            contextRingFocused = !contextRingFocused;
+                        } else if (e.key === 'Escape') {
+                            contextRingHover = false;
+                            contextRingFocused = false;
+                        }
+                    }}
                 >
                     <svg width="25" height="25" viewBox="0 0 26 26">
                         <circle cx="13" cy="13" r="10" fill="none" stroke="var(--bg-tertiary)" stroke-width="3" />
@@ -1949,7 +2057,7 @@
                         />
                     </svg>
                     <span class="context-ring-label">{pct}%</span>
-                    {#if contextRingHover}
+                    {#if contextRingHover || contextRingFocused}
                         <div class="context-ring-bubble">
                             <div class="bubble-title">Context window</div>
                             <div>~{contextUsage.used_tokens.toLocaleString()} / {contextUsage.context_window.toLocaleString()} tokens ({pct}%)</div>
@@ -2659,6 +2767,22 @@
         color: var(--warning);
         font-size: 10px;
     }
+    .chat-tool-force {
+        background: none;
+        border: none;
+        padding: 0 2px;
+        font-size: 10px;
+        cursor: pointer;
+        opacity: 0.35;
+        filter: grayscale(1);
+    }
+    .chat-tool-force:hover {
+        opacity: 0.8;
+    }
+    .chat-tool-force.active {
+        opacity: 1;
+        filter: none;
+    }
     .tool-conflict-prompt {
         margin: 6px 12px;
         padding: 8px;
@@ -2846,21 +2970,8 @@
         transition: opacity 0.1s;
         flex-shrink: 0;
     }
-    .branch-row:hover .branch-delete, .branch-row:hover .branch-pull { opacity: 0.7; }
+    .branch-row:hover .branch-delete { opacity: 0.7; }
     .branch-delete:hover { opacity: 1 !important; background: color-mix(in srgb, var(--error, #f7768e) 20%, transparent); }
-    .branch-pull {
-        background: transparent;
-        border: none;
-        cursor: pointer;
-        font-size: 11px;
-        padding: 4px 6px;
-        border-radius: 4px;
-        opacity: 0;
-        transition: opacity 0.1s;
-        flex-shrink: 0;
-        color: var(--accent);
-    }
-    .branch-pull:hover { opacity: 1 !important; background: color-mix(in srgb, var(--accent) 20%, transparent); }
     .new-branch-row {
         display: flex;
         gap: 4px;

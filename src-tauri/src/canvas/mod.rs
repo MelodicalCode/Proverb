@@ -155,7 +155,7 @@ static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Run `f` while holding the store lock. Poisoned locks are recovered: a
 /// panic inside one command must not wedge every later store access.
 fn with_store<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
-    let guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     f()
 }
 

@@ -11,7 +11,7 @@ mod terminal;
 mod canvas;
 mod flow_runner;
 
-use tauri::{Manager, State};
+use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -115,6 +115,7 @@ pub fn run() {
             session::set_session_server,
             session::set_session_flow,
             session::set_session_disabled_tools,
+            session::set_session_forced_manual_tools,
             session::get_session_flow,
             session::rename_session,
             session::close_session,
@@ -173,6 +174,7 @@ pub fn run() {
             flow_runner::resolve_tool_approval,
             flow_runner::set_tool_permission,
             flow_runner::set_chat_disabled_tools,
+            flow_runner::set_chat_forced_manual_tools,
             flow_runner::resolve_plan_questions,
             // Terminal
             terminal::spawn_terminal,
@@ -229,6 +231,7 @@ pub fn run() {
             if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }) {
                 let state = app.state::<server::ServerState>();
                 state.shutdown_all();
+                app.state::<terminal::TerminalState>().shutdown(app);
             }
         });
 }

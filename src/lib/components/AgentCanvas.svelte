@@ -3,6 +3,7 @@
     import { listen } from '@tauri-apps/api/event';
     import { api } from '$lib/api/tauri.js';
     import { simulateFlowPass } from '$lib/flowSimulation.js';
+    import { createSaveQueue, createCanvasTaskScope } from '$lib/agentCanvasLifecycle.js';
     import { save as saveFileDialog, open as openFileDialog } from '@tauri-apps/plugin-dialog';
 
     let { onClose } = $props();
@@ -39,6 +40,7 @@
     let instructionDraft = $state(''); // textarea draft; committed on Done/Escape/outside click
     let pendingEdge = $state(null); // { fromId, x, y } while dragging from a connector
     // { fromId, x, y } — connector dropped on empty canvas; node-type picker open
+    /** @type {{ fromId: string, x: number, y: number } | null} */
     let edgeDropPicker = $state(null);
     let loaded = $state(false);
     let servers = $state([]); // available servers for subagent node selection
@@ -54,11 +56,16 @@
     const ZOOM_MAX = 3.0;
 
     let surfaceEl = $state(null);
+    /** @type {ReturnType<typeof setTimeout> | null} */
     let saveTimer = null;
-    let saveChain = Promise.resolve(); // serializes autosave writes so they can't interleave
+    const saveQueue = createSaveQueue((e) => console.error('Failed to save flow:', e));
+    const loadScope = createCanvasTaskScope();
+    const simulationScope = createCanvasTaskScope();
+    let destroyed = false;
     // Id of the flow whose content the canvas currently holds. Saves are
     // gated on this so a swap can never write one flow's canvas under
     // another flow's id (cross-flow data clobbering).
+    /** @type {string | null} */
     let loadedFlowId = null;
     // Bumped on every flow swap / canvas reset. Queued saves capture the
     // epoch at queue time and drop themselves at execution time if the
@@ -84,10 +91,17 @@
     // that has content but hasn't been saved yet.
     let unsavedPromptOpen = $state(false);
     let flowMessage = $state(''); // transient status line for export/import feedback
+    /** @type {boolean | null} */
     let flowMessageOk = $state(null); // true = success (green), false = error (red), null = default
     let validationDropdownOpen = $state(false); // expands the error pill into the full list
+    /** @type {ReturnType<typeof setTimeout> | null} */
     let flowMessageTimer = null;
-    let dragDepth = 0; // dragenter/leave counter for the drop overlay
+    let dragDepth = $state(0); // dragenter/leave counter for the drop overlay
+
+    /** @param {Element} element */
+    function focusEditor(element) {
+        if (element instanceof HTMLElement) element.focus();
+    }
 
     function uid(prefix) {
         // Random suffix: idCounter resets to 0 on every component mount, so
@@ -120,24 +134,21 @@
     // it at EXECUTION time: if a flow swap (or any other canvas-content
     // change) happened while the write sat in the chain, the snapshot is
     // STALE — it holds the OLD flow's content — and writing it now would
-    // clobber the current flow. Stale writes are dropped; callers that
+    // clobber the current flow. Stale writes reject; callers that
     // flush before bumping the epoch (await flushSave()) ensure the old
     // content is persisted first.
     function queueSave(id, name, data, epoch) {
-        saveChain = saveChain
-            .then(() => {
-                if (epoch !== canvasEpoch) {
-                    console.warn('[save] dropped stale queued save', { id, epoch, canvasEpoch });
-                    return;
-                }
-                return api.saveFlow(id, name, data);
-            })
-            .catch((e) => console.error('Failed to save flow:', e));
-        return saveChain;
+        return saveQueue.enqueue(() => {
+            if (destroyed || epoch !== canvasEpoch) {
+                throw new Error('Canvas changed before the flow could be saved');
+            }
+            return api.saveFlow(id, name, data);
+        });
     }
 
     function scheduleSave() {
         if (saveTimer) clearTimeout(saveTimer);
+        if (destroyed || loadedFlowId !== activeFlowId) return;
         // Capture the flow id/name AT MUTATION time: the debounced timer
         // fires later, possibly after a flow swap has reassigned
         // activeFlowId — saving then would write the old canvas under the
@@ -155,7 +166,9 @@
         saveTimer = setTimeout(() => {
             saveTimer = null;
             if (!id || id === NEW_FLOW_ID) return;
-            queueSave(id, name, data, epoch);
+            void queueSave(id, name, data, epoch).catch(() => {
+                if (!destroyed && epoch === canvasEpoch) showFlowMessage('Failed to save flow', false);
+            });
         }, 120);
     }
 
@@ -179,10 +192,11 @@
         if (activeFlowId && activeFlowId !== NEW_FLOW_ID && loadedFlowId === activeFlowId) {
             return queueSave(activeFlowId, activeFlowName, snapshot(), canvasEpoch);
         }
-        return saveChain;
+        return saveQueue.idle();
     }
 
-    async function loadFlowIntoCanvas(id) {
+    async function loadFlowIntoCanvas(id, generation = loadScope.begin()) {
+        if (!loadScope.current(generation)) return;
         // Cancel any pending debounced autosave BEFORE loading: if it fired
         // after the swap it would write the NEW flow's canvas under the OLD
         // flow's id (cross-flow clobbering). Callers await flushSave()
@@ -197,12 +211,16 @@
         canvasEpoch++;
         // Track which flow's content the canvas currently holds, so saves
         // can never write one flow's canvas under another flow's id.
-        loadedFlowId = id;
+        loadedFlowId = null;
+        endSimulation();
         try {
             const data = await api.loadFlow(id);
+            if (!loadScope.current(generation)) return;
             nodes = data.nodes || [];
             edges = withParallel(data.edges || []);
+            loadedFlowId = id;
         } catch (e) {
+            if (!loadScope.current(generation)) return;
             // Load failed: the canvas still holds the PREVIOUS flow's
             // content. Mark it as belonging to no flow so autosaves can't
             // write it under this (or any) flow's id.
@@ -247,6 +265,7 @@
         const epochAtSwap = viewEpoch;
         const panAtSwap = { x: panX, y: panY };
         tick().then(() => {
+            if (!loadScope.current(generation)) return;
             // Force the compositor to re-rasterize the zoom layer with the
             // NEW flow's content (see nudgeLayerRepaint): without this the
             // WebView can keep showing the previous flow's stale texture.
@@ -269,12 +288,15 @@
     const NEW_FLOW_ID = '__new__'; // virtual "New Flow" option: unsaved, clear canvas
 
     async function load() {
+        const generation = loadScope.begin();
         try {
             await refreshFlows();
+            if (!loadScope.current(generation)) return;
             let activeId = null;
             try {
                 activeId = await api.getActiveFlowId();
             } catch { /* ignore */ }
+            if (!loadScope.current(generation)) return;
             if (!activeId || !flows.some(f => f.id === activeId)) {
                 activeId = flows[0]?.id || null;
             }
@@ -282,7 +304,8 @@
             activeFlowName = flows.find(f => f.id === activeId)?.name || 'Untitled Flow';
             if (activeId) {
                 await api.setActiveFlow(activeId).catch(() => {});
-                await loadFlowIntoCanvas(activeId);
+                if (!loadScope.current(generation)) return;
+                await loadFlowIntoCanvas(activeId, generation);
             } else {
                 // No flows exist yet: start on a clear "New Flow" canvas.
                 activeFlowId = NEW_FLOW_ID;
@@ -293,9 +316,12 @@
         } catch (e) {
             console.error('Failed to load canvas:', e);
         }
+        if (!loadScope.current(generation)) return;
         loaded = true;
         seedBounds();
-        tick().then(() => centerOnContent());
+        tick().then(() => {
+            if (loadScope.current(generation)) centerOnContent();
+        });
     }
 
     load();
@@ -330,10 +356,19 @@
 
     async function selectFlow(id) {
         flowPickerOpen = false;
+        if (id === activeFlowId && id !== NEW_FLOW_ID) return;
+        const generation = loadScope.begin();
+        try {
+            await flushSave();
+        } catch (e) {
+            if (loadScope.current(generation)) showFlowMessage('Failed to save flow — switch cancelled', false);
+            return;
+        }
+        if (!loadScope.current(generation)) return;
         // Re-selecting the current option (e.g. "New Flow" while already on it)
         // still resets the canvas to a clear state.
         if (id === NEW_FLOW_ID) {
-            await flushSave(); // persist pending edits BEFORE invalidating the epoch
+            endSimulation();
             canvasEpoch++; // invalidate any queued saves from the old flow
             activeFlowId = NEW_FLOW_ID;
             activeFlowName = 'New Flow';
@@ -347,12 +382,10 @@
             clearValidation();
             return;
         }
-        if (id === activeFlowId) return;
-        await flushSave(); // persist pending edits BEFORE the epoch bump in loadFlowIntoCanvas
         activeFlowId = id;
         activeFlowName = flows.find(f => f.id === id)?.name || 'Untitled Flow';
         api.setActiveFlow(id).catch((e) => console.error('Failed to set active flow:', e));
-        await loadFlowIntoCanvas(id);
+        await loadFlowIntoCanvas(id, generation);
     }
 
     function openSaveBubble(e) {
@@ -363,15 +396,19 @@
         saveBubbleOpen = true;
     }
 
-    // Attempt to close the canvas. A "New Flow" with unsaved nodes prompts
-    // first; saved flows autosave so they close immediately.
-    function requestClose() {
+    // All modal dismissals use this guard. Named flows close only once the
+    // latest snapshot has been persisted successfully.
+    export async function requestClose() {
         if (activeFlowId === NEW_FLOW_ID && nodes.length > 0) {
             unsavedPromptOpen = true;
             return;
         }
-        flushSave();
-        onClose();
+        try {
+            await flushSave();
+            if (!destroyed) onClose();
+        } catch (e) {
+            if (!destroyed) showFlowMessage('Failed to save flow — close cancelled', false);
+        }
     }
 
     function discardAndClose() {
@@ -386,6 +423,8 @@
             const flow = await api.createFlow(name);
             await queueSave(flow.id, name, snapshot(), canvasEpoch);
             await refreshFlows();
+            if (destroyed) return;
+            loadScope.begin();
             canvasEpoch++; // canvas now belongs to the new flow
             activeFlowId = flow.id;
             activeFlowName = name;
@@ -402,12 +441,14 @@
     async function confirmSaveBubble() {
         const name = saveBubbleName.trim() || 'Untitled Flow';
         saveBubbleOpen = false;
-        await flushSave(); // persist pending edits BEFORE the epoch bump below
         try {
+            await flushSave(); // a failed flush must not create or adopt a new flow
             const flow = await api.createFlow(name);
             // Copy the current canvas content into the new flow.
             await queueSave(flow.id, name, snapshot(), canvasEpoch);
             await refreshFlows();
+            if (destroyed) return;
+            loadScope.begin();
             canvasEpoch++; // canvas now belongs to the new flow
             activeFlowId = flow.id;
             activeFlowName = name;
@@ -443,11 +484,13 @@
         if (flows.length <= 1) return;
         if (activeFlowId === NEW_FLOW_ID) return;
         const id = activeFlowId;
-        await flushSave(); // persist pending edits BEFORE the epoch bump below
         try {
+            await flushSave();
             await api.deleteFlow(id);
             await refreshFlows();
             // Always reset to a clear "New Flow" canvas after deleting.
+            loadScope.begin();
+            endSimulation();
             canvasEpoch++; // invalidate any queued saves from the deleted flow
             activeFlowId = NEW_FLOW_ID;
             activeFlowName = 'New Flow';
@@ -466,7 +509,9 @@
         }
     }
 
+    /** @param {string} text @param {boolean | null} [ok] */
     function showFlowMessage(text, ok = null) {
+        if (destroyed) return;
         flowMessage = text;
         flowMessageOk = ok;
         // The validation-error pill stays until dismissed; other messages
@@ -478,8 +523,8 @@
 
     async function exportActiveFlow() {
         if (!activeFlowId) return;
-        flushSave();
         try {
+            await flushSave();
             const path = await saveFileDialog({
                 defaultPath: `${(activeFlowName || 'flow').replace(/[^\w\- ]+/g, '_')}.json`,
                 filters: [{ name: 'JSON', extensions: ['json'] }],
@@ -668,6 +713,9 @@
     let zoomLayerEl = $state(null);
     let surfaceGridEl = $state(null); // .canvas-inner: grid painted via background
     let panRaf = 0;
+    let repaintRaf = 0;
+    /** @type {null | (() => void)} */
+    let activePanCleanup = null;
     const GRID_CELL = 24; // grid spacing in canvas units
 
     function applyLayerTransformTo(layerEl, gridEl) {
@@ -712,7 +760,10 @@
         el.style.opacity = '0.999';
         void el.offsetWidth; // forced reflow: flush the style change
         applyLayerTransform();
-        requestAnimationFrame(() => {
+        if (repaintRaf) cancelAnimationFrame(repaintRaf);
+        repaintRaf = requestAnimationFrame(() => {
+            repaintRaf = 0;
+            if (destroyed) return;
             el.style.opacity = '';
             applyLayerTransform();
         });
@@ -1010,6 +1061,7 @@
         const cy = panY + vy / oldZoom;
         zoom = newZoom;
         await tick();
+        if (destroyed) return;
         // Keep the canvas point under the cursor fixed: pan = cx - v/newZoom.
         panX = cx - vx / newZoom;
         panY = cy - vy / newZoom;
@@ -1520,6 +1572,7 @@
 
     let validationErrors = $state([]); // messages from the last failed validation
     let validationBadNodeIds = $state([]); // nodes to highlight while validation feedback is fresh
+    /** @type {ReturnType<typeof setTimeout> | null} */
     let validationTimer = null;
 
     // Pure graph checks: returns { errors, badNodeIds }. Empty errors = valid.
@@ -1709,30 +1762,13 @@
     // Active connectors during the simulation walk. An array so parallel
     // fan-out can light every outgoing edge at once.
     let simActiveEdgeIds = $state([]);
-    let simTimeouts = [];
 
     const canSimulate = $derived(
         !!activeFlowId && activeFlowId !== NEW_FLOW_ID && nodes.length > 0
     );
 
-    // Delay that resolves via a tracked timeout so stopSimulation can cancel it.
-    function simDelay(ms) {
-        return new Promise((resolve) => {
-            const id = setTimeout(() => {
-                simTimeouts = simTimeouts.filter(t => t !== id);
-                resolve();
-            }, ms);
-            simTimeouts.push(id);
-        });
-    }
-
-    function clearSimTimeouts() {
-        for (const id of simTimeouts) clearTimeout(id);
-        simTimeouts = [];
-    }
-
-    function endSimulation(message) {
-        clearSimTimeouts();
+    function endSimulation(message = '') {
+        simulationScope.begin();
         simulating = false;
         simActiveNodeIds = new Set();
         simActiveEdgeIds = [];
@@ -1741,33 +1777,34 @@
 
     function stopSimulation() {
         if (!simulating) return;
-        // Clearing the timeouts leaves any pending simDelay promise unresolved,
-        // which abandons the running simulation loop.
         endSimulation();
         showFlowMessage('Simulation stopped');
     }
 
     async function startSimulation() {
-        if (simulating || !canSimulate) return;
+        if (destroyed || simulating || !canSimulate || loadedFlowId !== activeFlowId) return;
         const start = nodes.find(n => n.type === 'input');
         if (!start) return;
+        const generation = simulationScope.begin();
+        const isCurrent = () => simulationScope.current(generation) && simulating;
         simulating = true;
         simActiveNodeIds = new Set([start.id]);
         simActiveEdgeIds = [];
 
         const graph = JSON.parse(JSON.stringify({ nodes, edges }));
-        while (simulating) {
+        while (isCurrent()) {
             await simulateFlowPass({
                 ...graph,
-                delay: simDelay,
-                isRunning: () => simulating,
+                delay: (ms) => simulationScope.delay(ms, generation),
+                isRunning: isCurrent,
                 onUpdate: ({ nodeIds, edgeIds }) => {
+                    if (!isCurrent()) return;
                     simActiveNodeIds = nodeIds;
                     simActiveEdgeIds = edgeIds;
                 },
             });
-            if (!simulating) return;
-            await simDelay(400);
+            if (!isCurrent()) return;
+            await simulationScope.delay(400, generation);
         }
     }
 
@@ -2022,6 +2059,7 @@
     // Pan the virtual viewport from an empty-space right-press. A small
     // movement threshold keeps accidental jitter from starting a pan.
     function startPan(e) {
+        activePanCleanup?.();
         // Incremental deltas: each move applies the delta since the previous
         // event to the CURRENT pan, so the gesture never computes against a
         // stale origin.
@@ -2056,6 +2094,7 @@
             scheduleLayerTransform();
         };
         const onUp = () => {
+            activePanCleanup = null;
             window.removeEventListener('pointermove', onMove);
             window.removeEventListener('pointerup', onUp);
             window.removeEventListener('pointercancel', onUp);
@@ -2066,11 +2105,28 @@
         };
         window.addEventListener('pointermove', onMove);
         window.addEventListener('pointerup', onUp);
+        activePanCleanup = onUp;
         // A cancelled pointer (e.g. the WebView stealing the gesture) must
         // tear the pan down too, or its move/up listeners dangle and fight
         // the next gesture's listeners.
         window.addEventListener('pointercancel', onUp);
     }
+
+    onDestroy(() => {
+        destroyed = true;
+        canvasEpoch++;
+        viewEpoch++;
+        loadScope.dispose();
+        endSimulation();
+        simulationScope.dispose();
+        if (saveTimer) clearTimeout(saveTimer);
+        if (flowMessageTimer) clearTimeout(flowMessageTimer);
+        if (validationTimer) clearTimeout(validationTimer);
+        if (panRaf) cancelAnimationFrame(panRaf);
+        if (repaintRaf) cancelAnimationFrame(repaintRaf);
+        activePanCleanup?.();
+        cleanupRunListeners();
+    });
 </script>
 
 <svelte:window onkeydown={onSurfaceKeydown} />
@@ -2082,10 +2138,9 @@
     </div>
     <div class="canvas-body">
     <div
-        class="canvas-surface"
-        class:placing={armedType}
-        class:panning
-        class:dropping={dragDepth > 0}
+        class={['canvas-surface', { placing: armedType, panning, dropping: dragDepth > 0 }]}
+        role="region"
+        aria-label="Flow graph"
         bind:this={surfaceEl}
         onpointerdown={onSurfacePointerDown}
         ondragstart={onNativeDragStart}
@@ -2123,24 +2178,32 @@
                     </marker>
                 </defs>
                 {#each edges as edge (edge.id)}
-                    {@const geo = edgeGeometry(edge)}
-                    {@const lbl = edgeLabel(edge)}
-                    {@const loop = isLoopEdge(edge)}
-                    {@const fwd = loop ? offsetLine(geo, 5) : geo}
-                    {@const ret = loop ? offsetLine(geo, -5) : geo}
+                    {const geo = $derived(edgeGeometry(edge))}
+                    {const lbl = $derived(edgeLabel(edge))}
+                    {const loop = $derived(isLoopEdge(edge))}
+                    {const fwd = $derived(loop ? offsetLine(geo, 5) : geo)}
+                    {const ret = $derived(loop ? offsetLine(geo, -5) : geo)}
                     {#if geo}
                         <line
                             class="edge-hit"
+                            role="button"
+                            tabindex="0"
+                            aria-label="Select connection"
                             x1={geo.x1} y1={geo.y1} x2={geo.x2} y2={geo.y2}
                             onpointerdown={(e) => { e.stopPropagation(); selectedEdgeId = edge.id; selectedNodeId = null; }}
+                            onkeydown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    selectedEdgeId = edge.id;
+                                    selectedNodeId = null;
+                                }
+                            }}
                         />
                         {#if loop}
                             <!-- Reciprocal pair: forward line + return line, side by side -->
                             <line
-                                class="edge"
-                                class:selected={selectedEdgeId === edge.id}
-                                class:sim-edge-active={simActiveEdgeIds.includes(edge.id)}
-                                class:edge-parallel={edge.parallel === true}
+                                class={["edge", { "selected": selectedEdgeId === edge.id, "sim-edge-active": simActiveEdgeIds.includes(edge.id), "edge-parallel": edge.parallel === true }]}
                                 x1={ret.x1} y1={ret.y1} x2={ret.x2} y2={ret.y2}
                                 markerEnd={selectedEdgeId === edge.id
                                     ? 'url(#arrowhead-selected)'
@@ -2149,12 +2212,7 @@
                             />
                         {/if}
                         <line
-                            class="edge"
-                            class:selected={selectedEdgeId === edge.id}
-                            class:sim-edge-active={simActiveEdgeIds.includes(edge.id)}
-                            class:edge-parallel={edge.parallel === true}
-                            class:edge-yes={lbl === 'yes'}
-                            class:edge-no={lbl === 'no'}
+                            class={["edge", { "selected": selectedEdgeId === edge.id, "sim-edge-active": simActiveEdgeIds.includes(edge.id), "edge-parallel": edge.parallel === true, "edge-yes": lbl === 'yes', "edge-no": lbl === 'no' }]}
                             x1={fwd.x1} y1={fwd.y1} x2={fwd.x2} y2={fwd.y2}
                             markerEnd={selectedEdgeId === edge.id
                                 ? 'url(#arrowhead-selected)'
@@ -2164,9 +2222,9 @@
                                 : 'url(#arrowhead)'}
                         />
                         {#if lbl}
-                            {@const mx = (geo.x1 + geo.x2) / 2}
-                            {@const my = (geo.y1 + geo.y2) / 2}
-                            <g class="edge-label" class:edge-label-yes={lbl === 'yes'} class:edge-label-no={lbl === 'no'} class:edge-label-parallel={lbl === 'parallel'}>
+                            {const mx = $derived((geo.x1 + geo.x2) / 2)}
+                            {const my = $derived((geo.y1 + geo.y2) / 2)}
+                            <g class={["edge-label", { "edge-label-yes": lbl === 'yes', "edge-label-no": lbl === 'no', "edge-label-parallel": lbl === 'parallel' }]}>
                                 <rect x={mx - (lbl === 'parallel' ? 30 : 16)} y={my - 9} width={lbl === 'parallel' ? 60 : 32} height="18" rx="4" />
                                 <text x={mx} y={my} text-anchor="middle" dy="4">{lbl === 'yes' ? 'Yes' : lbl === 'no' ? 'No' : 'Parallel'}</text>
                             </g>
@@ -2174,6 +2232,16 @@
                         {#if selectedEdgeId === edge.id}
                             <g
                                 class="edge-delete"
+                                role="button"
+                                tabindex="0"
+                                aria-label="Delete connection"
+                                onkeydown={(e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        deleteEdge(edge.id);
+                                    }
+                                }}
                                 transform="translate({(geo.x1 + geo.x2) / 2}, {lbl ? (geo.y1 + geo.y2) / 2 - 26 : (geo.y1 + geo.y2) / 2})"
                                 onclick={(e) => { e.stopPropagation(); deleteEdge(edge.id); }}
                             >
@@ -2184,9 +2252,9 @@
                     {/if}
                 {/each}
                 {#if pendingEdge}
-                    {@const from = nodes.find(n => n.id === pendingEdge.fromId)}
+                    {const from = $derived(nodes.find(n => n.id === pendingEdge.fromId))}
                     {#if from}
-                        {@const c = nodeCenter(from)}
+                        {const c = $derived(nodeCenter(from))}
                         <line class="edge pending" x1={c.x} y1={c.y} x2={pendingEdge.x} y2={pendingEdge.y} markerEnd="url(#arrowhead)" />
                     {/if}
                 {/if}
@@ -2199,18 +2267,20 @@
             </svg>
 
             {#each nodes as node (node.id)}
-                {@const runStatus = nodeRunStatus(node.id)}
-                {@const nw = nodeW(node)}
-                {@const nh = nodeH(node)}
+                {const runStatus = $derived(nodeRunStatus(node.id))}
+                {const nw = $derived(nodeW(node))}
+                {const nh = $derived(nodeH(node))}
                 <div
                     class={['node', `node-${node.type}`, (selectedNodeId === node.id || selectedNodeIds.has(node.id)) ? 'selected' : '', shotMenuFor === node.id ? 'menu-open' : '', runStatus ? `run-${runStatus}` : '', simActiveNodeIds.has(node.id) ? 'sim-active' : '', validationBadNodeIds.includes(node.id) ? 'validation-error' : '', draggingNodeId === node.id ? 'dragging' : ''].join(' ')}
                     data-node-id={node.id}
+                    role="group"
+                    aria-label={node.label}
                     style="left: {node.x}px; top: {node.y}px; width: {nw}px; height: {nh}px;"
                     onpointerdown={(e) => startNodeDrag(e, node)}
                     ondblclick={() => startRename(node)}
                 >
                     {#if ['input', 'plan', 'decision', 'review', 'step', 'output'].includes(node.type)}
-                        {@const gradId = `shape-grad-${node.id}`}
+                        {const gradId = $derived(`shape-grad-${node.id}`)}
                         <!-- Shaped nodes: an inline SVG paints the shape (gradient
                              fill + shape-hugging stroke border). The parent .node
                              is pointer-events:none; the path re-enables hit-testing
@@ -2219,7 +2289,7 @@
                         <svg class="node-shape-svg" width={nw} height={nh} aria-hidden="true">
                             <defs>
                                 <linearGradient id={gradId} x1="0" y1="0" x2="0.6" y2="1">
-                                    <stop offset="0%" class={`stop-a type-${node.type}`} class:selected={selectedNodeId === node.id || selectedNodeIds.has(node.id)} />
+                                    <stop offset="0%" class={[`stop-a type-${node.type}`, { "selected": selectedNodeId === node.id || selectedNodeIds.has(node.id) }]} />
                                     <stop offset="60%" class={`stop-b type-${node.type}`} />
                                     <stop offset="100%" class={`stop-c type-${node.type}`} />
                                 </linearGradient>
@@ -2236,25 +2306,42 @@
                                 bind:value={renameValue}
                                 onkeydown={(e) => onRenameKeydown(e, node)}
                                 onblur={commitRename}
-                                autofocus
+                                aria-label="Node name"
+                                {@attach focusEditor}
                             />
                         {:else}
-                            <span class="node-label">{node.label}</span>
+                            <button
+                                class="node-label"
+                                aria-label={`Select ${node.label}; F2 to rename`}
+                                onclick={(e) => {
+                                    e.stopPropagation();
+                                    if (e.detail !== 0) return;
+                                    selectedNodeId = node.id;
+                                    selectedNodeIds = new Set([node.id]);
+                                    selectedEdgeId = null;
+                                }}
+                                onkeydown={(e) => {
+                                    if (e.key === 'F2') {
+                                        e.preventDefault();
+                                        startRename(node);
+                                    }
+                                }}
+                            >{node.label}</button>
                         {/if}
                         {#if node.type === 'plan' || node.type === 'step' || node.type === 'review' || node.type === 'decision'}
                             <div
                                 class="node-agent-toggle"
+                                role="group"
+                                aria-label="Agent"
                                 onpointerdown={(e) => e.stopPropagation()}
                             >
                                 <button
-                                    class="agent-opt"
-                                    class:active={(node.agent || 'main') === 'main'}
+                                    class={["agent-opt", { "active": (node.agent || 'main') === 'main' }]}
                                     title="Main Agent"
                                     onclick={(e) => { e.stopPropagation(); setNodeAgent(node, 'main'); }}
                                 >Main</button>
                                 <button
-                                    class="agent-opt"
-                                    class:active={(node.agent || 'subagent') === 'subagent'}
+                                    class={["agent-opt", { "active": (node.agent || 'subagent') === 'subagent' }]}
                                     title="Subagent"
                                     onclick={(e) => { e.stopPropagation(); setNodeAgent(node, 'subagent'); }}
                                 >Sub</button>
@@ -2284,10 +2371,9 @@
                                 onpointerdown={(e) => e.stopPropagation()}
                                 onclick={(e) => { e.stopPropagation(); setNodeLoop(node); }}
                             >{node.loop_on_fail !== false ? '↩ Loop' : '→ Continue'}</button>
-                            <div class="review-controls" onpointerdown={(e) => e.stopPropagation()}>
+                            <div class="review-controls" role="group" aria-label="Review options" onpointerdown={(e) => e.stopPropagation()}>
                                 <button
-                                    class="node-shot-btn"
-                                    class:active={node.screenshot === true}
+                                    class={["node-shot-btn", { "active": node.screenshot === true }]}
                                     title={node.screenshot === true ? 'Screenshot verification ON — click to change the vision server' : 'Screenshot verification OFF — click for options'}
                                     onclick={(e) => {
                                         e.stopPropagation();
@@ -2295,11 +2381,10 @@
                                     }}
                                 >⚙</button>
                                 {#if shotMenuFor === node.id}
-                                    <div class="shot-menu" onclick={(e) => e.stopPropagation()}>
+                                    <div class="shot-menu" role="group" aria-label="Screenshot verification">
                                         <div class="shot-menu-title">Screenshot verification</div>
                                         <button
-                                            class="shot-menu-opt"
-                                            class:active={node.screenshot !== true}
+                                            class={["shot-menu-opt", { "active": node.screenshot !== true }]}
                                             onclick={(e) => {
                                                 e.stopPropagation();
                                                 if (node.screenshot === true) setNodeScreenshot(node);
@@ -2308,8 +2393,7 @@
                                         >No screenshot</button>
                                         <div class="shot-menu-sep"></div>
                                         <button
-                                            class="shot-menu-opt"
-                                            class:active={node.screenshot === true && !node.server}
+                                            class={["shot-menu-opt", { "active": node.screenshot === true && !node.server }]}
                                             onclick={(e) => {
                                                 e.stopPropagation();
                                                 if (node.screenshot !== true) setNodeScreenshot(node);
@@ -2319,8 +2403,7 @@
                                         >Auto (selected / local)</button>
                                         {#each servers as s (s.name)}
                                             <button
-                                                class="shot-menu-opt"
-                                                class:active={node.screenshot === true && node.server === s.name}
+                                                class={["shot-menu-opt", { "active": node.screenshot === true && node.server === s.name }]}
                                                 onclick={(e) => {
                                                     e.stopPropagation();
                                                     if (node.screenshot !== true) setNodeScreenshot(node);
@@ -2339,8 +2422,7 @@
                             </div>
                         {/if}
                         <button
-                            class="node-instruction"
-                            class:has-instruction={!!(node.instruction && node.instruction.trim())}
+                            class={["node-instruction", { "has-instruction": !!(node.instruction && node.instruction.trim()) }]}
                             title={node.instruction ? 'Edit instructions' : 'Add instructions'}
                             onpointerdown={(e) => e.stopPropagation()}
                             onclick={(e) => { e.stopPropagation(); openInstructionEditor(node); }}
@@ -2353,20 +2435,27 @@
                         onclick={(e) => { e.stopPropagation(); deleteNode(node.id); }}
                     >✕</button>
                     {#if node.type !== 'output'}
-                        <span
+                        <button
                             class="connector"
-                            title="Drag to another shape to connect"
+                            title="Drag to another shape to connect, or activate to add a connected node"
+                            aria-label={`Add connection from ${node.label}`}
                             onpointerdown={(e) => startEdgeDrag(e, node)}
-                        ></span>
+                            onclick={(e) => {
+                                e.stopPropagation();
+                                if (e.detail === 0) edgeDropPicker = { fromId: node.id, x: node.x + nodeW(node) / 2, y: node.y + nodeH(node) + 40 };
+                            }}
+                        ></button>
                     {/if}
                 </div>
             {/each}
 
             {#if editingInstructionId}
-                {@const instrNode = nodes.find(n => n.id === editingInstructionId)}
+                {const instrNode = $derived(nodes.find(n => n.id === editingInstructionId))}
                 {#if instrNode}
                     <div
                         class="instruction-editor"
+                        role="group"
+                        aria-label="Node instructions"
                         style="left: {instrNode.x + nodeW(instrNode) + 10}px; top: {instrNode.y}px;"
                         onpointerdown={(e) => e.stopPropagation()}
                         ondblclick={(e) => e.stopPropagation()}
@@ -2380,21 +2469,20 @@
                                 bind:value={instructionDraft}
                                 onkeydown={onInstructionKeydown}
                                 placeholder="Instruction set for this node…"
-                                autofocus
+                                aria-label="Instruction set for this node"
+                                {@attach focusEditor}
                             ></textarea>
                         {/if}
                         <div class="instruction-editor-buttons">
                             {#if instrNode.type !== 'input' && instrNode.type !== 'output'}
                             <button
-                                class="label-btn tools-btn"
-                                class:active={!!instrNode.tools}
+                                class={["label-btn tools-btn", { "active": !!instrNode.tools }]}
                                 title={instrNode.tools ? 'Tools limited for this node' : 'Choose which tools this node may use'}
                                 onclick={() => openToolPanel(instrNode)}
                             >🔧 {instrNode.tools ? instrNode.tools.length + ' allowed' : 'All tools'}</button>
                             {/if}
                             <button
-                                class="label-btn"
-                                class:active={showSystemPrompt}
+                                class={["label-btn", { "active": showSystemPrompt }]}
                                 onclick={() => showSystemPrompt = !showSystemPrompt}
                             >{showSystemPrompt ? '✎ Back' : '👁 System prompt'}</button>
                             <button class="label-btn label-yes active" onclick={commitInstruction}>💾 Save</button>
@@ -2404,10 +2492,12 @@
             {/if}
 
             {#if editingToolsId}
-                {@const toolsNode = nodes.find(n => n.id === editingToolsId)}
+                {const toolsNode = $derived(nodes.find(n => n.id === editingToolsId))}
                 {#if toolsNode}
                     <div
                         class="tool-panel"
+                        role="group"
+                        aria-label="Node tools"
                         style="left: {toolsNode.x + nodeW(toolsNode) + 10}px; top: {toolsNode.y}px;"
                         onpointerdown={(e) => e.stopPropagation()}
                         ondblclick={(e) => e.stopPropagation()}
@@ -2440,6 +2530,8 @@
             {#if edgeDropPicker}
                 <div
                     class="edge-drop-picker"
+                    role="group"
+                    aria-label="Add connected node"
                     style="left: {edgeDropPicker.x}px; top: {edgeDropPicker.y}px;"
                     onpointerdown={(e) => e.stopPropagation()}
                     ondblclick={(e) => e.stopPropagation()}
@@ -2447,13 +2539,7 @@
                     <div class="edge-drop-picker-title">Add connected node</div>
                     {#each PALETTE.filter(p => p.type !== 'input') as item}
                         <button
-                            class="edge-drop-option"
-                            class:shape-input={item.type === 'input'}
-                            class:shape-step={item.type === 'step'}
-                            class:shape-plan={item.type === 'plan'}
-                            class:shape-decision={item.type === 'decision'}
-                            class:shape-review={item.type === 'review'}
-                            class:shape-output={item.type === 'output'}
+                            class={["edge-drop-option", { "shape-input": item.type === 'input', "shape-step": item.type === 'step', "shape-plan": item.type === 'plan', "shape-decision": item.type === 'decision', "shape-review": item.type === 'review', "shape-output": item.type === 'output' }]}
                             title={item.title}
                             onclick={() => placeFromEdgeDrop(item.type)}
                         >{item.label}</button>
@@ -2462,16 +2548,18 @@
             {/if}
 
             {#if selectedEdgeId}
-                {@const selEdge = edges.find(ed => ed.id === selectedEdgeId)}
-                {@const selGeo = selEdge ? edgeGeometry(selEdge) : null}
+                {const selEdge = $derived(edges.find(ed => ed.id === selectedEdgeId))}
+                {const selGeo = $derived(selEdge ? edgeGeometry(selEdge) : null)}
                 {#if selEdge && selGeo && canLabelEdge(selEdge)}
                     <div
                         class="edge-label-picker"
+                        role="group"
+                        aria-label="Connection label"
                         style="left: {(selGeo.x1 + selGeo.x2) / 2 + 18}px; top: {(selGeo.y1 + selGeo.y2) / 2 + 14}px;"
                         onpointerdown={(e) => e.stopPropagation()}
                     >
-                        <button class="label-btn label-yes" class:active={edgeLabel(selEdge) === 'yes'} onclick={() => setEdgeLabel(selEdge.id, 'yes')}>Yes</button>
-                        <button class="label-btn label-no" class:active={edgeLabel(selEdge) === 'no'} onclick={() => setEdgeLabel(selEdge.id, 'no')}>No</button>
+                        <button class={["label-btn label-yes", { "active": edgeLabel(selEdge) === 'yes' }]} onclick={() => setEdgeLabel(selEdge.id, 'yes')}>Yes</button>
+                        <button class={["label-btn label-no", { "active": edgeLabel(selEdge) === 'no' }]} onclick={() => setEdgeLabel(selEdge.id, 'no')}>No</button>
                         <button class="label-btn label-clear" disabled={!edgeLabel(selEdge)} onclick={() => setEdgeLabel(selEdge.id, null)}>Clear</button>
                     </div>
                 {/if}
@@ -2491,8 +2579,7 @@
             <div class="palette">
                 {#each PALETTE as item}
                     <button
-                        class="palette-btn"
-                        class:armed={armedType === item.type}
+                        class={["palette-btn", { "armed": armedType === item.type }]}
                         onclick={() => armPalette(item.type)}
                         title={armedType === item.type ? 'Click on the canvas to place (Esc to cancel)' : item.title}
                     >
@@ -2525,9 +2612,9 @@
                 >{activeFlowId === NEW_FLOW_ID ? 'New Flow' : activeFlowName} <span aria-hidden="true">▾</span></button>
                 {#if flowPickerOpen}
                     <div class="flow-dropdown">
-                        <button class:active={activeFlowId === NEW_FLOW_ID} onclick={() => selectFlow(NEW_FLOW_ID)}>New Flow</button>
+                        <button class={[{ "active": activeFlowId === NEW_FLOW_ID }]} onclick={() => selectFlow(NEW_FLOW_ID)}>New Flow</button>
                         {#each flows as flow (flow.id)}
-                            <button class:active={activeFlowId === flow.id} onclick={() => selectFlow(flow.id)}>{flow.name}</button>
+                            <button class={[{ "active": activeFlowId === flow.id }]} onclick={() => selectFlow(flow.id)}>{flow.name}</button>
                         {/each}
                     </div>
                 {/if}
@@ -2595,10 +2682,7 @@
         {#if flowMessage}
             <div class="flow-message-wrap">
                 <button
-                    class="canvas-pill flow-message"
-                    class:msg-ok={flowMessageOk === true}
-                    class:msg-err={flowMessageOk === false}
-                    class:expandable={validationErrors.length > 0}
+                    class={["canvas-pill flow-message", { "msg-ok": flowMessageOk === true, "msg-err": flowMessageOk === false, "expandable": validationErrors.length > 0 }]}
                     disabled={validationErrors.length === 0}
                     onclick={() => { validationDropdownOpen = !validationDropdownOpen; }}
                 >{flowMessage}{#if validationErrors.length > 0} <span class="flow-message-caret">{validationDropdownOpen ? '▾' : '▸'}</span>{/if}</button>
@@ -2632,7 +2716,7 @@
             </div>
             <div class="run-panel-steps">
                 {#each runSteps as step (step.nodeId)}
-                    <div class="run-step" class:run-step-error={step.status === 'error'}>
+                    <div class={["run-step", { "run-step-error": step.status === 'error' }]}>
                         <span class="run-step-indicator">
                             {#if step.status === 'running'}<span class="run-spinner"></span>
                             {:else if step.status === 'done'}<span class="run-check">✓</span>
@@ -2656,8 +2740,8 @@
 
     {#if unsavedPromptOpen}
         <div class="flow-bubble-backdrop">
-            <div class="flow-bubble" role="dialog">
-                <label class="flow-bubble-label">Unsaved flow</label>
+            <div class="flow-bubble" role="dialog" aria-label="Unsaved flow">
+                <div class="flow-bubble-label">Unsaved flow</div>
                 <div class="unsaved-prompt-text">
                     This flow hasn't been saved yet. Closing now will discard the
                     {nodes.length} node{nodes.length === 1 ? '' : 's'} on the canvas.
@@ -2673,8 +2757,8 @@
 
     {#if deleteConfirmOpen}
         <div class="flow-bubble-backdrop">
-            <div class="flow-bubble delete-confirm-bubble" role="dialog">
-                <label class="flow-bubble-label">Delete flow</label>
+            <div class="flow-bubble delete-confirm-bubble" role="dialog" aria-label="Delete flow">
+                <div class="flow-bubble-label">Delete flow</div>
                 <div class="unsaved-prompt-text">
                     Permanently delete "{activeFlowName}" and its
                     {nodes.length} node{nodes.length === 1 ? '' : 's'}?
@@ -2689,22 +2773,23 @@
     {/if}
 
     {#if saveBubbleOpen}
-        <!-- svelte-ignore a11y_click_events_have_key_events -->
-        <!-- svelte-ignore a11y_no_static_element_interactions -->
-        <div class="flow-bubble-backdrop" onkeydown={onBubbleKeydown}>
+        <div class="flow-bubble-backdrop">
             <div
                 class="flow-bubble save-bubble"
                 role="dialog"
+                aria-label="Save as new flow"
+                tabindex="-1"
                 style="top: {saveBubbleAnchor.top}px; left: {saveBubbleAnchor.left}px;"
-                onclick={(e) => e.stopPropagation()}
+                onkeydown={onBubbleKeydown}
             >
-                <label class="flow-bubble-label">Save as new flow</label>
+                <label class="flow-bubble-label" for="canvas-flow-name">Save as new flow</label>
                 <input
                     class="flow-bubble-input"
+                    id="canvas-flow-name"
                     bind:value={saveBubbleName}
                     onkeydown={onBubbleKeydown}
                     placeholder="Flow name"
-                    autofocus
+                    {@attach focusEditor}
                 />
                 <div class="flow-bubble-buttons">
                     <button class="label-btn" onclick={() => saveBubbleOpen = false}>Cancel</button>
@@ -2771,14 +2856,6 @@
         border: 1px solid var(--border);
         border-radius: 8px;
         box-shadow: 0 4px 16px rgba(0, 0, 0, 0.35);
-    }
-
-    .canvas-toolbar-top {
-        /* top row: palette + zoom */
-    }
-
-    .canvas-toolbar-bottom {
-        /* bottom row: flow picker + actions */
     }
 
     .canvas-pill {
@@ -3860,6 +3937,11 @@
     }
 
     .node-label {
+        border: 0;
+        background: transparent;
+        font-family: inherit;
+        line-height: inherit;
+        cursor: inherit;
         font-size: 12px;
         font-weight: 600;
         letter-spacing: 0.2px;
@@ -4135,6 +4217,8 @@
     }
 
     .connector {
+        padding: 0;
+        box-sizing: content-box;
         position: absolute;
         bottom: -7px;
         left: 50%;
@@ -4408,12 +4492,6 @@
         display: flex;
         align-items: center;
         gap: 8px;
-    }
-
-    .node-option-row label {
-        font-size: 11px;
-        color: var(--text-muted);
-        min-width: 60px;
     }
 
     .node-instr-btn {

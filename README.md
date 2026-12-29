@@ -24,6 +24,53 @@ Proverb is a control center for local AI. It manages the lifecycle of local AI s
 - [Tiptap](https://tiptap.dev) rich-text editor with highlight.js syntax highlighting
 - whisper.cpp server for speech-to-text
 
+## Development startup
+
+Run `npm run tauri dev` (the desktop `start-proverb.sh` launcher uses the same command).
+Normal startup preserves Vite's caches and refuses an occupied port rather than killing
+another process. Use `npm run dev:clean` to force dependency re-optimization when needed,
+with the existing dev server stopped first.
+
+Development component styles are injected alongside their JavaScript. This avoids a
+WebKit restart/cache ordering issue where separate Svelte style requests can arrive before
+the compiler's CSS cache exists and receive component source instead of CSS. Production
+builds still extract CSS assets. Run `node --test svelte.config.test.js` to check the dev
+style-loading behavior.
+
+### Validation
+
+- `npm run check` checks all application sources and fails on every warning and any new
+  error against the explicit `check-baseline.json` type-error backlog. Diagnostic locations
+  may move; new messages or additional occurrences still fail. No source checking is disabled.
+  Svelte and Rust compiler warnings have been cleared; warnings cannot be added to the baseline.
+  Compiler tests check every application component. A narrow preprocessing compatibility step
+  migrates SvelteKit 2's generated root declarations without suppressing diagnostics or editing
+  generated files. Production builds split editor, terminal and syntax-highlighting dependencies
+  into bounded chunks rather than raising the bundle-warning limit.
+- `npm run check:strict` shows the full unresolved strict-JavaScript/type-checking backlog.
+- `npm run check:baseline` deliberately updates that backlog; review its diff rather than
+  using it to hide new regressions. Remove resolved entries as the backlog is reduced.
+- `node --test src/lib/*.test.js src/lib/components/*.test.js scripts/*.test.js svelte.config.test.js` runs frontend
+  regression tests; `cargo test --lib --manifest-path src-tauri/Cargo.toml` runs backend tests.
+- `npm run build` verifies the production bundle, separately from static checking.
+
+Pasted URLs are sent as prompt text, not fetched automatically. Request URL fetching
+through the agent's tools so that tool availability and manual-approval settings apply.
+Tool filters and forced-manual overrides belong to each chat and are restored before
+execution. Switching away from an active chat cancels its current run before detaching
+its approval controls; reopen the chat to view its persisted partial response.
+
+### Parallel flow constraints
+
+Parallel branches must have a guaranteed shared join: every decision route inside a
+branch must reach that join, and sibling branch regions must not overlap before it.
+Unstructured partial merges are rejected before execution rather than running shared
+steps twice. Represent partial convergence with nested splits/joins. A failed branch
+ends the run and cancels sibling waits; a failing Review at a join retries the completed
+parallel region. Runs of the same saved flow in different chats have separate cancellation
+ownership. Stop prevents subsequent tool dispatches; a tool already executing is allowed
+to finish rather than being forcibly interrupted.
+
 ## Review screenshot verification
 
 Review nodes run on the main reasoning server. The compact gear below **Loop / Continue**

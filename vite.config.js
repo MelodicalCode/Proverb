@@ -11,6 +11,19 @@ export default defineConfig(() => ({
   //
   // 1. prevent Vite from obscuring rust errors
   clearScreen: false,
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: 'editor', test: /node_modules\/(?:@tiptap|@tiptap-community|prosemirror-|svelte-tiptap)/, maxSize: 350_000 },
+            { name: 'terminal', test: /node_modules\/@xterm\// },
+            { name: 'highlight', test: /node_modules\/highlight\.js\// },
+          ],
+        },
+      },
+    },
+  },
   // 2. tauri expects a fixed port, fail if that port is not available
   server: {
     port: 1420,

@@ -16,7 +16,6 @@ pub struct ServerStatus {
 
 struct ServerProcess {
     child: Child,
-    url: String,
 }
 
 /// Directory holding Basalt config files.
@@ -570,7 +569,7 @@ pub async fn start_server(state: tauri::State<'_, ServerState>, name: String) ->
         .processes
         .lock()
         .unwrap()
-        .insert(name.clone(), ServerProcess { child, url: url.to_string() });
+        .insert(name.clone(), ServerProcess { child });
 
     Ok(ServerStatus {
         name,
@@ -988,7 +987,7 @@ async fn start_server_with_model(
         .map_err(|e| format!("Failed to spawn {name}: {e}"))?;
     let pid = child.id();
 
-    state.processes.lock().unwrap().insert(name.clone(), ServerProcess { child, url: url.to_string() });
+    state.processes.lock().unwrap().insert(name.clone(), ServerProcess { child });
 
     Ok(ServerStatus {
         name,
@@ -1093,14 +1092,13 @@ pub async fn download_server_model(app: tauri::AppHandle, name: String, model: S
             }));
             let mut downloaded: u64 = 0;
             let mut file = std::fs::File::create(&dest).map_err(|e| format!("Create file failed: {e}"))?;
-            use std::io::Write;
             let mut stream = resp.bytes_stream();
             use futures::StreamExt;
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(|e| format!("Stream error: {e}"))?;
                 std::io::Write::write_all(&mut file, &chunk).map_err(|e| format!("Write failed: {e}"))?;
                 downloaded += chunk.len() as u64;
-                let pct = if total > 0 { (downloaded * 100 / total) } else { 0 };
+                let pct = if total > 0 { downloaded * 100 / total } else { 0 };
                 let _ = app.emit("download-progress", serde_json::json!({
                     "server": name, "model": model, "phase": "downloading",
                     "message": format!("{} / {} MB ({}%)", downloaded / 1_000_000, total / 1_000_000, pct),
@@ -1148,14 +1146,13 @@ pub async fn download_server_model(app: tauri::AppHandle, name: String, model: S
             }));
             let mut downloaded: u64 = 0;
             let mut file = std::fs::File::create(&dest).map_err(|e| format!("Create file failed: {e}"))?;
-            use std::io::Write;
             let mut stream = resp.bytes_stream();
             use futures::StreamExt;
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk.map_err(|e| format!("Stream error: {e}"))?;
                 std::io::Write::write_all(&mut file, &chunk).map_err(|e| format!("Write failed: {e}"))?;
                 downloaded += chunk.len() as u64;
-                let pct = if total > 0 { (downloaded * 100 / total) } else { 0 };
+                let pct = if total > 0 { downloaded * 100 / total } else { 0 };
                 let _ = app.emit("download-progress", serde_json::json!({
                     "server": name, "model": model, "phase": "downloading",
                     "message": format!("{} / {} MB ({}%)", downloaded / 1_000_000, total / 1_000_000, pct),
@@ -1188,7 +1185,6 @@ pub struct ModelInfo {
 async fn download_hf_gguf_to_ollama(app: tauri::AppHandle, model: &str) -> Result<String, String> {
     use tauri::Emitter;
     use futures::StreamExt;
-    use std::io::Write;
 
     // model format: "repo-name/filename.gguf" — we need to find the full repo
     let parts: Vec<&str> = model.splitn(2, '/').collect();
@@ -1207,7 +1203,6 @@ async fn download_hf_gguf_to_ollama(app: tauri::AppHandle, model: &str) -> Resul
         .ok_or_else(|| format!("Model '{model}' not found in HuggingFace GGUF catalog"))?;
     let url = info.download_url.as_ref()
         .ok_or_else(|| format!("No download URL for {model}"))?;
-    let repo = info.download_repo.as_deref().unwrap_or(display_name);
 
     let _ = app.emit("download-progress", serde_json::json!({
         "server": "Ollama", "model": model, "phase": "connecting", "message": "Connecting to HuggingFace..."
@@ -1241,7 +1236,7 @@ async fn download_hf_gguf_to_ollama(app: tauri::AppHandle, model: &str) -> Resul
         let chunk = chunk.map_err(|e| format!("Stream error: {e}"))?;
         std::io::Write::write_all(&mut file, &chunk).map_err(|e| format!("Write failed: {e}"))?;
         downloaded += chunk.len() as u64;
-        let pct = if total > 0 { (downloaded * 100 / total) } else { 0 };
+        let pct = if total > 0 { downloaded * 100 / total } else { 0 };
         let _ = app.emit("download-progress", serde_json::json!({
             "server": "Ollama", "model": model, "phase": "downloading",
             "message": format!("{} / {} MB ({}%)", downloaded / 1_000_000, total / 1_000_000, pct),
@@ -1534,21 +1529,6 @@ async fn fetch_basalt_models() -> Result<Vec<ModelInfo>, String> {
     }
 
     Ok(models)
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BasaltConfig {
-    pub vision: String,
-    #[serde(rename = "kv-pool")]
-    pub kv_pool: String,
-    pub kv: String,
-    #[serde(rename = "max-context")]
-    pub max_context: u32,
-    #[serde(rename = "max-running")]
-    pub max_running: u32,
-    #[serde(rename = "ple-io")]
-    pub ple_io: String,
-    pub gpu: u32,
 }
 
 /// Get the server config for editing.

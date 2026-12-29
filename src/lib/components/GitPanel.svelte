@@ -5,6 +5,13 @@
 
     onMount(loadLocalRepoNames);
 
+    /** @param {HTMLElement} node */
+    function stopClickPropagation(node) {
+        const stop = (/** @type {MouseEvent} */ event) => event.stopPropagation();
+        node.addEventListener('click', stop);
+        return () => node.removeEventListener('click', stop);
+    }
+
     // GitHub repos
     const GITHUB_USER = 'MelodicalCode';
     let ghRepos = $state([]);
@@ -541,10 +548,10 @@
 </script>
 
 <div class="git-panel">
-    <div class="panel-header" onclick={() => { scCollapsed = !scCollapsed; }}>
+    <button type="button" class="panel-header" aria-expanded={!scCollapsed} onclick={() => { scCollapsed = !scCollapsed; }}>
         <h3>Source Control</h3>
         <span class="panel-arrow">{scCollapsed ? '▸' : '▾'}</span>
-    </div>
+    </button>
     {#if !scCollapsed}
 
     <div class="gh-section">
@@ -552,17 +559,15 @@
             {ghLoading ? 'Loading repos...' : ghOpen ? '▾ GitHub Repositories' : '▸ GitHub Repositories'}
         </button>
         {#if ghOpen}
-            <input type="text" class="gh-search" bind:value={repoSearch} placeholder="Search repositories..." />
+            <input type="text" class="gh-search" aria-label="Search repositories" bind:value={repoSearch} placeholder="Search repositories..." />
             {#if ghError}
                 <div class="gh-error">{ghError}</div>
             {:else}
                 <div class="gh-list">
                     {#each filteredRepos as repo}
-                        {@const localDir = findLocalDir(repo.name)}
-                        {@const localPath = '/home/dylan/Repos/' + (localDir || repo.name)}
-                        <div class="gh-repo"
-                            class:selectable={true}
-                            class:active={app.selectedRepo?.path === localPath}
+                        {const localDir = $derived(findLocalDir(repo.name))}
+                        {const localPath = $derived('/home/dylan/Repos/' + (localDir || repo.name))}
+                        <button type="button" class={['gh-repo selectable', { active: app.selectedRepo?.path === localPath }]}
                             onclick={() => {
                                 if (localDir) {
                                     app.selectedRepo = { name: localDir, path: localPath };
@@ -573,7 +578,7 @@
                             title={localDir ? 'Swap to this repo in chat' : cloningRepo === repo.name ? 'Cloning...' : 'Click to clone'}>
                             <div class="gh-repo-header">
                                 <span class="gh-repo-name">{repo.name}</span>
-                                <span class="gh-badge" class:public={!repo.private} class:private={repo.private}>{repo.private ? 'private' : 'public'}</span>
+                                <span class={['gh-badge', { 'public': !repo.private, 'private': repo.private }]}>{repo.private ? 'private' : 'public'}</span>
                                 {#if cloningRepo === repo.name}
                                     <span class="gh-cloning">cloning...</span>
                                 {:else if localDir}
@@ -588,7 +593,7 @@
                                 {#if repo.language}<span class="gh-lang">{repo.language}</span>{/if}
                                 <span class="gh-ssh" title={repo.ssh_url}>{repo.ssh_url}</span>
                             </div>
-                        </div>
+                        </button>
                     {/each}
                     {#if filteredRepos.length === 0}
                         <div class="gh-error">No repositories match "{repoSearch}"</div>
@@ -614,11 +619,11 @@
                 <span class="gitops-msg" title={gitOpsMessage}>{gitOpsMessage.length > 28 ? gitOpsMessage.slice(0, 28) + '…' : gitOpsMessage}</span>
             {/if}
             {#if gitOpsOpen}
-                <div class="gitops-dropdown" onclick={(e) => e.stopPropagation()}>
+                <div class="gitops-dropdown" {@attach stopClickPropagation}>
                     <div class="gitops-section-label">Branches</div>
                     {#each panelBranches as branch}
-                        {@const isCurrent = branch === activeBranchForPanel}
-                        <button class="gitops-item" class:active={isCurrent} onclick={() => checkoutPanelBranch(branch)} disabled={!!gitOpsBusy}>
+                        {const isCurrent = $derived(branch === activeBranchForPanel)}
+                        <button class={['gitops-item', { 'active': isCurrent }]} onclick={() => checkoutPanelBranch(branch)} disabled={!!gitOpsBusy}>
                             {isCurrent ? '● ' : ''}{branch}
                         </button>
                     {/each}
@@ -626,11 +631,11 @@
                         <div class="gitops-empty">No local branches</div>
                     {/if}
                     {#if newBranchMode}
-                        <div class="new-branch-box" onclick={(e) => e.stopPropagation()}>
-                            <input type="text" class="new-branch-input" placeholder="New branch name — type to create from scratch"
+                        <div class="new-branch-box" {@attach stopClickPropagation}>
+                            <input type="text" class="new-branch-input" aria-label="New branch name" placeholder="New branch name — type to create from scratch"
                                 bind:value={newBranchName}
                                 onkeydown={(e) => { if (e.key === 'Enter') createPanelBranch(); if (e.key === 'Escape') newBranchMode = false; }} />
-                            <select class="new-branch-base" bind:value={newBranchBase}>
+                            <select class="new-branch-base" aria-label="Base branch" bind:value={newBranchBase}>
                                 <option value="">From: current ({activeBranchForPanel || '?'})</option>
                                 {#each panelBranches as b}
                                     <option value={b}>{b}</option>
@@ -660,7 +665,8 @@
             {/if}
         </div>
         <div class="diff-section">
-            <div class="section-header" onclick={() => { diffOpen = !diffOpen; }}>
+            <div class="section-header composite-row">
+                <button type="button" class="row-toggle" aria-label="Changes" aria-expanded={diffOpen} onclick={() => { diffOpen = !diffOpen; }}></button>
                 <span class="gh-label">{diffLoading ? '...' : '∓ Changes'}</span>
                 <div class="section-header-right">
                     {#if !diffLoading && (stagedFiles.length > 0 || fileDiffs.length > 0)}
@@ -677,8 +683,8 @@
                 </div>
             </div>
             {#if commitBubbleOpen}
-                <div class="commit-bubble" onclick={(e) => e.stopPropagation()}>
-                    <textarea bind:value={commitMessage} rows="3"
+                <div class="commit-bubble" {@attach stopClickPropagation}>
+                    <textarea aria-label="Commit message" bind:value={commitMessage} rows="3"
                         placeholder="Commit message..."
                         onkeydown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) sendCommit(); }}></textarea>
                     {#if commitError}
@@ -730,7 +736,8 @@
                             <div class="diff-list">
                                 {#each unstagedDiffs as fd}
                                     <div class="diff-file">
-                                        <div class="diff-file-header" onclick={() => { expandedDiffFile = expandedDiffFile === fd.file ? '' : fd.file; }}>
+                                        <div class="diff-file-header composite-row">
+                                            <button type="button" class="row-toggle" aria-label={`Changes in ${fd.file}`} aria-expanded={expandedDiffFile === fd.file} onclick={() => { expandedDiffFile = expandedDiffFile === fd.file ? '' : fd.file; }}></button>
                                             <span class="diff-file-name">{fd.file.split('/').pop()}</span>
                                             <span class="diff-file-path">{fd.file.includes('/') ? fd.file.slice(0, fd.file.lastIndexOf('/')) : ''}</span>
                                             <span class="diff-stat add">+{fd.added}</span>
@@ -759,10 +766,10 @@
         </div>
 
         <div class="history-section">
-            <div class="section-header" onclick={() => { historyOpen = !historyOpen; }}>
+            <button type="button" class="section-header" aria-expanded={historyOpen} onclick={() => { historyOpen = !historyOpen; }}>
                 <span class="gh-label">⟳ History</span>
                 <span class="panel-arrow">{historyOpen ? '▾' : '▸'}</span>
-            </div>
+            </button>
             {#if !historyOpen}{:else if historyLoading}
                 <div class="gh-error">Loading history...</div>
             {:else if historyError}
@@ -772,18 +779,18 @@
             {:else}
                 <div class="history-list">
                     {#each historyCommits as commit, i}
-                        {@const isHead = commit.refs.some(r => r === 'HEAD')}
-                        <div class="history-row" class:expanded={expandedCommit === commit.hash}>
+                        {const isHead = $derived(commit.refs.some(r => r === 'HEAD'))}
+                        <div class={['history-row', { 'expanded': expandedCommit === commit.hash }]}>
                             <div class="history-graph" aria-hidden="true">
-                                <span class="graph-line top" class:hidden={i === 0}></span>
-                                <span class="graph-node" class:merge={commit.is_merge} class:head={isHead}></span>
-                                <span class="graph-line bottom" class:hidden={i === historyCommits.length - 1}></span>
+                                <span class={['graph-line top', { 'hidden': i === 0 }]}></span>
+                                <span class={['graph-node', { 'merge': commit.is_merge, 'head': isHead }]}></span>
+                                <span class={['graph-line bottom', { 'hidden': i === historyCommits.length - 1 }]}></span>
                             </div>
-                            <div class="history-body" onclick={() => { expandedCommit = expandedCommit === commit.hash ? '' : commit.hash; }}>
+                            <button type="button" class="history-body" aria-expanded={expandedCommit === commit.hash} onclick={() => { expandedCommit = expandedCommit === commit.hash ? '' : commit.hash; }}>
                                 <div class="history-msg-row">
-                                    <span class="history-msg" class:merge-msg={commit.is_merge}>{commit.message}</span>
+                                    <span class={['history-msg', { 'merge-msg': commit.is_merge }]}>{commit.message}</span>
                                     {#each commit.refs as ref}
-                                        <span class="ref-badge" class:head-ref={ref === 'HEAD'} class:remote={ref.startsWith('origin/')}>{ref}</span>
+                                        <span class={['ref-badge', { 'head-ref': ref === 'HEAD', 'remote': ref.startsWith('origin/') }]}>{ref}</span>
                                     {/each}
                                 </div>
                                 <div class="history-meta">
@@ -799,7 +806,7 @@
                                         <div><span class="detail-key">date</span> {new Date(parseInt(commit.timestamp, 10) * 1000).toLocaleString()}</div>
                                     </div>
                                 {/if}
-                            </div>
+                            </button>
                         </div>
                     {/each}
                 </div>
@@ -809,8 +816,9 @@
     {/if}
 
     {#if pullModalOpen}
-        <div class="modal-backdrop" onclick={() => { pullModalOpen = false; }}>
-            <div class="pull-modal" onclick={(e) => e.stopPropagation()}>
+        <div class="modal-backdrop">
+            <button type="button" class="modal-dismiss" aria-label="Close pull from branch" onclick={() => { pullModalOpen = false; }}></button>
+            <div class="pull-modal" role="dialog" tabindex="-1" aria-label="Pull from branch" onclick={(e) => e.stopPropagation()} onkeydown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); pullModalOpen = false; } }}>
                 <div class="modal-title">Pull from branch</div>
                 <label class="pull-mode-toggle" title="Rebase replays your commits on top; merge creates one merge commit — better for resolving conflicts before a PR">
                     <input type="checkbox" bind:checked={pullMergeMode} />
@@ -834,13 +842,14 @@
     {/if}
 
     {#if conflictOpen}
-        <div class="modal-backdrop" onclick={closeConflictModal}>
-            <div class="conflict-modal" onclick={(e) => e.stopPropagation()}>
+        <div class="modal-backdrop">
+            <button type="button" class="modal-dismiss" aria-label="Close resolve merge conflicts" onclick={closeConflictModal}></button>
+            <div class="conflict-modal" role="dialog" tabindex="-1" aria-label="Resolve merge conflicts" onclick={(e) => e.stopPropagation()} onkeydown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); closeConflictModal(); } }}>
                 <div class="modal-title">Resolve merge conflicts</div>
                 <div class="conflict-layout">
                     <div class="conflict-file-list">
                         {#each conflictFiles as cf}
-                            <button class="gitops-item" class:active={cf.file === activeConflictFile} class:resolved={cf.resolved} onclick={() => openConflictFile(cf.file)}>
+                            <button class={['gitops-item', { 'active': cf.file === activeConflictFile, 'resolved': cf.resolved }]} onclick={() => openConflictFile(cf.file)}>
                                 {cf.resolved ? '✓ ' : ''}{cf.file.split('/').pop()}
                                 <span class="conflict-file-dir">{cf.file.includes('/') ? cf.file.slice(0, cf.file.lastIndexOf('/')) : ''}</span>
                             </button>
@@ -863,8 +872,8 @@
                                     <pre class="conflict-pre">{conflictTheirs}</pre>
                                 </div>
                             </div>
-                            <div class="conflict-merged-label">Merged result — edit to fix syntax, or combine both sides:</div>
-                            <textarea class="conflict-merged" bind:value={conflictMerged} spellcheck="false"></textarea>
+                            <label for="git-conflict-merged" class="conflict-merged-label">Merged result — edit to fix syntax, or combine both sides:</label>
+                            <textarea id="git-conflict-merged" class="conflict-merged" bind:value={conflictMerged} spellcheck="false"></textarea>
                         {/if}
                     </div>
                 </div>
@@ -882,6 +891,41 @@
 </div>
 
 <style>
+    button.panel-header, button.section-header, button.history-body {
+        border: 0;
+        background: transparent;
+        color: inherit;
+        font: inherit;
+        text-align: left;
+    }
+    button.panel-header, button.section-header { width: 100%; padding: 0; }
+    button.gh-repo { width: 100%; text-align: left; font: inherit; color: inherit; }
+    .composite-row { position: relative; }
+    .row-toggle {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        padding: 0;
+        border: 0;
+        background: transparent;
+        cursor: pointer;
+    }
+    .composite-row > span, .section-header-right { pointer-events: none; }
+    .section-header-right, .composite-row > .stage-btn { position: relative; }
+    .section-header-right button { pointer-events: auto; }
+    button.modal-dismiss {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        padding: 0;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        cursor: default;
+    }
+    .pull-modal, .conflict-modal { position: relative; }
+
     .git-panel {
         padding: 12px;
         display: flex;
@@ -1107,7 +1151,6 @@
     }
     .conflict-merged:focus { outline: none; border-color: var(--accent); }
     .conflict-progress { font-size: 11px; color: var(--text-muted); margin-right: auto; }
-    .gitops-submenu { display: flex; flex-direction: column; gap: 1px; }
     .gitops-item.sub { padding-left: 18px; font-size: 11.5px; color: var(--text-muted); }
     .gitops-item.sub:hover { color: var(--text); }
     .pull-mode-toggle {
@@ -1143,7 +1186,6 @@
         cursor: pointer;
         user-select: none;
     }
-    .section-header:hover .gh-toggle { color: var(--accent); }
     .section-header-right {
         display: flex;
         align-items: center;

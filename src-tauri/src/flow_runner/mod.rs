@@ -38,9 +38,13 @@ pub struct FlowStepResult {
     pub parallel_group: Option<String>,
 }
 
-/// Cancellation flags for in-flight runs, keyed by flow id. `stop_flow`
-/// flips the flag; the run loop checks it between steps.
-static RUNNING_FLOWS: Mutex<Option<HashMap<String, Arc<AtomicBool>>>> = Mutex::new(None);
+/// Each invocation owns its cancellation flag, even when flows are reused.
+struct RunningFlow {
+    flow_id: String,
+    session_id: Option<String>,
+    cancel: Arc<AtomicBool>,
+}
+static RUNNING_FLOWS: Mutex<Option<HashMap<String, RunningFlow>>> = Mutex::new(None);
 
 #[derive(Clone)]
 struct VisionRoute {
@@ -199,19 +203,25 @@ fn resolve_tool_limit(flow_id: &str, request_id: Option<&str>, node_id: Option<&
     true
 }
 
-fn stop_tool_limit_waiters(flow_id: Option<&str>) {
-    if let Ok(mut map) = TOOL_LIMIT_WAITERS.lock() {
-        if let Some(m) = map.as_mut() {
-            m.retain(|_, state| {
-                if flow_id.map_or(true, |id| state.flow_id == id) {
-                    *state.choice.lock().unwrap() = Some(ToolLimitChoice::Stop);
-                    // Store a permit even if Stop arrives before the await.
-                    state.notify.notify_one();
-                    false
-                } else { true }
-            });
+enum PromptKind { ToolLimit, Approval, Questions }
+struct PendingPrompt { id: String, kind: PromptKind }
+impl Drop for PendingPrompt {
+    fn drop(&mut self) {
+        match self.kind {
+            PromptKind::ToolLimit => clear_tool_limit_waiter(&self.id),
+            PromptKind::Approval => clear_tool_approval(&self.id),
+            PromptKind::Questions => clear_plan_questions(&self.id),
         }
     }
+}
+
+fn ensure_running(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) { Err("Stopped by user".into()) } else { Ok(()) }
+}
+
+async fn dispatch_tool<T, F: std::future::Future<Output = T>>(cancel: &AtomicBool, tool: impl FnOnce() -> F) -> Result<T, String> {
+    ensure_running(cancel)?;
+    Ok(tool().await)
 }
 
 async fn cancelled(cancel: &AtomicBool) {
@@ -236,58 +246,38 @@ async fn model_io_with_timeout<T>(cancel: &AtomicBool, phase: &str, idle: std::t
     }
 }
 
-fn set_cancel_flag(flow_id: &str) -> Arc<AtomicBool> {
+fn register_run(flow_id: &str, session_id: Option<&str>) -> (String, Arc<AtomicBool>) {
+    let id = uuid::Uuid::new_v4().to_string();
     let flag = Arc::new(AtomicBool::new(false));
-    if let Ok(mut map) = RUNNING_FLOWS.lock() {
-        map.get_or_insert_with(HashMap::new).insert(flow_id.to_string(), flag.clone());
-    }
-    flag
+    RUNNING_FLOWS.lock().unwrap().get_or_insert_with(HashMap::new).insert(id.clone(), RunningFlow {
+        flow_id: flow_id.into(), session_id: session_id.map(str::to_string), cancel: flag.clone(),
+    });
+    (id, flag)
 }
 
-fn clear_cancel_flag(flow_id: &str) {
+fn clear_cancel_flag(run_id: &str) {
     if let Ok(mut map) = RUNNING_FLOWS.lock() {
-        if let Some(m) = map.as_mut() {
-            m.remove(flow_id);
-        }
+        if let Some(m) = map.as_mut() { m.remove(run_id); }
     }
 }
 
-/// Signal every in-flight run to stop and wait briefly for them to unwind.
-/// Used when a chat tab closes: without this, a still-running flow can keep
-/// writing screenshots (recreating the session's screenshot directory) after
-/// the cleanup that close_session performs. Returns the number of runs that
-/// were signalled.
-pub async fn stop_all_runs_and_wait(timeout: std::time::Duration) -> usize {
-    let flags: Vec<Arc<AtomicBool>> = RUNNING_FLOWS
-        .lock()
-        .map(|mut m| {
-            m.get_or_insert_with(HashMap::new)
-                .values()
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
-    for flag in &flags {
-        flag.store(true, Ordering::Relaxed);
-    }
-    stop_tool_limit_waiters(None);
-    if flags.is_empty() {
-        return 0;
-    }
-    // Poll until every run has cleared its cancel flag (i.e. finished
-    // unwinding) or the timeout expires.
+async fn stop_runs_and_wait(session_id: Option<&str>, timeout: std::time::Duration) -> usize {
+    let runs: Vec<(String, Arc<AtomicBool>)> = RUNNING_FLOWS.lock().unwrap().as_ref()
+        .map(|m| m.iter().filter(|(_, run)| session_id.map_or(true, |sid| run.session_id.as_deref() == Some(sid)))
+            .map(|(id, run)| (id.clone(), run.cancel.clone())).collect()).unwrap_or_default();
+    for (_, flag) in &runs { flag.store(true, Ordering::Relaxed); }
     let deadline = std::time::Instant::now() + timeout;
     while std::time::Instant::now() < deadline {
-        let still_running = RUNNING_FLOWS
-            .lock()
-            .map(|m| m.as_ref().map(|map| !map.is_empty()).unwrap_or(false))
-            .unwrap_or(false);
-        if !still_running {
-            break;
-        }
+        let active = RUNNING_FLOWS.lock().unwrap().as_ref()
+            .is_some_and(|m| runs.iter().any(|(id, _)| m.contains_key(id)));
+        if !active { break; }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    flags.len()
+    runs.len()
+}
+
+pub async fn stop_session_runs_and_wait(session_id: &str, timeout: std::time::Duration) -> usize {
+    stop_runs_and_wait(Some(session_id), timeout).await
 }
 
 /// Cancellation flags for in-flight direct chat messages (no flow), keyed by
@@ -317,10 +307,16 @@ struct PlanQuestionState {
 /// Running total of streamed output tokens for in-flight chat flow runs,
 /// keyed by session id. Every delta emitted during a chat-mode flow adds to
 /// it so the stats footer reflects the whole flow, not just the final reply.
-static FLOW_TOKEN_TOTALS: Mutex<Option<HashMap<String, Arc<AtomicUsize>>>> = Mutex::new(None);
+static FLOW_TOKEN_TOTALS: Mutex<Option<HashMap<String, Arc<FlowTokens>>>> = Mutex::new(None);
 
-fn flow_token_total(session_id: &str) -> Arc<AtomicUsize> {
-    let counter = Arc::new(AtomicUsize::new(0));
+#[derive(Default)]
+struct FlowTokens {
+    estimated: AtomicUsize,
+    missing_usage: AtomicBool,
+}
+
+fn flow_token_total(session_id: &str) -> Arc<FlowTokens> {
+    let counter = Arc::new(FlowTokens::default());
     if let Ok(mut map) = FLOW_TOKEN_TOTALS.lock() {
         map.get_or_insert_with(HashMap::new)
             .insert(session_id.to_string(), counter.clone());
@@ -345,10 +341,10 @@ pub(crate) fn set_chat_cancel_flag(session_id: &str) -> Arc<AtomicBool> {
     flag
 }
 
-pub(crate) fn clear_chat_cancel_flag(session_id: &str) {
+pub(crate) fn clear_chat_cancel_flag_if_current(session_id: &str, flag: &Arc<AtomicBool>) {
     if let Ok(mut map) = CHAT_CANCELS.lock() {
         if let Some(m) = map.as_mut() {
-            m.remove(session_id);
+            if m.get(session_id).is_some_and(|current| Arc::ptr_eq(current, flag)) { m.remove(session_id); }
         }
     }
 }
@@ -357,7 +353,7 @@ pub(crate) fn clear_chat_cancel_flag(session_id: &str) {
 /// emits `chat://tool-approval/{session_id}` with the request id, then awaits
 /// the notify; `resolve_tool_approval` (the frontend's Approve/Deny button)
 /// fills the verdict and wakes it.
-pub(crate) fn set_tool_approval(id: &str) -> Arc<ToolApprovalState> {
+fn set_tool_approval(id: &str) -> Arc<ToolApprovalState> {
     let state = Arc::new(ToolApprovalState {
         notify: tokio::sync::Notify::new(),
         approved: AtomicBool::new(false),
@@ -442,11 +438,36 @@ pub async fn set_chat_disabled_tools(session_id: String, disabled: Vec<String>) 
     Ok(())
 }
 
+/// Per-chat forced-manual tools: tool names that always require approval,
+/// regardless of the Manual/Allow-all toggle, keyed by session id. Read at
+/// each tool call so mid-run changes apply immediately.
+static CHAT_FORCED_MANUAL_TOOLS: Mutex<Option<HashMap<String, Vec<String>>>> = Mutex::new(None);
+
+fn chat_forced_manual_tools(session_id: &str) -> Option<Vec<String>> {
+    let map = CHAT_FORCED_MANUAL_TOOLS.lock().ok()?;
+    map.as_ref()?.get(session_id).cloned()
+}
+
+/// Set or clear the per-chat forced-manual tool list for a session. An empty
+/// list clears it (no tool is forced to ask for approval).
+#[tauri::command]
+pub async fn set_chat_forced_manual_tools(session_id: String, forced: Vec<String>) -> Result<(), String> {
+    if let Ok(mut map) = CHAT_FORCED_MANUAL_TOOLS.lock() {
+        let m = map.get_or_insert_with(HashMap::new);
+        if forced.is_empty() {
+            m.remove(&session_id);
+        } else {
+            m.insert(session_id, forced);
+        }
+    }
+    Ok(())
+}
+
 /// Register a pending plan-questions request and return its state. The caller
 /// emits `chat://plan-questions/{session_id}` with the request id, then awaits
 /// the notify; `resolve_plan_questions` (the frontend's answer buttons) fills
 /// the answer and wakes it.
-pub(crate) fn set_plan_questions(id: &str) -> Arc<PlanQuestionState> {
+fn set_plan_questions(id: &str) -> Arc<PlanQuestionState> {
     let state = Arc::new(PlanQuestionState {
         notify: tokio::sync::Notify::new(),
         answer: Mutex::new(None),
@@ -508,40 +529,16 @@ pub async fn stop_chat(session_id: String) -> Result<(), String> {
     let mut stopped = false;
     if let Ok(map) = RUNNING_FLOWS.lock() {
         if let Some(m) = map.as_ref() {
-            if !m.is_empty() {
-                for flag in m.values() {
-                    flag.store(true, Ordering::Relaxed);
-                }
+            for run in m.values().filter(|run| run.session_id.as_deref() == Some(&session_id)) {
+                run.cancel.store(true, Ordering::Relaxed);
                 stopped = true;
             }
         }
     }
     if let Ok(map) = CHAT_CANCELS.lock() {
-        if let Some(m) = map.as_ref() {
-            if let Some(flag) = m.get(&session_id) {
-                flag.store(true, Ordering::Relaxed);
-                stopped = true;
-            }
-        }
-    }
-    // Wake any tool-limit pause so the run can unwind instead of waiting.
-    stop_tool_limit_waiters(None);
-    // Wake any plan-questions pause so the run can unwind instead of waiting.
-    if let Ok(map) = PLAN_QUESTIONS.lock() {
-        if let Some(m) = map.as_ref() {
-            for state in m.values() {
-                state.notify.notify_waiters();
-            }
-        }
-    }
-    // Wake any pending tool-approval pause. The waiter re-checks the cancel
-    // flag after waking and bails, so Stop works even while an Approve/Deny
-    // prompt is on screen (the frontend clears the prompt on stop).
-    if let Ok(map) = TOOL_APPROVALS.lock() {
-        if let Some(m) = map.as_ref() {
-            for state in m.values() {
-                state.notify.notify_waiters();
-            }
+        if let Some(flag) = map.as_ref().and_then(|m| m.get(&session_id)) {
+            flag.store(true, Ordering::Relaxed);
+            stopped = true;
         }
     }
     if stopped {
@@ -1472,13 +1469,25 @@ fn add_completion_usage(total: &mut Option<u64>, usage: Option<u64>) {
     if let Some(usage) = usage { *total = Some(total.unwrap_or(0) + usage); }
 }
 
+fn record_usage_coverage(session_id: Option<&str>, usage: Option<u64>) {
+    if usage.is_none() {
+        if let Some(sid) = session_id {
+            if let Some(counter) = FLOW_TOKEN_TOTALS.lock().unwrap().as_ref().and_then(|m| m.get(sid)) {
+                counter.missing_usage.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 fn record_manager_usage(session_id: Option<&str>, parsed: &serde_json::Value, usage: &mut Option<u64>) {
-    add_completion_usage(usage, parsed["usage"]["completion_tokens"].as_u64());
+    let reported = parsed["usage"]["completion_tokens"].as_u64();
+    record_usage_coverage(session_id, reported);
+    add_completion_usage(usage, reported);
     if let Some(sid) = session_id {
         if let Ok(map) = FLOW_TOKEN_TOTALS.lock() {
             if let Some(counter) = map.as_ref().and_then(|m| m.get(sid)) {
                 let text = parsed["choices"][0]["message"]["content"].as_str().unwrap_or("");
-                counter.fetch_add(text.len() / 4, Ordering::Relaxed);
+                counter.estimated.fetch_add(text.len() / 4, Ordering::Relaxed);
             }
         }
     }
@@ -1593,7 +1602,7 @@ async fn run_ai_step(
             .ok_or("No default AI server selected — choose one in Settings")?,
     };
     images.preferred_server = Some(target.clone());
-    let resolved = crate::server::resolve_chat_server(target.clone()).await?;
+    let resolved = model_io(cancel, "server resolution", crate::server::resolve_chat_server(target.clone())).await??;
     let base_url = resolved["base_url"].as_str().unwrap_or_default().to_string();
     let model_id = resolved["model_id"].as_str().unwrap_or_default().to_string();
     let api_key = resolved["api_key"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string());
@@ -1648,6 +1657,7 @@ async fn run_ai_step(
         if round >= max_tool_rounds && !final_review_round {
             // Ask the user: extend the limit or end the step.
             let (request_id, state) = set_tool_limit_waiter(flow_id, &node.id);
+            let _pending = PendingPrompt { id: request_id.clone(), kind: PromptKind::ToolLimit };
             let _ = app.emit(
                 &match session_id {
                     Some(sid) => format!("chat://tool-limit/{sid}"),
@@ -1780,7 +1790,7 @@ async fn run_ai_step(
                                 if let Ok(map) = FLOW_TOKEN_TOTALS.lock() {
                                     if let Some(m) = map.as_ref() {
                                         if let Some(counter) = m.get(sid) {
-                                            counter.fetch_add(content.len() / 4, Ordering::Relaxed);
+                                            counter.estimated.fetch_add(content.len() / 4, Ordering::Relaxed);
                                         }
                                     }
                                 }
@@ -1821,6 +1831,7 @@ async fn run_ai_step(
                 }
             }
         }
+        record_usage_coverage(session_id, round_usage);
         add_completion_usage(reported_usage, round_usage);
         for (_, (id, name, args)) in arg_buffers {
             let parsed: serde_json::Value =
@@ -1854,6 +1865,7 @@ async fn run_ai_step(
         messages.push(assistant_msg);
 
         for (id, name, args) in &tool_calls {
+            ensure_running(cancel)?;
             // Disabled or hallucinated tool: refuse instead of executing.
             let current_chat_disabled = session_id.and_then(chat_disabled_tools);
             let enabled_tools = enabled_tool_names(Some(node), current_chat_disabled.as_deref(), !images.captures.is_empty());
@@ -1872,11 +1884,18 @@ async fn run_ai_step(
             // deny this specific tool call before running it. The flag is
             // re-checked per call so a mid-run switch to "allow all" (the
             // user flipping the toolbar toggle) takes effect immediately
-            // without waiting for the next prompt.
-            if manual_permissions.load(Ordering::Relaxed) {
+            // without waiting for the next prompt. Tools the chat forces to
+            // manual (per-tool 🔒 in the toolbar selector) always prompt,
+            // even in allow-all mode.
+            let forced_manual = session_id
+                .and_then(chat_forced_manual_tools)
+                .map(|f| f.iter().any(|t| t == name))
+                .unwrap_or(false);
+            if manual_permissions.load(Ordering::Relaxed) || forced_manual {
                 if let Some(sid) = session_id {
                     let req_id = prompt_request_id(flow_id, &node.id);
                     let approval = set_tool_approval(&req_id);
+                    let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::Approval };
                     let _ = app.emit(
                         &format!("chat://tool-approval/{sid}"),
                         serde_json::json!({
@@ -1954,7 +1973,11 @@ async fn run_ai_step(
             };
             emit_tool_activity(app, flow_id, session_id, node, &activity);
             let started = std::time::Instant::now();
-            let result = execute_tool(name, args, session_id, images, vision_server).await;
+            if matches!(name.as_str(), "screenshot" | "query_screenshot") {
+                // Vision calls do not expose completion usage to this runner.
+                record_usage_coverage(session_id, None);
+            }
+            let result = dispatch_tool(cancel, || execute_tool(name, args, session_id, images, vision_server)).await?;
             if node.node_type == "review" {
                 if let Some(error) = &images.error { return Ok(format!("BLOCKED: {error}. Review is unverified; flow stopped.")); }
             }
@@ -1990,13 +2013,14 @@ async fn run_finish_step(
     context: &str,
     server_override: Option<&str>,
     cancel: &AtomicBool,
+    reported_usage: &mut Option<u64>,
 ) -> Result<String, String> {
     let target = match server_override.filter(|s| !s.is_empty()) {
         Some(name) => name.to_string(),
         None => crate::server::load_default_server_name()
             .ok_or("No default AI server selected — choose one in Settings")?,
     };
-    let resolved = crate::server::resolve_chat_server(target.clone()).await?;
+    let resolved = model_io(cancel, "server resolution", crate::server::resolve_chat_server(target.clone())).await??;
     let base_url = resolved["base_url"].as_str().unwrap_or_default().to_string();
     let model_id = resolved["model_id"].as_str().unwrap_or_default().to_string();
     let api_key = resolved["api_key"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string());
@@ -2018,6 +2042,7 @@ async fn run_finish_step(
         "model": model_id,
         "messages": messages,
         "stream": true,
+        "stream_options": { "include_usage": true },
     });
 
     let mut req = client.post(&url).json(&body);
@@ -2037,6 +2062,7 @@ async fn run_finish_step(
         return Err(format!("Model error {status}: {text}"));
     }
 
+    let mut round_usage = None;
     let mut full_response = String::new();
     let mut stream = resp.bytes_stream();
     let mut buffer = String::new();
@@ -2054,6 +2080,7 @@ async fn run_finish_step(
                 break 'stream;
             }
             let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) else { continue };
+            if let Some(count) = parsed["usage"]["completion_tokens"].as_u64() { round_usage = Some(count); }
             let Some(delta) = parsed
                 .get("choices")
                 .and_then(|c| c.as_array())
@@ -2072,7 +2099,7 @@ async fn run_finish_step(
                             if let Ok(map) = FLOW_TOKEN_TOTALS.lock() {
                                 if let Some(m) = map.as_ref() {
                                     if let Some(counter) = m.get(sid) {
-                                        counter.fetch_add(content.len() / 4, Ordering::Relaxed);
+                                        counter.estimated.fetch_add(content.len() / 4, Ordering::Relaxed);
                                     }
                                 }
                             }
@@ -2085,6 +2112,8 @@ async fn run_finish_step(
             }
         }
     }
+    record_usage_coverage(session_id, round_usage);
+    add_completion_usage(reported_usage, round_usage);
     Ok(full_response)
 }
 
@@ -2100,6 +2129,7 @@ async fn run_plan_step(
     prev_node: Option<&CanvasNode>,
     next_node: Option<&CanvasNode>,
     cancel: &AtomicBool,
+    reported_usage: &mut Option<u64>,
 ) -> Result<String, String> {
     let agent = node.agent.as_deref().unwrap_or("main");
     let target = match server_override.filter(|s| !s.is_empty()) {
@@ -2107,7 +2137,7 @@ async fn run_plan_step(
         None => crate::server::load_default_server_name()
             .ok_or("No default AI server selected — choose one in Settings")?,
     };
-    let resolved = crate::server::resolve_chat_server(target).await?;
+    let resolved = model_io(cancel, "server resolution", crate::server::resolve_chat_server(target)).await??;
     let base_url = resolved["base_url"].as_str().unwrap_or_default().to_string();
     let model_id = resolved["model_id"].as_str().unwrap_or_default().to_string();
     let api_key = resolved["api_key"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string());
@@ -2132,6 +2162,7 @@ async fn run_plan_step(
         return Err(format!("Model error {status}: {text}"));
     }
     let parsed: serde_json::Value = model_io(cancel, "response body", resp.json()).await?.map_err(|e| e.to_string())?;
+    record_manager_usage(session_id, &parsed, reported_usage);
     let raw = parsed
         .get("choices")
         .and_then(|c| c.as_array())
@@ -2164,8 +2195,9 @@ async fn run_plan_step(
         Ok(String::new())
     } else {
         // Register the waiter, show the questions in the chat, and pause.
-        let req_id = format!("{flow_id}:{}", node.id);
+        let req_id = prompt_request_id(flow_id, &node.id);
         let state = set_plan_questions(&req_id);
+        let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::Questions };
         let _ = app.emit(
             &match session_id {
                 Some(sid) => format!("chat://plan-questions/{sid}"),
@@ -2287,6 +2319,67 @@ fn find_join_node(edges: &[CanvasEdge], branch_starts: &[String]) -> Option<Stri
     ordered.into_iter().next()
 }
 
+/// Every route must reach the join, and sibling regions must be disjoint.
+/// This deliberately rejects unstructured overlaps rather than duplicating work.
+fn parallel_join(flow: &Flow, starts: &[String]) -> Result<String, String> {
+    let edges: Vec<_> = flow.edges.iter().filter(|edge| flow.nodes.iter()
+        .any(|node| node.id == edge.from && node.node_type != "output")).cloned().collect();
+    let join = find_join_node(&edges, starts).ok_or("Parallel branches never converge at a common node")?;
+    fn region(flow: &Flow, id: &str, join: &str, active: &mut HashSet<String>, seen: &mut HashSet<String>) -> Result<(), String> {
+        if id == join { return Ok(()); }
+        if active.contains(id) { return Err(format!("Flow revisits node {id} — possible loop")); }
+        if !seen.insert(id.into()) { return Ok(()); }
+        let node = flow.nodes.iter().find(|node| node.id == id).ok_or_else(|| format!("Unknown node: {id}"))?;
+        let next: Vec<_> = flow.edges.iter().filter(|edge| edge.from == id).collect();
+        if node.node_type == "output" || next.is_empty() {
+            return Err(format!("Parallel route from {id} can skip designated join {join}"));
+        }
+        active.insert(id.into());
+        for edge in next { region(flow, &edge.to, join, active, seen)?; }
+        active.remove(id);
+        Ok(())
+    }
+    let mut occupied = HashSet::new();
+    for start in starts {
+        let mut seen = HashSet::new();
+        region(flow, start, &join, &mut HashSet::new(), &mut seen)?;
+        if seen.iter().any(|id| occupied.contains(id)) {
+            return Err("Unsupported overlapping parallel branch regions before the join".into());
+        }
+        occupied.extend(seen);
+    }
+    Ok(join)
+}
+
+fn preflight_graph(flow: &Flow) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    let mut active = HashSet::new();
+    fn visit(flow: &Flow, id: &str, seen: &mut HashSet<String>, active: &mut HashSet<String>) -> Result<(), String> {
+        if active.contains(id) { return Err(format!("Flow revisits node {id} — possible loop")); }
+        if !seen.insert(id.into()) { return Ok(()); }
+        let node = flow.nodes.iter().find(|node| node.id == id).ok_or_else(|| format!("Unknown node: {id}"))?;
+        if node.node_type == "output" { return Ok(()); }
+        active.insert(id.into());
+        let starts: Vec<_> = flow.edges.iter().filter(|edge| edge.from == id).map(|edge| edge.to.clone()).collect();
+        if node.node_type != "decision" && starts.len() > 1 { parallel_join(flow, &starts)?; }
+        for next in starts { visit(flow, &next, seen, active)?; }
+        active.remove(id);
+        Ok(())
+    }
+    let start = flow.nodes.iter().find(|node| node.node_type == "input").ok_or("Flow has no Start node")?;
+    visit(flow, &start.id, &mut seen, &mut active)
+}
+
+fn clear_retry_region(flow: &Flow, target: &str, review: &str, visited: &mut HashSet<String>) {
+    let mut pending = vec![target.to_string()];
+    let mut seen = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if id == review || !seen.insert(id.clone()) { continue; }
+        visited.remove(&id);
+        pending.extend(flow.edges.iter().filter(|edge| edge.from == id).map(|edge| edge.to.clone()));
+    }
+}
+
 /// Execute a flow: walk the graph from the Start node, running each node
 /// through the AI until an output node is reached, the graph dead-ends, or
 /// the step limit / cancellation kicks in.
@@ -2302,12 +2395,12 @@ pub async fn run_flow(
     session_id: Option<String>,
 ) -> Result<FlowRunResult, String> {
     // Register (and reset) the cancellation flag for this run.
-    let cancel = set_cancel_flag(&flow_id);
+    let (run_id, cancel) = register_run(&flow_id, session_id.as_deref());
     // Canvas Test runs always allow all tools (no chat permission bar there).
     let allow_all = Arc::new(AtomicBool::new(true));
     let mut reported_completion = None;
     let result = run_flow_inner(&app, &flow_id, &cancel, user_message.as_deref(), session_id.as_deref(), None, &allow_all, &mut reported_completion).await;
-    clear_cancel_flag(&flow_id);
+    clear_cancel_flag(&run_id);
 
     match &result {
         Ok(res) => {
@@ -2352,7 +2445,7 @@ pub async fn run_flow_for_chat(
         crate::session::store_message(&db, &session_id, "user", &content)?;
     }
 
-    let cancel = set_cancel_flag(&flow_id);
+    let (run_id, cancel) = register_run(&flow_id, Some(&session_id));
     // Wall time for the whole flow, used by the chat's stats footer.
     let flow_start = std::time::Instant::now();
     // Shared token counter: every streamed delta during the flow adds to it.
@@ -2370,14 +2463,14 @@ pub async fn run_flow_for_chat(
         &mut reported_completion,
     )
     .await;
-    clear_cancel_flag(&flow_id);
+    clear_cancel_flag(&run_id);
     clear_manual_permission(&session_id);
     let elapsed = flow_start.elapsed().as_secs_f64().max(0.001);
     // Prefer the server's real completion count (custom endpoints report it
     // via stream_options.include_usage); fall back to the estimated counter.
     let (total_tokens, estimated) = match reported_completion {
-        Some(c) => (c as usize, false),
-        None => (token_total.load(Ordering::Relaxed), true),
+        Some(c) if result.is_ok() && !token_total.missing_usage.load(Ordering::Relaxed) => (c as usize, false),
+        _ => (token_total.estimated.load(Ordering::Relaxed), true),
     };
 
     match result {
@@ -2459,16 +2552,17 @@ fn dispatch_after(
     }
     if node.node_type == "review" {
         match review_action(node, response, previous, retries, visited)? {
-            ReviewAction::Retry(target) => return Ok(NextDispatch::Next(Some(target))),
+            ReviewAction::Retry(target) => {
+                clear_retry_region(flow, &target, &node.id, visited);
+                return Ok(NextDispatch::Next(Some(target)));
+            },
             ReviewAction::StopUnverified => return Ok(NextDispatch::StopUnverified),
             ReviewAction::Continue => {}
         }
     }
     let starts: Vec<String> = flow.edges.iter().filter(|e| e.from == node.id).map(|e| e.to.clone()).collect();
-    if starts.len() >= 2 {
-        let join = find_join_node(&flow.edges, &starts).ok_or_else(|| format!(
-            "Parallel branches from \"{}\" never converge — every branch must rejoin at a common node.", node.label
-        ))?;
+    if crate::canvas::node_is_parallel(&flow.edges, &node.id) {
+        let join = parallel_join(flow, &starts)?;
         Ok(NextDispatch::Parallel { starts, join })
     } else {
         Ok(NextDispatch::Next(starts.into_iter().next()))
@@ -2604,11 +2698,11 @@ impl BranchExecutor for BranchCtx<'_> {
                 }
                 "plan" => run_plan_step(
                     self.app, self.flow_id, self.session_id, node, context,
-                    self.server_override, previous, next, self.cancel,
+                    self.server_override, previous, next, self.cancel, &mut self.usage,
                 ).await?,
                 "output" => run_finish_step(
                     self.app, self.flow_id, self.session_id, node, context,
-                    self.server_override, self.cancel,
+                    self.server_override, self.cancel, &mut self.usage,
                 ).await?,
                 _ => run_ai_step(
                     self.app, self.flow_id, self.session_id, node, context,
@@ -2755,6 +2849,11 @@ async fn run_parallel_branches<E: BranchExecutor>(
     executor: &mut E,
 ) -> Vec<Result<(Vec<FlowStepResult>, String, Option<u64>), String>> {
     if cancel.load(Ordering::Relaxed) { return vec![Err("Flow was stopped".into())]; }
+    match parallel_join(flow, starts) {
+        Ok(expected) if expected == join => {},
+        Ok(_) => return vec![Err("Parallel scope has an incorrect designated join".into())],
+        Err(error) => return vec![Err(error)],
+    }
     let Some(owner) = flow.nodes.iter().find(|node| node.id == group) else {
         return vec![Err(format!("Unknown fan-out node: {group}"))];
     };
@@ -2772,7 +2871,10 @@ async fn run_parallel_branches<E: BranchExecutor>(
             Ok((steps, output, executor.take_usage()))
         }
     });
-    futures::future::join_all(branches).await
+    match futures::future::try_join_all(branches).await {
+        Ok(results) => results.into_iter().map(Ok).collect(),
+        Err(error) => vec![Err(error)],
+    }
 }
 
 async fn run_flow_inner(
@@ -2797,6 +2899,8 @@ async fn run_flow_inner(
         crate::canvas::migrate_screenshots(&mut checked)?;
         return Err("Legacy screenshot migration requires reloading this flow before execution".into());
     }
+
+    preflight_graph(flow)?;
 
     // Locate the Start node.
     let start = flow
@@ -2873,7 +2977,7 @@ async fn run_flow_inner(
             // final response from the accumulated context.
             let final_response_out =
                 run_finish_step(app, flow_id, session_id, &node,
-                    &manager_scope.step_context(node, &context), server_override, cancel).await?;
+                    &manager_scope.step_context(node, &context), server_override, cancel, reported_completion).await?;
             steps.push(FlowStepResult {
                 node_id: node.id.clone(),
                 node_label: node.label.clone(),
@@ -2984,7 +3088,7 @@ async fn run_flow_inner(
                 .and_then(|e| node_by_id.get(e.to.as_str()).copied());
             let response = run_plan_step(
                 app, flow_id, session_id, node, &manager_scope.step_context(node, &context), server_override,
-                prev_node, next_node, cancel,
+                prev_node, next_node, cancel, reported_completion,
             ).await?;
             let _ = app.emit(
                 &match session_id {
@@ -3241,26 +3345,16 @@ async fn run_flow_inner(
 /// Cancel an in-flight flow run. The run loop checks the flag between steps.
 #[tauri::command]
 pub async fn stop_flow(flow_id: String) -> Result<(), String> {
+    let mut stopped = false;
     if let Ok(map) = RUNNING_FLOWS.lock() {
         if let Some(m) = map.as_ref() {
-            if let Some(flag) = m.get(&flow_id) {
-                flag.store(true, Ordering::Relaxed);
-                stop_tool_limit_waiters(Some(&flow_id));
-                // Wake any tool-approval pause for this flow so the run
-                // unwinds instead of hanging on the Approve/Deny prompt.
-                if let Ok(amap) = TOOL_APPROVALS.lock() {
-                    if let Some(am) = amap.as_ref() {
-                        for (id, state) in am.iter() {
-                            if id.starts_with(&format!("{flow_id}:")) {
-                                state.notify.notify_waiters();
-                            }
-                        }
-                    }
-                }
-                return Ok(());
+            for run in m.values().filter(|run| run.flow_id == flow_id && run.session_id.is_none()) {
+                run.cancel.store(true, Ordering::Relaxed);
+                stopped = true;
             }
         }
     }
+    if stopped { return Ok(()); }
     Err(format!("No running flow: {flow_id}"))
 }
 
@@ -3303,9 +3397,9 @@ mod live_waiter_tests {
     async fn stop_flow_wakes_all_sibling_limits_even_before_they_await() {
         let flow = uuid::Uuid::new_v4().to_string();
         let other_flow = uuid::Uuid::new_v4().to_string();
-        let cancel = set_cancel_flag(&flow);
-        let (_, first) = set_tool_limit_waiter(&flow, "branch1");
-        let (_, second) = set_tool_limit_waiter(&flow, "branch2");
+        let (run_id, cancel) = register_run(&flow, None);
+        let (first_id, first) = set_tool_limit_waiter(&flow, "branch1");
+        let (second_id, second) = set_tool_limit_waiter(&flow, "branch2");
         let approval_id = prompt_request_id(&flow, "branch1");
         let approval = set_tool_approval(&approval_id);
         let (other_id, other) = set_tool_limit_waiter(&other_flow, "branch1");
@@ -3319,14 +3413,20 @@ mod live_waiter_tests {
         }).await.unwrap();
         clear_tool_approval(&approval_id);
         assert!(cancel.load(Ordering::Relaxed));
-        for state in [first, second] {
-            tokio::time::timeout(Duration::from_secs(1), state.notify.notified()).await.unwrap();
-            assert_eq!(*state.choice.lock().unwrap(), Some(ToolLimitChoice::Stop));
+        for (id, state) in [(first_id, first), (second_id, second)] {
+            let _pending = PendingPrompt { id, kind: PromptKind::ToolLimit };
+            tokio::time::timeout(Duration::from_secs(1), async {
+                tokio::select! {
+                    _ = state.notify.notified() => panic!("Stop must not choose for a sibling"),
+                    _ = cancelled(&cancel) => {},
+                }
+            }).await.unwrap();
+            assert_eq!(*state.choice.lock().unwrap(), None);
         }
         assert_eq!(*other.choice.lock().unwrap(), None);
         assert!(!resolve_tool_limit(&flow, None, None, true));
         clear_tool_limit_waiter(&other_id);
-        clear_cancel_flag(&flow);
+        clear_cancel_flag(&run_id);
     }
 
     #[tokio::test]
@@ -3358,6 +3458,53 @@ mod live_waiter_tests {
         };
         let (result, _) = tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(wait, stop) }).await.unwrap();
         assert_eq!(result.unwrap_err(), "Stopped by user");
+    }
+
+    #[tokio::test]
+    async fn stopping_one_chat_preserves_same_flow_in_other_chat_and_canvas() {
+        let flow = uuid::Uuid::new_v4().to_string();
+        let first_session = uuid::Uuid::new_v4().to_string();
+        let second_session = uuid::Uuid::new_v4().to_string();
+        let (first_id, first) = register_run(&flow, Some(&first_session));
+        let (second_id, second) = register_run(&flow, Some(&second_session));
+        let (canvas_id, canvas) = register_run(&flow, None);
+        stop_chat(first_session).await.unwrap();
+        assert!(first.load(Ordering::Relaxed));
+        assert!(!second.load(Ordering::Relaxed));
+        assert!(!canvas.load(Ordering::Relaxed));
+        clear_cancel_flag(&first_id);
+        stop_flow(flow).await.unwrap();
+        assert!(canvas.load(Ordering::Relaxed));
+        assert!(!second.load(Ordering::Relaxed));
+        assert!(RUNNING_FLOWS.lock().unwrap().as_ref().unwrap().contains_key(&second_id));
+        clear_cancel_flag(&second_id);
+        clear_cancel_flag(&canvas_id);
+    }
+
+    #[tokio::test]
+    async fn stop_between_tools_prevents_next_allow_all_dispatch() {
+        let cancel = AtomicBool::new(false);
+        let calls = AtomicUsize::new(0);
+        dispatch_tool(&cancel, || async {
+            calls.fetch_add(1, Ordering::Relaxed);
+            cancel.store(true, Ordering::Relaxed);
+        }).await.unwrap();
+        assert_eq!(dispatch_tool(&cancel, || async { calls.fetch_add(1, Ordering::Relaxed); }).await.unwrap_err(), "Stopped by user");
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn missing_usage_is_sticky_across_manager_and_worker_calls() {
+        let session = uuid::Uuid::new_v4().to_string();
+        let tokens = flow_token_total(&session);
+        let mut total = None;
+        record_manager_usage(Some(&session), &serde_json::json!({"usage": {"completion_tokens": 9}}), &mut total);
+        assert!(!tokens.missing_usage.load(Ordering::Relaxed));
+        record_usage_coverage(Some(&session), None);
+        record_manager_usage(Some(&session), &serde_json::json!({"usage": {"completion_tokens": 13}}), &mut total);
+        assert_eq!(total, Some(22));
+        assert!(tokens.missing_usage.load(Ordering::Relaxed));
+        clear_flow_token_total(&session);
     }
 
     #[tokio::test]
@@ -3613,6 +3760,16 @@ mod parallel_tests {
             Box::pin(async move {
                 self.state.events.lock().unwrap().push(event);
                 self.state.contexts.lock().unwrap().push((node.id.clone(), context.into()));
+                if node.instruction.as_deref() == Some("await approval") {
+                    let request = prompt_request_id("test-flow", &node.id);
+                    let approval = set_tool_approval(&request);
+                    let _pending = PendingPrompt { id: request, kind: PromptKind::Approval };
+                    approval.notify.notified().await;
+                }
+                if node.instruction.as_deref() == Some("fail after sibling waits") {
+                    tokio::task::yield_now().await;
+                    return Err("sibling failed".into());
+                }
                 if self.first {
                     self.first = false;
                     if let Some(barrier) = &self.barrier { barrier.wait().await; }
@@ -4197,7 +4354,7 @@ mod parallel_tests {
     }
 
     #[tokio::test]
-    async fn finish_inside_nested_branch_never_dispatches_its_outgoing_edges() {
+    async fn preflight_rejects_finish_inside_branch_before_any_worker_runs() {
         let mut flow = nested_graph(false);
         flow.nodes.iter_mut().find(|n| n.id == "deep_b").unwrap().node_type = "output".into();
         // Finish has an otherwise reachable step before the structural join.
@@ -4207,13 +4364,8 @@ mod parallel_tests {
         flow.nodes.push(tail);
         flow.edges.iter_mut().find(|e| e.from == "deep_b").unwrap().to = "terminal_tail".into();
         flow.edges.push(edge("tail_join", "terminal_tail", "join2"));
-        let state = orchestration_state(&[Ok("PASS: verified")]);
-        let (result, _) = drive_nested(&flow, state.clone()).await;
-        result.unwrap();
-        let records = state.records.lock().unwrap();
-        let terminal = records.iter().find(|r| r.0 == "deep_b").unwrap();
-        assert_eq!(records.iter().filter(|r| r.1 == terminal.1).count(), 1);
-        assert!(!state.completed.lock().unwrap().iter().any(|n| n == "after" || n == "terminal_tail"));
+        flow.nodes.iter_mut().find(|n| n.id == "root").unwrap().node_type = "input".into();
+        assert!(preflight_graph(&flow).unwrap_err().contains("skip designated join"));
     }
 
     #[tokio::test]
@@ -4240,6 +4392,78 @@ mod parallel_tests {
         Arc::get_mut(&mut state).unwrap().barriers.clear();
         let (result, _) = drive_nested(&flow, state).await;
         assert!(result.unwrap_err().contains("revisits node"));
+    }
+
+    #[test]
+    fn preflight_rejects_decision_bypass_and_partial_convergence() {
+        let mut flow = graph("step");
+        let decision = flow.nodes.iter_mut().find(|n| n.id == "a").unwrap();
+        decision.node_type = "decision".into();
+        flow.edges.push(edge("bypass", "a", "finish"));
+        assert!(preflight_graph(&flow).unwrap_err().contains("overlapping"));
+
+        let mut flow = graph("step");
+        let mut c = flow.nodes.iter().find(|n| n.id == "b").unwrap().clone();
+        c.id = "c".into();
+        flow.nodes.push(c);
+        flow.edges.extend([edge("third", "fan", "c"), edge("third_finish", "c", "finish")]);
+        assert!(preflight_graph(&flow).unwrap_err().contains("overlapping"));
+    }
+
+    #[test]
+    fn preflight_preserves_nested_decisions_and_shared_joins() {
+        for shared in [false, true] {
+            let mut flow = nested_graph(shared);
+            // The fixture's nested left input is not the actual entry point.
+            flow.nodes.iter_mut().find(|n| n.id == "root").unwrap().node_type = "input".into();
+            preflight_graph(&flow).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn review_at_join_retries_entire_parallel_region() {
+        let mut flow = graph("step");
+        flow.nodes.iter_mut().find(|n| n.id == "join").unwrap().node_type = "review".into();
+        let state = Arc::new(MockState::default());
+        let cancel = AtomicBool::new(false);
+        let mut executor = MockExecutor { state: state.clone(), barrier: None, first: true };
+        let mut visited = HashSet::from(["start".into(), "fan".into()]);
+        let starts = vec!["a".into(), "b".into()];
+        for attempt in 0..2 {
+            let results = run_parallel_branches(&flow, &cancel, &starts, "join", "seed", "fan", &visited, &mut executor).await;
+            for result in results {
+                let (steps, _, _) = result.unwrap();
+                visited.extend(steps.into_iter().map(|step| step.node_id));
+            }
+            if attempt == 0 {
+                visited.insert("join".into());
+                let node = flow.nodes.iter().find(|n| n.id == "join").unwrap();
+                assert!(matches!(dispatch_after(&flow, node, "FAIL: retry all work", Some("fan"),
+                    &mut ReviewRetries::default(), &mut visited).unwrap(), NextDispatch::Next(Some(ref id)) if id == "fan"));
+                assert_eq!(visited, HashSet::from(["start".into()]));
+                visited.insert("fan".into());
+            }
+        }
+        let events = state.events.lock().unwrap();
+        for id in ["a", "b", "review"] {
+            assert_eq!(events.iter().filter(|event| event["node_id"] == id).count(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn sibling_error_drops_approval_waiter_without_waiting_for_user() {
+        let mut flow = graph("step");
+        flow.nodes.iter_mut().find(|n| n.id == "a").unwrap().instruction = Some("await approval".into());
+        flow.nodes.iter_mut().find(|n| n.id == "b").unwrap().instruction = Some("fail after sibling waits".into());
+        let state = Arc::new(MockState::default());
+        let mut executor = MockExecutor { state: state.clone(), barrier: None, first: true };
+        let results = tokio::time::timeout(std::time::Duration::from_secs(1), run_parallel_branches(
+            &flow, &AtomicBool::new(false), &["a".into(), "b".into()], "join", "", "fan",
+            &HashSet::new(), &mut executor,
+        )).await.expect("sibling error must cancel pending approval");
+        assert_eq!(results.into_iter().next().unwrap().unwrap_err(), "sibling failed");
+        let requests: Vec<String> = TOOL_APPROVALS.lock().unwrap().as_ref().unwrap().keys().cloned().collect();
+        assert!(!requests.iter().any(|id| id.starts_with("test-flow:a:")));
     }
 
     #[test]

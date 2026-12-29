@@ -17,6 +17,13 @@
     let tipAnchor = $state(null);
     let perfExpanded = $state(false);
     let canvasOpen = $state(false);
+    /** @type {{ requestClose: () => Promise<void> } | null} */
+    let canvas = $state(null);
+
+    function toggleCanvas() {
+        if (canvasOpen) void canvas?.requestClose();
+        else canvasOpen = true;
+    }
     let inputDevices = $state([]);
     let selectedInputDevice = $state('');
     let defaultServer = $state(null); // server name or null (not set)
@@ -397,8 +404,8 @@
                 {/if}
                 <span class="content-title">Chat</span>
                 <div style="flex: 1;"></div>
-                <button class="header-btn" onclick={() => canvasOpen = !canvasOpen} title={canvasOpen ? 'Close agent canvas' : 'Open agent canvas'} class:active={canvasOpen}>⧉</button>
-                <button class="header-btn" onclick={() => app.terminalOpen = !app.terminalOpen} title={app.terminalOpen ? 'Hide terminal' : 'Show terminal'} class:active={app.terminalOpen}>⌘</button>
+                <button class={['header-btn', { active: canvasOpen }]} onclick={toggleCanvas} title={canvasOpen ? 'Close agent canvas' : 'Open agent canvas'}>⧉</button>
+                <button class={['header-btn', { active: app.terminalOpen }]} onclick={() => app.terminalOpen = !app.terminalOpen} title={app.terminalOpen ? 'Hide terminal' : 'Show terminal'}>⌘</button>
                 <button class="header-btn" onclick={() => perfExpanded = !perfExpanded} title={perfExpanded ? 'Collapse performance monitor' : 'Expand performance monitor'}>{perfExpanded ? '▾' : '▸'}</button>
             </div>
             <div class="panel-content">
@@ -421,24 +428,24 @@
     </div>
 
     {#if canvasOpen}
-    <div class="canvas-overlay" onclick={() => canvasOpen = false} role="presentation">
-        <div class="canvas-modal" onclick={(e) => e.stopPropagation()} role="dialog" aria-label="Agent Canvas">
-            <AgentCanvas onClose={() => canvasOpen = false} />
+    <div class="canvas-overlay" onclick={() => canvas?.requestClose()} role="presentation">
+        <div class="canvas-modal" onclick={(e) => e.stopPropagation()} onkeydown={(e) => { e.stopPropagation(); if (e.key === 'Escape') void canvas?.requestClose(); }} role="dialog" aria-modal="true" aria-label="Agent Canvas" tabindex="-1">
+            <AgentCanvas bind:this={canvas} onClose={() => canvasOpen = false} />
         </div>
     </div>
     {/if}
 
     {#if settingsOpen}
-    <div class="settings-overlay" onclick={() => settingsOpen = false}>
-        <div class="settings-modal" onclick={(e) => e.stopPropagation()} role="dialog" aria-label="Settings">
+    <div class="settings-overlay" onclick={() => settingsOpen = false} role="presentation">
+        <div class="settings-modal" onclick={(e) => e.stopPropagation()} onkeydown={(e) => { e.stopPropagation(); if (e.key === 'Escape') settingsOpen = false; }} role="dialog" aria-modal="true" aria-label="Settings" tabindex="-1">
             <h4>Settings</h4>
             <div class="settings-section">
-                <label
+                <label for="settings-voice-input"
                     class="settings-label tip-target"
                     onmouseenter={(e) => showTip(e, { title: 'Voice Input Device', hint: 'The microphone used for voice input. System Default uses your OS default capture device.' })}
                     onmouseleave={() => settingsTip = null}
                 >Voice Input Device</label>
-                <select
+                <select id="settings-voice-input"
                     class="settings-select"
                     value={selectedInputDevice}
                     onchange={(e) => selectDevice(e.currentTarget.value)}
@@ -463,12 +470,12 @@
                 {/if}
             </div>
             <div class="settings-section">
-                <label
+                <label for="settings-default-server"
                     class="settings-label tip-target"
                     onmouseenter={(e) => showTip(e, { title: 'Default AI Server', hint: 'Chats left on "Default model" route to this server. If none is set, sending is blocked until you pick one.' })}
                     onmouseleave={() => settingsTip = null}
                 >Default AI Server</label>
-                <select
+                <select id="settings-default-server"
                     class="settings-select"
                     value={defaultServer ?? ''}
                     onchange={(e) => selectDefaultServer(e.currentTarget.value || null)}
@@ -480,12 +487,12 @@
                 </select>
             </div>
             <div class="settings-section">
-                <label
+                <label for="settings-color-scheme"
                     class="settings-label tip-target"
                     onmouseenter={(e) => showTip(e, { title: 'Color Scheme', hint: 'The app-wide color profile. Applies instantly and is remembered across restarts.' })}
                     onmouseleave={() => settingsTip = null}
                 >Color Scheme</label>
-                <select
+                <select id="settings-color-scheme"
                     class="settings-select"
                     value={colorScheme}
                     onchange={(e) => selectColorScheme(e.currentTarget.value)}
@@ -497,8 +504,7 @@
                 <div class="scheme-swatches">
                     {#each Object.entries(COLOR_SCHEMES) as [key, scheme] (key)}
                         <button
-                            class="scheme-swatch"
-                            class:active={colorScheme === key}
+                            class={['scheme-swatch', { active: colorScheme === key }]}
                             title={scheme.label}
                             onclick={() => selectColorScheme(key)}
                             style="background: {scheme.vars['--bg']}; border-color: {scheme.vars['--border']};"
@@ -511,11 +517,11 @@
                 </div>
             </div>
             <div class="settings-section">
-                <label
+                <div role="note"
                     class="settings-label tip-target"
                     onmouseenter={(e) => showTip(e, { title: 'API Key Storage', hint: 'Custom server API keys are stored in the OS keyring (GNOME Keyring / KWallet). If no keyring is available, you can opt in to storing them as plain text in the config file instead.' })}
                     onmouseleave={() => settingsTip = null}
-                >API Key Storage</label>
+                >API Key Storage</div>
                 <label class="settings-row" style="cursor: pointer;">
                     <input
                         type="checkbox"
@@ -526,15 +532,16 @@
                 </label>
             </div>
             <div class="settings-section">
-                <label class="settings-label">Chat</label>
+                <div class="settings-label">Chat</div>
                 <div class="settings-row">
-                    <label
+                    <label for="settings-context-compact"
                         class="settings-label tip-target"
                         style="margin: 0;"
                         onmouseenter={(e) => showTip(e, { title: 'Compact context at %', hint: 'When the conversation reaches this percentage of the model\'s context window, older messages are summarized automatically. Default: 85.' })}
                         onmouseleave={() => settingsTip = null}
                     >Compact context at %</label>
                     <input
+                        id="settings-context-compact"
                         class="settings-input"
                         type="number"
                         min="1"
@@ -546,9 +553,9 @@
                 </div>
             </div>
             <div class="settings-section">
-                <label class="settings-label">Allowed Tools</label>
+                <div class="settings-label">Allowed Tools</div>
                 {#each TOOL_CATEGORIES as category}
-                    {@const tools = toolDefs.filter(t => t.category === category)}
+                    {const tools = $derived(toolDefs.filter(t => t.category === category))}
                     {#if tools.length}
                         <div class="settings-tool-category">{category}</div>
                         {#each tools as tool (tool.name)}
@@ -681,10 +688,6 @@
         color: var(--text);
     }
 
-    .header-spacer {
-        flex: 1;
-    }
-
     .header-btn {
         background: transparent;
         border: none;
@@ -793,28 +796,6 @@
         flex-direction: column;
         overflow: hidden;
         padding-left: 4px;
-    }
-
-    .panel-tabs {
-        display: flex;
-        gap: 0;
-        border-bottom: 1px solid var(--border);
-        background: var(--bg-secondary);
-    }
-
-    .panel-tabs button {
-        padding: 8px 16px;
-        border: none;
-        background: transparent;
-        color: var(--text-muted);
-        cursor: pointer;
-        font-size: 13px;
-        border-bottom: 2px solid transparent;
-    }
-
-    .panel-tabs button.active {
-        color: var(--text);
-        border-bottom-color: var(--accent);
     }
 
     .panel-content {

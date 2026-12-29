@@ -2,8 +2,8 @@ use std::io::Read;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-use tauri::{Emitter, Manager};
+use std::time::Duration;
+use tauri::Emitter;
 
 const WHISPER_URL: &str = "http://127.0.0.1:8178/inference";
 const SAMPLE_RATE: u32 = 16000;
@@ -44,7 +44,7 @@ pub async fn start_recording(app: tauri::AppHandle) -> Result<(), String> {
     let stop_clone = stop.clone();
 
     let handle = std::thread::spawn(move || {
-        let mut child = std::process::Command::new("arecord")
+        let child = std::process::Command::new("arecord")
             .args([
                 "-q", "-t", "raw", "-f", "S16_LE", "-c", "1",
                 "-r", &SAMPLE_RATE.to_string(), "-",

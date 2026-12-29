@@ -6,7 +6,7 @@
 
     let starting = $state({});
     let pollTimer = null;
-    let expanded = $state({});
+    let expanded = $state(/** @type {Record<string, boolean>} */ ({}));
     let collapsed = $state(false);
     let sectionCollapsed = $state({ internal: false, external: false });
     let modelDetails = $state({});
@@ -46,6 +46,34 @@
     let dragStartX = 0;
     let dragStartWidths = [0, 0, 0, 0, 0, 0, 0];
     let tableEl = $state(null);
+
+    /** @param {{ name: string, url: string }} server */
+    function toggleServerDetails(server) {
+        toggleExpand(server.name, server.url);
+    }
+
+    /** @param {{ name: string }} server */
+    function isServerExpanded(server) {
+        return !!expanded[server.name];
+    }
+
+    /** @param {HTMLInputElement} node */
+    function focusRename(node) {
+        node.focus();
+    }
+
+    /** @param {KeyboardEvent} e @param {number} colIndex */
+    function resizeColumn(e, colIndex) {
+        if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+        e.preventDefault();
+        e.stopPropagation();
+        const delta = e.key === 'ArrowRight' ? 1 : -1;
+        const change = Math.max(6 - colWidths[colIndex], Math.min(delta, colWidths[colIndex + 1] - 6));
+        const widths = [...colWidths];
+        widths[colIndex] += change;
+        widths[colIndex + 1] -= change;
+        colWidths = widths;
+    }
 
     function startColDrag(e, colIndex) {
         e.preventDefault();
@@ -649,18 +677,19 @@
 </script>
 
 <div class="server-panel">
-    <div class="panel-header" onclick={() => { collapsed = !collapsed; }}>
+    <button type="button" class="panel-header" aria-expanded={!collapsed} onclick={() => { collapsed = !collapsed; }}>
         <h3>Servers</h3>
         <span class="panel-arrow">{collapsed ? '▸' : '▾'}</span>
-    </div>
+    </button>
     {#if !collapsed}
-    <div class="server-section-label" onclick={() => { sectionCollapsed.internal = !sectionCollapsed.internal; }}>
+    <button type="button" class="server-section-label" aria-expanded={!sectionCollapsed.internal} onclick={() => { sectionCollapsed.internal = !sectionCollapsed.internal; }}>
         Internal <span class="panel-arrow">{sectionCollapsed.internal ? '▸' : '▾'}</span>
-    </div>
+    </button>
     {#if !sectionCollapsed.internal}
     {#each app.servers.filter(s => INTERNAL_SERVERS.includes(s.name)) as server}
         <div class="server-card">
-            <div class="server-item" onclick={() => toggleExpand(server.name, server.url)}>
+            <div class="server-item">
+                <button type="button" class="row-toggle" aria-label="Toggle server details" aria-expanded={isServerExpanded(server)} onclick={() => toggleExpand(server.name, server.url)}></button>
                 <div class="server-info">
                     <span class="server-name">
                         {server.name}
@@ -737,13 +766,14 @@
         </div>
     {/each}
     {/if}
-    <div class="server-section-label" onclick={() => { sectionCollapsed.external = !sectionCollapsed.external; }}>
+    <button type="button" class="server-section-label" aria-expanded={!sectionCollapsed.external} onclick={() => { sectionCollapsed.external = !sectionCollapsed.external; }}>
         External <span class="panel-arrow">{sectionCollapsed.external ? '▸' : '▾'}</span>
-    </div>
+    </button>
     {#if !sectionCollapsed.external}
     {#each app.servers.filter(s => isCustomServer(s.name)) as server}
         <div class="server-card">
-            <div class="server-item" onclick={() => toggleExpand(server.name, server.url)}>
+            <div class="server-item">
+                <button type="button" class="row-toggle" aria-label="Toggle server details" aria-expanded={isServerExpanded(server)} onclick={() => toggleExpand(server.name, server.url)}></button>
                 <div class="server-info">
                     {#if renamingId === server.name}
                         <span class="server-name">
@@ -756,17 +786,20 @@
                                     if (e.key === 'Escape') { renamingId = null; e.currentTarget.blur(); }
                                 }}
                                 onblur={commitRename}
-                                autofocus
+                                aria-label="Server name"
+                                {@attach focusRename}
                             />
                         </span>
                     {:else}
-                        <span
-                            class="server-name"
-                            title="Double-click to rename"
+                        <button
+                            type="button"
+                            class="server-name rename-trigger"
+                            onclick={(e) => { e.stopPropagation(); if (e.detail === 0) startRename(server); else toggleServerDetails(server); }}
+                            title="Double-click or press Enter to rename"
                             ondblclick={(e) => { e.stopPropagation(); startRename(server); }}
                         >
                             {customConfigs[server.name]?.name || server.name}
-                        </span>
+                        </button>
                     {/if}
                     <span class="server-status {loading[server.name] ? 'starting' : server.running ? 'running' : 'stopped'}">
                         {loading[server.name] ? '◐ Starting' : server.running ? '● ' + server.status_message : '○ ' + (server.status_message || 'Stopped')}
@@ -826,8 +859,9 @@
 </div>
 
 {#if modelModal}
-    <div class="modal-overlay" onclick={closeModelModal} role="presentation">
-        <div class="modal" onclick={(e) => e.stopPropagation()} role="dialog" aria-label="Switch model">
+    <div class="modal-overlay">
+        <button type="button" class="modal-dismiss" aria-label="Close switch model" onclick={closeModelModal}></button>
+        <div class="modal" onclick={(e) => e.stopPropagation()} role="dialog" tabindex="-1" aria-label="Switch model" onkeydown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); closeModelModal(); } }}>
             <h4>Switch model — {modelModal.name}</h4>
             <div class="modal-models">
                 {#if modelModal.name === 'Basalt'}
@@ -855,8 +889,7 @@
                         </span>
                         {#if modelModal.name === 'Basalt' && basaltConfigs.length > 0}
                             <select
-                                class="model-config-select"
-                                class:matched={!!matchBasaltConfig(model) && !modelModal.modelConfigs[model]}
+                                class={['model-config-select', { 'matched': !!matchBasaltConfig(model) && !modelModal.modelConfigs[model] }]}
                                 aria-label="Config file for {model}"
                                 value={modelModal.modelConfigs[model] || matchBasaltConfig(model) || ''}
                                 onchange={(e) => { modelModal.modelConfigs[model] = e.currentTarget.value; }}
@@ -886,8 +919,7 @@
                         <div class="cap-filter-row">
                             {#each ['text', 'image', 'code', 'video', 'audio', 'embed', 'uncensored'] as cap}
                                 <button
-                                    class="cap-filter-btn"
-                                    class:active={capFilters.includes(cap)}
+                                    class={['cap-filter-btn', { 'active': capFilters.includes(cap) }]}
                                     onclick={() => {
                                         if (capFilters.includes(cap)) {
                                             capFilters = [];
@@ -901,24 +933,25 @@
                         <div class="download-table" bind:this={tableEl}>
                             <div class="download-table-header">
                                 <span class="col-name" style="flex: {colWidths[0]} 0 0" title="Model name">Model</span>
-                                <span class="col-resize" onmousedown={(e) => startColDrag(e, 0)}></span>
+                                <button type="button" class="col-resize" aria-label="Resize Model column" onmousedown={(e) => startColDrag(e, 0)} onkeydown={(e) => resizeColumn(e, 0)}></button>
                                 <span class="col-caps" style="flex: {colWidths[1]} 0 0" title="Capabilities: text, image, code, video, audio, embed">Caps</span>
-                                <span class="col-resize" onmousedown={(e) => startColDrag(e, 1)}></span>
+                                <button type="button" class="col-resize" aria-label="Resize Caps column" onmousedown={(e) => startColDrag(e, 1)} onkeydown={(e) => resizeColumn(e, 1)}></button>
                                 <span class="col-quant" style="flex: {colWidths[2]} 0 0" title="Quantization format — how much the model weights are compressed. Lower bits = smaller but less accurate.">Quant</span>
-                                <span class="col-resize" onmousedown={(e) => startColDrag(e, 2)}></span>
+                                <button type="button" class="col-resize" aria-label="Resize Quant column" onmousedown={(e) => startColDrag(e, 2)} onkeydown={(e) => resizeColumn(e, 2)}></button>
                                 <span class="col-size" style="flex: {colWidths[3]} 0 0" title="Download file size">Size</span>
-                                <span class="col-resize" onmousedown={(e) => startColDrag(e, 3)}></span>
+                                <button type="button" class="col-resize" aria-label="Resize Size column" onmousedown={(e) => startColDrag(e, 3)} onkeydown={(e) => resizeColumn(e, 3)}></button>
                                 <span class="col-vram" style="flex: {colWidths[4]} 0 0" title="Estimated VRAM/RAM needed to run the model">VRAM</span>
-                                <span class="col-resize" onmousedown={(e) => startColDrag(e, 4)}></span>
+                                <button type="button" class="col-resize" aria-label="Resize VRAM column" onmousedown={(e) => startColDrag(e, 4)} onkeydown={(e) => resizeColumn(e, 4)}></button>
                                 <span class="col-dl" style="flex: {colWidths[5]} 0 0" title="Number of downloads (popularity)">DLs</span>
-                                <span class="col-resize" onmousedown={(e) => startColDrag(e, 5)}></span>
+                                <button type="button" class="col-resize" aria-label="Resize DLs column" onmousedown={(e) => startColDrag(e, 5)} onkeydown={(e) => resizeColumn(e, 5)}></button>
                                 <span class="col-source" style="flex: {colWidths[6]} 0 0" title="Where the model is downloaded from">Source</span>
                             </div>
                             <div class="download-table-body">
                                 {#each filteredCatalog as item}
-                                    <div
-                                        class="download-table-row"
-                                        class:selected={downloadSelected === item.name}
+                                    <button
+                                        type="button"
+                                        aria-pressed={downloadSelected === item.name}
+                                        class={['download-table-row', { 'selected': downloadSelected === item.name }]}
                                         onclick={() => { downloadSelected = item.name; }}
                                         ondblclick={() => { downloadSelected = item.name; downloadInput = item.name; downloadModel(); }}
                                     >
@@ -933,7 +966,7 @@
                                         <span class="col-vram" style="flex: {colWidths[4]} 0 0">{item.vram || '?'}</span>
                                         <span class="col-dl" style="flex: {colWidths[5]} 0 0">{item.downloads || '?'}</span>
                                         <span class="col-source" style="flex: {colWidths[6]} 0 0">{item.source || '?'}</span>
-                                    </div>
+                                    </button>
                                 {/each}
                                 {#if filteredCatalog.length === 0 && downloadSearch}
                                     <div class="download-no-results">No models match "{downloadSearch}"</div>
@@ -976,14 +1009,15 @@
 {/if}
 
 {#if customModal}
-    <div class="modal-overlay" onclick={closeCustomModal} role="presentation">
-        <div class="modal config-modal" onclick={(e) => e.stopPropagation()} role="dialog" aria-label="Custom server config">
+    <div class="modal-overlay">
+        <button type="button" class="modal-dismiss" aria-label="Close custom server config" onclick={closeCustomModal}></button>
+        <div class="modal config-modal" onclick={(e) => e.stopPropagation()} role="dialog" tabindex="-1" aria-label="Custom server config" onkeydown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); closeCustomModal(); } }}>
             <h4>{customModal.id ? 'Edit custom server' : 'Add custom server'}</h4>
             <div class="config-form">
                 {#if !customModal.id}
                     <div class="config-row" title="Pick a provider to auto-fill its API URL">
-                        <label>Provider</label>
-                        <select
+                        <label for="server-provider">Provider</label>
+                        <select id="server-provider"
                             class="preset-select"
                             value={presetSelected}
                             onchange={(e) => applyPreset(e.currentTarget.value)}
@@ -996,16 +1030,16 @@
                     </div>
                 {/if}
                 <div class="config-row" title="Display name for this server">
-                    <label>Name</label>
-                    <input type="text" placeholder="e.g. My vLLM" bind:value={customModal.name} />
+                    <label for="server-name">Name</label>
+                    <input id="server-name" type="text" placeholder="e.g. My vLLM" bind:value={customModal.name} />
                 </div>
                 <div class="config-row" title="Base URL of an OpenAI-compatible server, e.g. http://host:port">
-                    <label>URL</label>
-                    <input type="text" placeholder="http://host:port" bind:value={customModal.url} />
+                    <label for="server-url">URL</label>
+                    <input id="server-url" type="text" placeholder="http://host:port" bind:value={customModal.url} />
                 </div>
                 <div class="config-row" title="Optional API key, sent as Authorization: Bearer header">
-                    <label>API key</label>
-                    <input
+                    <label for="server-api-key">API key</label>
+                    <input id="server-api-key"
                         type="password"
                         placeholder={customModal.id && customConfigs[customModal.id]?.hasApiKey
                             ? '•••••••• (set — leave blank to keep)'
@@ -1014,19 +1048,19 @@
                     />
                 </div>
                 <div class="config-row" title="Model name to use for chat completions">
-                    <label>Model</label>
-                    <input type="text" placeholder="Model name" bind:value={customModal.model} />
+                    <label for="server-model">Model</label>
+                    <input id="server-model" type="text" placeholder="Model name" bind:value={customModal.model} />
                 </div>
                 <div class="config-row">
-                    <label>&nbsp;</label>
+                    <span class="config-label-spacer" aria-hidden="true">&nbsp;</span>
                     <button class="modal-cancel" disabled={customFetching} onclick={fetchCustomModels}>
                         {customFetching ? 'Fetching...' : 'Fetch models from URL'}
                     </button>
                 </div>
                 {#if customModalModels.length > 0}
                     <div class="config-row" title="Pick a model from the fetched list — it fills the Model field">
-                        <label>Pick</label>
-                        <select
+                        <label for="server-pick">Pick</label>
+                        <select id="server-pick"
                             class="preset-select"
                             value={customModal.model}
                             onchange={(e) => { customModal.model = e.currentTarget.value; }}
@@ -1055,16 +1089,17 @@
 {/if}
 
 {#if configModal}
-    <div class="modal-overlay" onclick={closeConfigModal} role="presentation">
-        <div class="modal config-modal" onclick={(e) => e.stopPropagation()} role="dialog" aria-label="Server config">
+    <div class="modal-overlay">
+        <button type="button" class="modal-dismiss" aria-label="Close server config" onclick={closeConfigModal}></button>
+        <div class="modal config-modal" onclick={(e) => e.stopPropagation()} role="dialog" tabindex="-1" aria-label="Server config" onkeydown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); closeConfigModal(); } }}>
             <h4>Config — {configModal.name}</h4>
             {#if configLoading}
                 <div class="download-status">Loading config...</div>
             {:else if configModal.name === 'Basalt'}
                 <div class="config-form">
                     <div class="config-row" title="Which Basalt config file is active. Switching loads that file's settings here; Save writes back to it.">
-                        <label>Config file</label>
-                        <select
+                        <label for="server-config-file">Config file</label>
+                        <select id="server-config-file"
                             value={basaltActiveConfig}
                             disabled={basaltSwitching || basaltConfigs.length === 0}
                             onchange={(e) => selectBasaltConfig(e.currentTarget.value)}
@@ -1079,46 +1114,46 @@
                         </select>
                     </div>
                     <div class="config-row" title="Enable image/video understanding. Dynamic loads vision capabilities only when needed.">
-                        <label>Vision</label>
-                        <select bind:value={configModal.config.vision}>
+                        <label for="server-vision">Vision</label>
+                        <select id="server-vision" bind:value={configModal.config.vision}>
                             <option value="dynamic">Dynamic</option>
                             <option value="on">On</option>
                             <option value="off">Off</option>
                         </select>
                     </div>
                     <div class="config-row" title="Pre-allocates a shared memory pool for key-value cache. On = faster inference, uses more RAM.">
-                        <label>KV Pool</label>
-                        <select bind:value={configModal.config.kvPool}>
+                        <label for="server-kv-pool">KV Pool</label>
+                        <select id="server-kv-pool" bind:value={configModal.config.kvPool}>
                             <option value="on">On</option>
                             <option value="off">Off</option>
                         </select>
                     </div>
                     <div class="config-row" title="Compression for the key-value cache. int8 saves memory with minimal quality loss. float16 = highest quality, more memory.">
-                        <label>KV Quantization</label>
-                        <select bind:value={configModal.config.kv}>
+                        <label for="server-kv-quantization">KV Quantization</label>
+                        <select id="server-kv-quantization" bind:value={configModal.config.kv}>
                             <option value="int8">int8</option>
                             <option value="float16">float16</option>
                             <option value="q4_0">q4_0</option>
                         </select>
                     </div>
                     <div class="config-row" title="Maximum number of tokens the model can see at once. Higher = longer conversations but more VRAM/RAM usage.">
-                        <label>Max Context</label>
-                        <input type="number" bind:value={configModal.config.maxContext} step="1024" />
+                        <label for="server-max-context">Max Context</label>
+                        <input id="server-max-context" type="number" bind:value={configModal.config.maxContext} step="1024" />
                     </div>
                     <div class="config-row" title="How many simultaneous conversations/agents the server can handle. Higher = more parallel requests but more memory.">
-                        <label>Max Running</label>
-                        <input type="number" bind:value={configModal.config.maxRunning} min="1" max="64" />
+                        <label for="server-max-running">Max Running</label>
+                        <input id="server-max-running" type="number" bind:value={configModal.config.maxRunning} min="1" max="64" />
                     </div>
                     <div class="config-row" title="How the model loads weight files into memory. Direct = faster startup, mapped = lower memory usage via mmap.">
-                        <label>PLE IO</label>
-                        <select bind:value={configModal.config.pleIo}>
+                        <label for="server-ple-io">PLE IO</label>
+                        <select id="server-ple-io" bind:value={configModal.config.pleIo}>
                             <option value="direct">direct</option>
                             <option value="mapped">mapped</option>
                         </select>
                     </div>
                     <div class="config-row" title="Which GPU device to use (0 = first GPU).">
-                        <label>GPU</label>
-                        <input type="number" bind:value={configModal.config.gpu} min="0" max="8" />
+                        <label for="server-gpu">GPU</label>
+                        <input id="server-gpu" type="number" bind:value={configModal.config.gpu} min="0" max="8" />
                     </div>
                 </div>
             {:else}
@@ -1140,6 +1175,56 @@
 {/if}
 
 <style>
+    button.panel-header, button.server-section-label {
+        width: 100%;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        text-align: left;
+    }
+    button.panel-header { padding: 0; }
+    .server-item { position: relative; }
+    button.row-toggle {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        background: transparent;
+    }
+    .server-info { position: relative; pointer-events: none; }
+    .server-actions { position: relative; }
+    .rename-input, button.rename-trigger { pointer-events: auto; }
+    button.rename-trigger {
+        padding: 0;
+        background: transparent;
+        color: inherit;
+        text-align: left;
+        font-family: inherit;
+    }
+    :where(button).download-table-row {
+        width: 100%;
+        border: 0;
+        border-bottom: 1px solid var(--border);
+        border-radius: 0;
+        background: transparent;
+        color: inherit;
+        text-align: left;
+        font-family: inherit;
+        font-weight: inherit;
+    }
+    button.col-resize { padding: 0; border: 0; border-radius: 0; }
+    button.modal-dismiss {
+        position: absolute;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        padding: 0;
+        border: 0;
+        border-radius: 0;
+        background: transparent;
+        cursor: default;
+    }
+    .modal { position: relative; }
+
     .server-panel {
         padding: 12px;
     }
@@ -1331,15 +1416,6 @@
         cursor: help;
         margin-bottom: 2px;
     }
-    .model-config-badge {
-        margin-left: auto;
-        font-size: 10px;
-        color: var(--text-muted);
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        max-width: 220px;
-    }
     .model-config-select {
         margin-left: auto;
         background: var(--bg-tertiary);
@@ -1479,11 +1555,6 @@
     }
     .download-table-row.selected .col-quant,
     .download-table-row.selected .col-source { color: #333; }
-    .download-row {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-    }
     .modal-add {
         background: var(--bg-tertiary);
         color: var(--text);
@@ -1615,7 +1686,7 @@
         justify-content: space-between;
         gap: 12px;
     }
-    .config-row label {
+    .config-row label, .config-label-spacer {
         font-size: 12px;
         color: var(--text-muted);
         min-width: 100px;
@@ -1715,11 +1786,6 @@
         text-overflow: ellipsis;
         white-space: nowrap;
         min-width: 0;
-    }
-    .started-by {
-        font-size: 10px;
-        opacity: 0.7;
-        margin-left: 4px;
     }
     .server-status {
         font-size: 11px;

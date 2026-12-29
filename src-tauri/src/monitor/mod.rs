@@ -162,7 +162,7 @@ pub async fn get_system_stats(
     };
 
     // Network rates across physical interfaces only (skip loopback, virtual, containers)
-    let mut nets = Networks::new_with_refreshed_list();
+    let nets = Networks::new_with_refreshed_list();
     let (mut rx, mut tx) = (0u64, 0u64);
     for (name, data) in nets.iter() {
         let lower = name.to_lowercase();

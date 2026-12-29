@@ -2,7 +2,8 @@ use crate::model::ChatMessage;
 use futures::StreamExt;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::sync::Mutex;
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+use std::time::Duration;
 use tauri::Emitter;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,6 +24,9 @@ pub struct Session {
     /// Tool names this chat has disabled via its toolbar selector
     /// (empty = all tools allowed, subject to global settings)
     pub disabled_tools: Vec<String>,
+    /// Tool names this chat forces manual approval for, regardless of the
+    /// Manual/Allow-all toggle (per-tool 🔒 in the toolbar selector)
+    pub forced_manual_tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,7 +74,7 @@ impl SessionState {
         )
         .map_err(|e| e.to_string())?;
         // Migration: add repo targeting columns (idempotent)
-        for col in ["repo_name TEXT", "repo_path TEXT", "repo_branch TEXT", "open INTEGER NOT NULL DEFAULT 1", "server TEXT", "flow TEXT", "disabled_tools TEXT"] {
+        for col in ["repo_name TEXT", "repo_path TEXT", "repo_branch TEXT", "open INTEGER NOT NULL DEFAULT 1", "server TEXT", "flow TEXT", "disabled_tools TEXT", "forced_manual_tools TEXT"] {
             let sql = format!("ALTER TABLE sessions ADD COLUMN {}", col);
             let _ = conn.execute_batch(&sql); // ignore if column already exists
         }
@@ -106,6 +110,7 @@ pub async fn create_session(state: tauri::State<'_, SessionState>, title: String
         server: None,
         flow: None,
         disabled_tools: Vec::new(),
+        forced_manual_tools: Vec::new(),
     })
 }
 
@@ -193,6 +198,25 @@ pub async fn set_session_disabled_tools(
     Ok(())
 }
 
+/// Persist the per-chat forced-manual tool list (per-tool 🔒 in the toolbar
+/// selector) so it survives tab switches and app restarts. An empty list
+/// clears it.
+#[tauri::command]
+pub async fn set_session_forced_manual_tools(
+    state: tauri::State<'_, SessionState>,
+    session_id: String,
+    forced: Vec<String>,
+) -> Result<(), String> {
+    let json = serde_json::to_string(&forced).map_err(|e| e.to_string())?;
+    let db = state.db.lock().unwrap();
+    db.execute(
+        "UPDATE sessions SET forced_manual_tools = ?2 WHERE id = ?1",
+        rusqlite::params![session_id, json],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Read the flow a session routes messages through (None = direct AI calls).
 #[tauri::command]
 pub async fn get_session_flow(
@@ -228,9 +252,9 @@ pub async fn close_session(
     // still-running flow would otherwise keep taking screenshots and
     // recreate the directory right after cleanup. stop_chat wakes approval /
     // tool-limit / plan-question pauses so the run can actually reach its
-    // cancel check; the wait covers canvas runs too (bounded, best effort).
+    // cancel check; wait only for this session (bounded, best effort).
     crate::flow_runner::stop_chat(session_id.clone()).await.ok();
-    crate::flow_runner::stop_all_runs_and_wait(std::time::Duration::from_secs(2)).await;
+    crate::flow_runner::stop_session_runs_and_wait(&session_id, Duration::from_secs(2)).await;
     // Remove the session's screenshot folder so captures don't outlive the
     // chat that took them.
     crate::tools::screenshot::cleanup_session_screenshots(&session_id);
@@ -244,7 +268,7 @@ pub async fn list_sessions(state: tauri::State<'_, SessionState>) -> Result<Vec<
         .prepare(
             "SELECT s.id, s.title, s.created_at, s.updated_at, s.compressed,
                     (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id),
-                    s.repo_name, s.repo_path, s.repo_branch, s.server, s.flow, s.disabled_tools
+                    s.repo_name, s.repo_path, s.repo_branch, s.server, s.flow, s.disabled_tools, s.forced_manual_tools
              FROM sessions s WHERE s.open = 1 ORDER BY s.updated_at DESC",
         )
         .map_err(|e| e.to_string())?;
@@ -256,6 +280,7 @@ pub async fn list_sessions(state: tauri::State<'_, SessionState>) -> Result<Vec<
             let server: Option<String> = row.get(9)?;
             let flow: Option<String> = row.get(10)?;
             let disabled_tools: Option<String> = row.get(11)?;
+            let forced_manual_tools: Option<String> = row.get(12)?;
             Ok(Session {
                 id: row.get(0)?,
                 title: row.get(1)?,
@@ -271,6 +296,9 @@ pub async fn list_sessions(state: tauri::State<'_, SessionState>) -> Result<Vec<
                 server,
                 flow,
                 disabled_tools: disabled_tools
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default(),
+                forced_manual_tools: forced_manual_tools
                     .and_then(|s| serde_json::from_str(&s).ok())
                     .unwrap_or_default(),
             })
@@ -398,6 +426,134 @@ pub(crate) fn store_message(db: &Connection, session_id: &str, role: &str, conte
     Ok(())
 }
 
+type HistoryRow = (i64, String, String);
+
+fn history_snapshot(db: &Connection, session_id: &str) -> Result<Vec<HistoryRow>, String> {
+    let mut stmt = db.prepare("SELECT id, role, content FROM messages WHERE session_id = ?1 ORDER BY id")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([session_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .map_err(|e| e.to_string())?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+}
+
+fn persist_compaction(
+    db: &Connection,
+    session_id: &str,
+    snapshot: &[HistoryRow],
+    keep_from: usize,
+    summary: &str,
+) -> Result<String, String> {
+    if summary.trim().is_empty() || keep_from == 0 || keep_from >= snapshot.len() {
+        return Err("No usable conversation summary".into());
+    }
+    let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let current = history_snapshot(&tx, session_id)?;
+    if !current.starts_with(snapshot) {
+        return Err("History changed during compaction".into());
+    }
+    let content = format!("[Conversation summary]\n{summary}");
+    // Reuse the first summarized row so ordering, retained IDs and timestamps
+    // remain stable; every history mutation commits or rolls back together.
+    tx.execute("UPDATE messages SET role = 'system', content = ?1 WHERE id = ?2 AND session_id = ?3",
+        rusqlite::params![content, snapshot[0].0, session_id]).map_err(|e| e.to_string())?;
+    for row in &snapshot[1..keep_from] {
+        tx.execute("DELETE FROM messages WHERE id = ?1 AND session_id = ?2",
+            rusqlite::params![row.0, session_id]).map_err(|e| e.to_string())?;
+    }
+    tx.execute("UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+        rusqlite::params![now(), session_id]).map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(content)
+}
+
+fn compact_with_summary(
+    db: &Connection,
+    session_id: &str,
+    history: Vec<ChatMessage>,
+    snapshot: &[HistoryRow],
+    keep_from: usize,
+    summary: &str,
+) -> Vec<ChatMessage> {
+    let content = match persist_compaction(db, session_id, snapshot, keep_from, summary) {
+        Ok(content) => content,
+        Err(_) => return history,
+    };
+    let mut compacted = vec![ChatMessage { role: "system".into(), content }];
+    compacted.extend(history.into_iter().skip(keep_from));
+    compacted
+}
+
+async fn restore_chat_policy(state: &SessionState, session_id: &str) -> Result<(), String> {
+    let (disabled, forced): (Option<String>, Option<String>) = {
+        let db = state.db.lock().unwrap();
+        db.query_row("SELECT disabled_tools, forced_manual_tools FROM sessions WHERE id = ?1",
+            [session_id], |row| Ok((row.get(0)?, row.get(1)?))).map_err(|e| e.to_string())?
+    };
+    // Malformed persisted policy must not silently enable restricted tools.
+    let decode = |value: Option<String>| -> Result<Vec<String>, String> {
+        value.map(|s| serde_json::from_str(&s).map_err(|e| e.to_string())).unwrap_or_else(|| Ok(Vec::new()))
+    };
+    let disabled = decode(disabled)?;
+    let forced = decode(forced)?;
+    crate::flow_runner::set_chat_disabled_tools(session_id.to_string(), disabled).await?;
+    crate::flow_runner::set_chat_forced_manual_tools(session_id.to_string(), forced).await
+}
+
+const CHAT_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+async fn chat_io<T>(cancel: &AtomicBool, idle: Duration, future: impl std::future::Future<Output = T>) -> Result<T, String> {
+    tokio::select! {
+        biased;
+        _ = async {
+            while !cancel.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        } => Err("Stopped by user".into()),
+        result = tokio::time::timeout(idle, future) => result.map_err(|_| "Model request timed out waiting for data".into()),
+    }
+}
+
+struct ChatCancellation {
+    session_id: String,
+    flag: Arc<AtomicBool>,
+}
+
+impl Drop for ChatCancellation {
+    fn drop(&mut self) {
+        crate::flow_runner::clear_chat_cancel_flag_if_current(&self.session_id, &self.flag);
+    }
+}
+
+#[derive(Default)]
+struct SseBuffer {
+    bytes: Vec<u8>,
+}
+
+impl SseBuffer {
+    fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>, String> {
+        self.bytes.extend_from_slice(chunk);
+        let mut lines = Vec::new();
+        let mut consumed = 0;
+        for (index, byte) in self.bytes.iter().enumerate() {
+            if *byte == b'\n' {
+                let line = std::str::from_utf8(&self.bytes[consumed..index])
+                    .map_err(|e| format!("Invalid UTF-8 in model stream: {e}"))?;
+                lines.push(line.trim().to_string());
+                consumed = index + 1;
+            }
+        }
+        self.bytes.drain(..consumed);
+        Ok(lines)
+    }
+}
+
+fn persist_response(db: &Connection, session_id: &str, response: &str) -> Result<(), String> {
+    if !response.is_empty() {
+        store_message(db, session_id, "assistant", response)?;
+    }
+    Ok(())
+}
+
 /// Compact a session's history when it approaches the model's context
 /// window. If the estimated tokens exceed 85% of the window, the older half
 /// of the conversation is summarized by the model and replaced with a single
@@ -409,6 +565,7 @@ async fn maybe_compact_history(
     session_id: &str,
     history: Vec<ChatMessage>,
     context_window: usize,
+    cancel: &AtomicBool,
 ) -> Vec<ChatMessage> {
     // No known window size — nothing to compact against.
     if context_window == 0 {
@@ -439,18 +596,20 @@ async fn maybe_compact_history(
         return history;
     }
     let older = &history[..keep_from];
-    let recent = &history[keep_from..];
 
-    // Ask the model to summarize the older portion.
-    let mut summary_text = String::new();
-    {
+    let snapshot = {
         let db = state.db.lock().unwrap();
-        // Re-resolve the server so the summary uses the same model.
-        let _ = &db;
-    }
+        match history_snapshot(&db, session_id) {
+            Ok(rows) if rows.len() == history.len() && rows.iter().zip(&history)
+                .all(|(row, message)| row.1 == message.role && row.2 == message.content) => rows,
+            _ => return history,
+        }
+    };
+    // Ask the model to summarize the older portion without holding the DB lock.
+    let mut summary_text = String::new();
     let target = {
         let db = state.db.lock().unwrap();
-        let mut stmt = db
+        let stmt = db
             .prepare("SELECT server FROM sessions WHERE id = ?1")
             .ok();
         match stmt {
@@ -470,7 +629,7 @@ async fn maybe_compact_history(
     if target.is_empty() {
         return history;
     }
-    if let Ok(resolved) = crate::server::resolve_chat_server(target).await {
+    if let Ok(Ok(resolved)) = chat_io(cancel, CHAT_IDLE_TIMEOUT, crate::server::resolve_chat_server(target)).await {
         let base_url = resolved["base_url"].as_str().unwrap_or_default();
         let model_id = resolved["model_id"].as_str().unwrap_or_default();
         let api_key = resolved["api_key"].as_str().filter(|s| !s.is_empty());
@@ -503,9 +662,10 @@ async fn maybe_compact_history(
         if let Some(key) = api_key {
             req = req.header("Authorization", format!("Bearer {key}"));
         }
-        if let Ok(resp) = req.send().await {
+        if let Ok(Ok(resp)) = chat_io(cancel, CHAT_IDLE_TIMEOUT, req.send()).await {
             if resp.status().is_success() {
-                let data: serde_json::Value = resp.json().await.unwrap_or_default();
+                let data: serde_json::Value = chat_io(cancel, CHAT_IDLE_TIMEOUT, resp.json()).await
+                    .ok().and_then(Result::ok).unwrap_or_default();
                 summary_text = data["choices"][0]["message"]["content"]
                     .as_str()
                     .unwrap_or_default()
@@ -513,32 +673,11 @@ async fn maybe_compact_history(
             }
         }
     }
-    if summary_text.trim().is_empty() {
-        // Summarization failed — fall back to dropping the older messages
-        // with a placeholder so the context still fits.
-        summary_text = "[Earlier conversation was dropped to fit the context window.]".to_string();
+    if cancel.load(Ordering::Relaxed) {
+        return history;
     }
-
-    // Persist the summary as a message so it survives restarts, then rebuild
-    // the history: summary + recent messages.
-    {
-        let db = state.db.lock().unwrap();
-        let summary_content = format!("[Conversation summary]\n{summary_text}");
-        // Remove the older messages that were summarized.
-        let _ = db.execute(
-            "DELETE FROM messages WHERE session_id = ?1 AND id IN (
-                SELECT id FROM messages WHERE session_id = ?1 ORDER BY id LIMIT ?2
-            )",
-            rusqlite::params![session_id, keep_from as i64],
-        );
-        let _ = store_message(&db, session_id, "system", &summary_content);
-    }
-    let mut compacted = vec![ChatMessage {
-        role: "system".to_string(),
-        content: format!("[Conversation summary]\n{summary_text}"),
-    }];
-    compacted.extend(recent.iter().cloned());
-    compacted
+    let db = state.db.lock().unwrap();
+    compact_with_summary(&db, session_id, history, &snapshot, keep_from, &summary_text)
 }
 
 /// Rough token estimate: ~4 chars per token. Good enough for context management.
@@ -563,6 +702,7 @@ pub async fn send_message(
     // of a direct AI call. The flow runner streams on chat:// channels and
     // persists the final response itself.
     if let Some(flow_id) = flow_id.filter(|f| !f.is_empty()) {
+        restore_chat_policy(&state, &session_id).await?;
         return crate::flow_runner::run_flow_for_chat(app, state, session_id, content, server, flow_id, manual_permissions).await;
     }
 
@@ -576,11 +716,14 @@ pub async fn send_message(
             .ok_or("No default AI server selected — choose one in Settings")?,
     };
 
+    let cancel = crate::flow_runner::set_chat_cancel_flag(&session_id);
+    let _cancellation = ChatCancellation { session_id: session_id.clone(), flag: cancel.clone() };
+
     // Backend safety net: the frontend gates availability before sending, but
     // verify here too so a stale UI can't fire a request at a dead server.
-    crate::server::check_server_available(target.clone()).await?;
+    chat_io(&cancel, CHAT_IDLE_TIMEOUT, crate::server::check_server_available(target.clone())).await??;
 
-    let resolved = match crate::server::resolve_chat_server(target.clone()).await {
+    let resolved = match chat_io(&cancel, CHAT_IDLE_TIMEOUT, crate::server::resolve_chat_server(target.clone())).await? {
         Ok(r) => r,
         Err(e) => {
             // Misconfigured server (no model set, etc.) — surface a clear message
@@ -597,9 +740,6 @@ pub async fn send_message(
         context_window: resolved["context_window"].as_u64().unwrap_or(0) as usize,
         api_key: resolved["api_key"].as_str().map(|s| s.to_string()),
     };
-
-    // Register a cancellation flag so the Stop button can abort this stream.
-    let cancel = crate::flow_runner::set_chat_cancel_flag(&session_id);
 
     // Persist user message
     {
@@ -632,7 +772,7 @@ pub async fn send_message(
     // model's context window, compact the older half into a summary message
     // and keep only the recent messages. The summary is persisted as a
     // regular message so it survives restarts.
-    let history = maybe_compact_history(&state, &session_id, history, config.context_window).await;
+    let history = maybe_compact_history(&state, &session_id, history, config.context_window, &cancel).await;
 
     // Inject a system message with current date/time context
     let now = chrono::Local::now();
@@ -667,7 +807,14 @@ pub async fn send_message(
     if let Some(key) = config.api_key.as_deref().filter(|k| !k.is_empty()) {
         req = req.header("Authorization", format!("Bearer {key}"));
     }
-    let resp = req.send().await.map_err(|e| {
+    let resp = match chat_io(&cancel, CHAT_IDLE_TIMEOUT, req.send()).await {
+        Ok(result) => result,
+        Err(_) if cancel.load(Ordering::Relaxed) => {
+            let _ = app.emit(&format!("chat://done/{session_id}"), serde_json::json!({ "tokens": 0, "elapsed_secs": 0.0, "tokens_per_sec": 0.0 }));
+            return Ok(String::new());
+        }
+        Err(error) => return Err(error),
+    }.map_err(|e| {
         if e.is_connect() {
             format!("{target} is not running — start it from the Servers panel")
         } else if e.is_timeout() {
@@ -679,40 +826,37 @@ pub async fn send_message(
 
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
+        let text = chat_io(&cancel, CHAT_IDLE_TIMEOUT, resp.text()).await?.unwrap_or_default();
         return Err(format!("Model error {status}: {text}"));
     }
 
     // Stream SSE chunks, emit deltas to frontend, accumulate full response
     let mut full_response = String::new();
     let mut stream = resp.bytes_stream();
-    let mut buffer = String::new();
+    let mut buffer = SseBuffer::default();
+    let mut stream_error = None;
     let start = std::time::Instant::now();
     let mut last_stats_emit = std::time::Instant::now();
     // Real token usage from the server, when it reports it (custom endpoints
     // with stream_options.include_usage). None = fall back to estimation.
     let mut reported_usage: Option<(u64, u64)> = None;
 
-    while let Some(chunk) = stream.next().await {
-        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-            crate::flow_runner::clear_chat_cancel_flag(&session_id);
-            let _ = app.emit(
-                &format!("chat://done/{session_id}"),
-                serde_json::json!({ "tokens": 0, "tokens_per_sec": 0.0, "elapsed_secs": 0.0 }),
-            );
-            return Ok(full_response);
-        }
-        let chunk = chunk.map_err(|e| format!("Stream error: {e}"))?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-        // Process complete SSE lines
-        while let Some(pos) = buffer.find('\n') {
-            let line = buffer[..pos].trim().to_string();
-            buffer.drain(..=pos);
-
-            let Some(data) = line.strip_prefix("data: ") else { continue };
+    'stream: loop {
+        let chunk = match chat_io(&cancel, CHAT_IDLE_TIMEOUT, stream.next()).await {
+            Ok(Some(Ok(chunk))) => chunk,
+            Ok(None) => break,
+            Err(_) if cancel.load(Ordering::Relaxed) => break,
+            Err(error) => { stream_error = Some(error); break; }
+            Ok(Some(Err(error))) => { stream_error = Some(format!("Stream error: {error}")); break; }
+        };
+        let lines = match buffer.push(&chunk) {
+            Ok(lines) => lines,
+            Err(error) => { stream_error = Some(error); break; }
+        };
+        for line in lines {
+            let Some(data) = line.strip_prefix("data:").map(str::trim_start) else { continue };
             if data == "[DONE]" {
-                break;
+                break 'stream;
             }
             let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) else { continue };
             // Usage frame: final chunk with empty choices carrying token counts.
@@ -757,12 +901,13 @@ pub async fn send_message(
 
     }
 
-    crate::flow_runner::clear_chat_cancel_flag(&session_id);
-
-    // Persist assistant message
+    // Stop and transport failures keep every delta already shown in the UI.
     {
         let db = state.db.lock().unwrap();
-        store_message(&db, &session_id, "assistant", &full_response)?;
+        persist_response(&db, &session_id, &full_response)?;
+    }
+    if let Some(error) = stream_error {
+        return Err(error);
     }
     let elapsed = start.elapsed().as_secs_f64().max(0.001);
     // Prefer the server's real usage counts; estimate only when unavailable.
@@ -807,5 +952,172 @@ pub async fn compress_session(
         server: None,
         flow: None,
         disabled_tools: Vec::new(),
+        forced_manual_tools: Vec::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (SessionState, Vec<ChatMessage>) {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("CREATE TABLE sessions (id TEXT PRIMARY KEY, updated_at TEXT, server TEXT,
+            disabled_tools TEXT, forced_manual_tools TEXT);
+            CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT,
+            role TEXT, content TEXT, timestamp TEXT);
+            INSERT INTO sessions (id) VALUES ('chat');
+            INSERT INTO messages VALUES (10, 'chat', 'user', 'old question', 'time-1');
+            INSERT INTO messages VALUES (20, 'chat', 'assistant', 'old answer', 'time-2');
+            INSERT INTO messages VALUES (30, 'chat', 'user', 'recent question', 'time-3');
+            INSERT INTO messages VALUES (40, 'chat', 'assistant', 'recent answer', 'time-4');").unwrap();
+        let history = history_snapshot(&db, "chat").unwrap().into_iter()
+            .map(|(_, role, content)| ChatMessage { role, content }).collect();
+        (SessionState { db: Mutex::new(db) }, history)
+    }
+
+    fn all_rows(db: &Connection) -> Vec<(i64, String, String, String)> {
+        db.prepare("SELECT id, role, content, timestamp FROM messages ORDER BY id").unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap()
+            .collect::<Result<Vec<_>, _>>().unwrap()
+    }
+
+    #[test]
+    fn empty_or_failed_summary_preserves_every_history_row() {
+        let (state, history) = fixture();
+        let db = state.db.lock().unwrap();
+        let before = all_rows(&db);
+        let snapshot = history_snapshot(&db, "chat").unwrap();
+        // A failed request leaves the summary empty; whitespace is unusable too.
+        for summary in ["", " \n\t"] {
+            let result = compact_with_summary(&db, "chat", history.clone(), &snapshot, 2, summary);
+            assert_eq!(result.iter().map(|m| &m.content).collect::<Vec<_>>(),
+                history.iter().map(|m| &m.content).collect::<Vec<_>>());
+            assert_eq!(all_rows(&db), before);
+        }
+    }
+
+    #[test]
+    fn compaction_persists_summary_first_and_preserves_recent_identity() {
+        let (state, history) = fixture();
+        let db = state.db.lock().unwrap();
+        let before = all_rows(&db);
+        let snapshot = history_snapshot(&db, "chat").unwrap();
+        let compacted = compact_with_summary(&db, "chat", history, &snapshot, 2, "key facts");
+        let rows = all_rows(&db);
+        assert_eq!(rows.len(), 3);
+        assert_eq!((rows[0].0, rows[0].1.as_str(), rows[0].2.as_str(), rows[0].3.as_str()),
+            (10, "system", "[Conversation summary]\nkey facts", "time-1"));
+        assert_eq!(&rows[1..], &before[2..]);
+        assert_eq!(rows.iter().map(|r| (&r.1, &r.2)).collect::<Vec<_>>(),
+            compacted.iter().map(|m| (&m.role, &m.content)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn compaction_storage_failure_rolls_back_and_returns_original_history() {
+        let (state, history) = fixture();
+        let db = state.db.lock().unwrap();
+        let before = all_rows(&db);
+        let snapshot = history_snapshot(&db, "chat").unwrap();
+        db.execute_batch("CREATE TRIGGER fail_delete BEFORE DELETE ON messages
+            BEGIN SELECT RAISE(ABORT, 'write failure'); END;").unwrap();
+        let result = compact_with_summary(&db, "chat", history, &snapshot, 2, "summary");
+        assert_eq!(result.len(), 4);
+        assert_eq!(all_rows(&db), before);
+    }
+
+    #[test]
+    fn compaction_rejects_stale_snapshot_and_keeps_appended_messages() {
+        let (state, _) = fixture();
+        let db = state.db.lock().unwrap();
+        let snapshot = history_snapshot(&db, "chat").unwrap();
+        store_message(&db, "chat", "user", "new arrival").unwrap();
+        persist_compaction(&db, "chat", &snapshot, 2, "summary").unwrap();
+        assert_eq!(all_rows(&db).last().unwrap().2, "new arrival");
+        let before = all_rows(&db);
+        assert!(persist_compaction(&db, "chat", &snapshot, 2, "stale summary").is_err());
+        assert_eq!(all_rows(&db), before);
+    }
+
+    #[tokio::test]
+    async fn unavailable_summary_server_leaves_history_untouched() {
+        let (state, history) = fixture();
+        state.db.lock().unwrap().execute("UPDATE sessions SET server = ?1", [uuid::Uuid::new_v4().to_string()]).unwrap();
+        let before = all_rows(&state.db.lock().unwrap());
+        let result = maybe_compact_history(&state, "chat", history.clone(), 12, &AtomicBool::new(false)).await;
+        assert_eq!(result.len(), history.len());
+        assert_eq!(all_rows(&state.db.lock().unwrap()), before);
+    }
+
+    #[test]
+    fn sse_buffers_all_utf8_split_boundaries_and_crlf() {
+        let frame = "data: {\"choices\":[{\"delta\":{\"content\":\"café 世界 🦀\"}}]}\r\n\r\ndata: [DONE]\n";
+        for split in 0..=frame.len() {
+            let mut buffer = SseBuffer::default();
+            let mut lines = buffer.push(&frame.as_bytes()[..split]).unwrap();
+            lines.extend(buffer.push(&frame.as_bytes()[split..]).unwrap());
+            let data = lines[0].strip_prefix("data: ").unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert_eq!(parsed["choices"][0]["delta"]["content"], "café 世界 🦀");
+            assert_eq!(lines[2], "data: [DONE]");
+        }
+        let mut buffer = SseBuffer::default();
+        let lines: Vec<_> = frame.as_bytes().iter().flat_map(|byte| buffer.push(&[*byte]).unwrap()).collect();
+        assert!(lines[0].contains("café 世界 🦀"));
+    }
+
+    #[tokio::test]
+    async fn stalled_io_is_cancelled_and_partial_response_is_persisted_once() {
+        let (state, _) = fixture();
+        let cancel = AtomicBool::new(false);
+        let waiting = chat_io(&cancel, Duration::from_secs(2), std::future::pending::<()>());
+        let stopping = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            cancel.store(true, Ordering::Relaxed);
+        };
+        let (result, ()) = tokio::join!(waiting, stopping);
+        assert_eq!(result.unwrap_err(), "Stopped by user");
+        let db = state.db.lock().unwrap();
+        persist_response(&db, "chat", "partial café 🦀").unwrap();
+        persist_response(&db, "chat", "partial café 🦀").unwrap();
+        persist_response(&db, "chat", "").unwrap();
+        let rows = all_rows(&db);
+        assert_eq!(rows.len(), 5);
+        assert_eq!((rows[4].1.as_str(), rows[4].2.as_str()), ("assistant", "partial café 🦀"));
+    }
+
+    #[tokio::test]
+    async fn io_timeout_resets_for_each_read_and_honors_preexisting_stop() {
+        let cancel = AtomicBool::new(false);
+        let idle = Duration::from_millis(20);
+        assert!(chat_io(&cancel, idle, std::future::pending::<()>()).await.unwrap_err().contains("timed out"));
+        for _ in 0..3 {
+            assert_eq!(chat_io(&cancel, idle, async {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                42
+            }).await.unwrap(), 42);
+        }
+        cancel.store(true, Ordering::Relaxed);
+        assert_eq!(chat_io(&cancel, idle, async { 42 }).await.unwrap_err(), "Stopped by user");
+    }
+
+    #[tokio::test]
+    async fn direct_chat_cleanup_cannot_unregister_a_newer_request() {
+        let session = uuid::Uuid::new_v4().to_string();
+        let first = crate::flow_runner::set_chat_cancel_flag(&session);
+        let guard = ChatCancellation { session_id: session.clone(), flag: first };
+        let second = crate::flow_runner::set_chat_cancel_flag(&session);
+        drop(guard);
+        crate::flow_runner::stop_chat(session.clone()).await.unwrap();
+        assert!(second.load(Ordering::Relaxed));
+        drop(ChatCancellation { session_id: session, flag: second });
+    }
+
+    #[tokio::test]
+    async fn corrupt_persisted_policy_is_not_silently_ignored() {
+        let (state, _) = fixture();
+        state.db.lock().unwrap().execute("UPDATE sessions SET disabled_tools = '[\"shell\"]', forced_manual_tools = 'not json'", []).unwrap();
+        assert!(restore_chat_policy(&state, "chat").await.is_err());
+        assert!(state.db.try_lock().is_ok());
+    }
 }

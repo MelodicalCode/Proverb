@@ -7,7 +7,7 @@
 <div class="status-bar">
     <div class="status-item">
         <span class="label">Status:</span>
-        <span class="status-dot" class:busy={app.processing} title={app.processing ? 'Processing' : 'Idle'}></span>
+        <span class={["status-dot", { "busy": app.processing }]} title={app.processing ? 'Processing' : 'Idle'}></span>
     </div>
     <div style="flex: 1;"></div>
     <span class="theme-name" title="Color scheme">{colorSchemes.find(([k]) => k === colorScheme)?.[1].label ?? colorScheme}</span>
