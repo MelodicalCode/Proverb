@@ -1609,6 +1609,9 @@ pub struct AppSettings {
     /// size the user last resized it to.
     #[serde(default)]
     pub window_size: Option<[f64; 2]>,
+    /// Globally disabled tool names (empty = every tool allowed).
+    #[serde(default)]
+    pub disabled_tools: Vec<String>,
 }
 
 fn default_max_tool_calls() -> u32 {
@@ -1670,6 +1673,12 @@ pub struct AgentCanvasSettings {
     /// Context-window fill percentage (1-100) at which the conversation is
     /// automatically compacted.
     pub context_compact_threshold: u32,
+    /// Globally disabled tool names (empty = every tool allowed).
+    /// `None` means the caller did not send this field — a partial update
+    /// must not wipe the persisted list, while an explicit empty vec means
+    /// "disable everything" and IS persisted.
+    #[serde(default)]
+    pub disabled_tools: Option<Vec<String>>,
 }
 
 #[tauri::command]
@@ -1678,6 +1687,7 @@ pub async fn get_agent_canvas_settings() -> Result<AgentCanvasSettings, String> 
     Ok(AgentCanvasSettings {
         max_tool_calls_per_node: s.max_tool_calls_per_node,
         context_compact_threshold: s.context_compact_threshold,
+        disabled_tools: Some(s.disabled_tools),
     })
 }
 
@@ -1692,6 +1702,13 @@ pub async fn save_agent_canvas_settings(settings: AgentCanvasSettings) -> Result
     let mut current = load_settings();
     current.max_tool_calls_per_node = settings.max_tool_calls_per_node;
     current.context_compact_threshold = settings.context_compact_threshold;
+    // Only overwrite the disabled-tool list when the caller actually sent
+    // the field. Partial updates (e.g. the chat's tool-rounds chip) omit
+    // it entirely (None); an explicit empty vec means "disable every tool"
+    // and is persisted as-is.
+    if let Some(disabled) = settings.disabled_tools {
+        current.disabled_tools = disabled;
+    }
     save_settings(&current)
 }
 

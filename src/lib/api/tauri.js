@@ -7,11 +7,12 @@ export const api = {
     getSessionMessages: (sessionId) => invoke('get_session_messages', { sessionId }),
     deleteMessage: (sessionId, timestamp) => invoke('delete_message', { sessionId, timestamp }),
     getSessionContextUsage: (sessionId, server = null) => invoke('get_session_context_usage', { sessionId, server }),
-    sendMessage: (sessionId, content, server = null, flowId = null) => invoke('send_message', { sessionId, content, server, flowId }),
+    sendMessage: (sessionId, content, server = null, flowId = null, toolPermission = 'manual') => invoke('send_message', { sessionId, content, server, flowId, toolPermission }),
     compressSession: (sessionId) => invoke('compress_session', { sessionId }),
     setSessionRepo: (sessionId, repoName, repoPath, repoBranch = null) => invoke('set_session_repo', { sessionId, repoName, repoPath, repoBranch }),
     setSessionServer: (sessionId, server = null) => invoke('set_session_server', { sessionId, server }),
     setSessionFlow: (sessionId, flowId = null) => invoke('set_session_flow', { sessionId, flowId }),
+    setSessionDisabledTools: (sessionId, disabled) => invoke('set_session_disabled_tools', { sessionId, disabled }),
     getSessionFlow: (sessionId) => invoke('get_session_flow', { sessionId }),
     closeSession: (sessionId) => invoke('close_session', { sessionId }),
     renameSession: (sessionId, title) => invoke('rename_session', { sessionId, title }),
@@ -47,6 +48,7 @@ export const api = {
     saveDefaultServer: (server = null) => invoke('save_default_server', { server }),
     getAgentCanvasSettings: () => invoke('get_agent_canvas_settings'),
     saveAgentCanvasSettings: (settings) => invoke('save_agent_canvas_settings', { settings }),
+    listToolDefinitions: () => invoke('list_tool_definitions'),
     checkServerAvailable: (name) => invoke('check_server_available', { name }),
 
     // System
@@ -66,6 +68,10 @@ export const api = {
     stopFlow: (flowId) => invoke('stop_flow', { flowId }),
     stopChat: (sessionId) => invoke('stop_chat', { sessionId }),
     resolveToolLimitPrompt: (flowId, extend) => invoke('resolve_tool_limit_prompt', { flowId, extend }),
+    resolveToolApproval: (id, approve) => invoke('resolve_tool_approval', { id, approve }),
+    setToolPermission: (sessionId, manual) => invoke('set_tool_permission', { sessionId, manual }),
+    setChatDisabledTools: (sessionId, disabled) => invoke('set_chat_disabled_tools', { sessionId, disabled }),
+    resolvePlanQuestions: (id, answer) => invoke('resolve_plan_questions', { id, answer }),
 
     // Terminal
     spawnTerminal: (cols, rows) => invoke('spawn_terminal', { cols, rows }),

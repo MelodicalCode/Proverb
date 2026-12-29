@@ -20,6 +20,9 @@ pub struct Session {
     pub server: Option<String>,
     /// Flow this chat routes messages through (flow id) or null for direct AI calls
     pub flow: Option<String>,
+    /// Tool names this chat has disabled via its toolbar selector
+    /// (empty = all tools allowed, subject to global settings)
+    pub disabled_tools: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,7 +70,7 @@ impl SessionState {
         )
         .map_err(|e| e.to_string())?;
         // Migration: add repo targeting columns (idempotent)
-        for col in ["repo_name TEXT", "repo_path TEXT", "repo_branch TEXT", "open INTEGER NOT NULL DEFAULT 1", "server TEXT", "flow TEXT"] {
+        for col in ["repo_name TEXT", "repo_path TEXT", "repo_branch TEXT", "open INTEGER NOT NULL DEFAULT 1", "server TEXT", "flow TEXT", "disabled_tools TEXT"] {
             let sql = format!("ALTER TABLE sessions ADD COLUMN {}", col);
             let _ = conn.execute_batch(&sql); // ignore if column already exists
         }
@@ -102,6 +105,7 @@ pub async fn create_session(state: tauri::State<'_, SessionState>, title: String
         repo: None,
         server: None,
         flow: None,
+        disabled_tools: Vec::new(),
     })
 }
 
@@ -171,6 +175,24 @@ pub async fn set_session_flow(
     Ok(())
 }
 
+/// Persist the per-chat tool filter (toolbar 🧰 selector) so it survives tab
+/// switches and app restarts. An empty list clears it.
+#[tauri::command]
+pub async fn set_session_disabled_tools(
+    state: tauri::State<'_, SessionState>,
+    session_id: String,
+    disabled: Vec<String>,
+) -> Result<(), String> {
+    let json = serde_json::to_string(&disabled).map_err(|e| e.to_string())?;
+    let db = state.db.lock().unwrap();
+    db.execute(
+        "UPDATE sessions SET disabled_tools = ?2 WHERE id = ?1",
+        rusqlite::params![session_id, json],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Read the flow a session routes messages through (None = direct AI calls).
 #[tauri::command]
 pub async fn get_session_flow(
@@ -194,12 +216,24 @@ pub async fn close_session(
     state: tauri::State<'_, SessionState>,
     session_id: String,
 ) -> Result<(), String> {
-    let db = state.db.lock().unwrap();
-    db.execute(
-        "UPDATE sessions SET open = 0 WHERE id = ?1",
-        rusqlite::params![session_id],
-    )
-    .map_err(|e| e.to_string())?;
+    {
+        let db = state.db.lock().unwrap();
+        db.execute(
+            "UPDATE sessions SET open = 0 WHERE id = ?1",
+            rusqlite::params![session_id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    // Stop any in-flight run for this session FIRST and let it unwind: a
+    // still-running flow would otherwise keep taking screenshots and
+    // recreate the directory right after cleanup. stop_chat wakes approval /
+    // tool-limit / plan-question pauses so the run can actually reach its
+    // cancel check; the wait covers canvas runs too (bounded, best effort).
+    crate::flow_runner::stop_chat(session_id.clone()).await.ok();
+    crate::flow_runner::stop_all_runs_and_wait(std::time::Duration::from_secs(2)).await;
+    // Remove the session's screenshot folder so captures don't outlive the
+    // chat that took them.
+    crate::tools::screenshot::cleanup_session_screenshots(&session_id);
     Ok(())
 }
 
@@ -210,7 +244,7 @@ pub async fn list_sessions(state: tauri::State<'_, SessionState>) -> Result<Vec<
         .prepare(
             "SELECT s.id, s.title, s.created_at, s.updated_at, s.compressed,
                     (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id),
-                    s.repo_name, s.repo_path, s.repo_branch, s.server, s.flow
+                    s.repo_name, s.repo_path, s.repo_branch, s.server, s.flow, s.disabled_tools
              FROM sessions s WHERE s.open = 1 ORDER BY s.updated_at DESC",
         )
         .map_err(|e| e.to_string())?;
@@ -221,6 +255,7 @@ pub async fn list_sessions(state: tauri::State<'_, SessionState>) -> Result<Vec<
             let repo_branch: Option<String> = row.get(8)?;
             let server: Option<String> = row.get(9)?;
             let flow: Option<String> = row.get(10)?;
+            let disabled_tools: Option<String> = row.get(11)?;
             Ok(Session {
                 id: row.get(0)?,
                 title: row.get(1)?,
@@ -235,6 +270,9 @@ pub async fn list_sessions(state: tauri::State<'_, SessionState>) -> Result<Vec<
                 },
                 server,
                 flow,
+                disabled_tools: disabled_tools
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default(),
             })
         })
         .map_err(|e| e.to_string())?;
@@ -516,12 +554,16 @@ pub async fn send_message(
     content: String,
     server: Option<String>,
     flow_id: Option<String>,
+    tool_permission: Option<String>,
 ) -> Result<String, String> {
+    // Tool permission mode from the chat's toolbar toggle: "manual" asks the
+    // user to approve every tool call; anything else allows all.
+    let manual_permissions = tool_permission.as_deref() == Some("manual");
     // Flow mode: route the message through the flow execution engine instead
     // of a direct AI call. The flow runner streams on chat:// channels and
     // persists the final response itself.
     if let Some(flow_id) = flow_id.filter(|f| !f.is_empty()) {
-        return crate::flow_runner::run_flow_for_chat(app, state, session_id, content, server, flow_id).await;
+        return crate::flow_runner::run_flow_for_chat(app, state, session_id, content, server, flow_id, manual_permissions).await;
     }
 
     // Resolve the target server BEFORE persisting the user message: a per-chat
@@ -732,5 +774,6 @@ pub async fn compress_session(
         repo: None,
         server: None,
         flow: None,
+        disabled_tools: Vec::new(),
     })
 }

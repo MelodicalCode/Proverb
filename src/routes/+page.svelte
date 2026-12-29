@@ -50,20 +50,42 @@
         } catch (e) { console.error('Failed to save default server:', e); }
     }
 
-    // Agent Canvas settings
-    let maxToolCalls = $state(6);
-    let maxToolCallsDraft = $state('6');
+    // Chat settings (max tool calls per node lives in the chat's ⛏ chip now)
     let contextCompact = $state(85);
     let contextCompactDraft = $state('85');
+    let toolDefs = $state([]); // [{ name, description, category, dangerous }]
+    let disabledTools = $state(new Set()); // tool names globally disabled
 
     async function loadAgentCanvasSettings() {
         try {
             const s = await api.getAgentCanvasSettings();
-            maxToolCalls = s.max_tool_calls_per_node;
-            maxToolCallsDraft = String(s.max_tool_calls_per_node);
             contextCompact = s.context_compact_threshold;
             contextCompactDraft = String(s.context_compact_threshold);
+            disabledTools = new Set(s.disabled_tools || []);
         } catch (e) { console.error('Failed to load canvas settings:', e); }
+    }
+
+    async function loadToolDefs() {
+        try {
+            toolDefs = await api.listToolDefinitions();
+        } catch (e) { console.error('Failed to load tool definitions:', e); }
+    }
+
+    const TOOL_CATEGORIES = ['web', 'terminal', 'filesystem', 'desktop'];
+
+    async function toggleToolAllowed(name) {
+        const next = new Set(disabledTools);
+        if (next.has(name)) next.delete(name);
+        else next.add(name);
+        disabledTools = next;
+        try {
+            const current = await api.getAgentCanvasSettings();
+            await api.saveAgentCanvasSettings({
+                max_tool_calls_per_node: current.max_tool_calls_per_node,
+                context_compact_threshold: current.context_compact_threshold,
+                disabled_tools: [...next],
+            });
+        } catch (e) { console.error('Failed to save tool settings:', e); }
     }
 
     function showTip(e, tip) {
@@ -76,25 +98,6 @@
         };
     }
 
-    async function saveMaxToolCalls() {
-        const value = parseInt(maxToolCallsDraft, 10);
-        if (!Number.isFinite(value) || value < 1) {
-            maxToolCallsDraft = String(maxToolCalls);
-            return;
-        }
-        try {
-            await api.saveAgentCanvasSettings({
-                max_tool_calls_per_node: value,
-                context_compact_threshold: contextCompact,
-            });
-            maxToolCalls = value;
-            maxToolCallsDraft = String(value);
-        } catch (e) {
-            console.error('Failed to save canvas settings:', e);
-            maxToolCallsDraft = String(maxToolCalls);
-        }
-    }
-
     async function saveContextCompact() {
         const value = parseInt(contextCompactDraft, 10);
         if (!Number.isFinite(value) || value < 1 || value > 100) {
@@ -102,9 +105,12 @@
             return;
         }
         try {
+            // Preserve the tool-rounds setting edited from the chat's ⛏ chip.
+            const current = await api.getAgentCanvasSettings();
             await api.saveAgentCanvasSettings({
-                max_tool_calls_per_node: maxToolCalls,
+                max_tool_calls_per_node: current.max_tool_calls_per_node,
                 context_compact_threshold: value,
+                disabled_tools: current.disabled_tools || [],
             });
             contextCompact = value;
             contextCompactDraft = String(value);
@@ -172,7 +178,7 @@
 </script>
 
 <div class="app">
-    <StatusBar onSettingsClick={() => { settingsOpen = true; loadInputDevices(); loadDefaultServer(); loadAgentCanvasSettings(); }} />
+    <StatusBar onSettingsClick={() => { settingsOpen = true; loadInputDevices(); loadDefaultServer(); loadAgentCanvasSettings(); loadToolDefs(); }} />
 
     <div class="main-layout">
         {#if sidebarOpen}
@@ -300,23 +306,26 @@
                 </div>
             </div>
             <div class="settings-section">
-                <label class="settings-label">Agent Canvas</label>
-                <div class="settings-row">
-                    <label
-                        class="settings-label tip-target"
-                        style="margin: 0;"
-                        onmouseenter={(e) => showTip(e, { title: 'Max tool calls per node', hint: 'How many rounds of tool use (web search, URL fetch) a single flow node may perform before the step ends. Default: 6.' })}
-                        onmouseleave={() => settingsTip = null}
-                    >Max tool calls per node</label>
-                    <input
-                        class="settings-input"
-                        type="number"
-                        min="1"
-                        bind:value={maxToolCallsDraft}
-                        onblur={saveMaxToolCalls}
-                        onkeydown={(e) => { if (e.key === 'Enter') saveMaxToolCalls(); }}
-                    />
-                </div>
+                <label class="settings-label">Allowed Tools</label>
+                {#each TOOL_CATEGORIES as category}
+                    {@const tools = toolDefs.filter(t => t.category === category)}
+                    {#if tools.length}
+                        <div class="settings-tool-category">{category}</div>
+                        {#each tools as tool (tool.name)}
+                            <label class="settings-tool-row">
+                                <input
+                                    type="checkbox"
+                                    checked={!disabledTools.has(tool.name)}
+                                    onchange={() => toggleToolAllowed(tool.name)}
+                                />
+                                <span class="settings-tool-name">{tool.name}</span>
+                                <span class="settings-tool-hint">
+                                    Allowed{#if tool.dangerous} · ⚠ requires approval{/if}
+                                </span>
+                            </label>
+                        {/each}
+                    {/if}
+                {/each}
             </div>
             {#if settingsTip}
             <div class="settings-tip-bubble" style="left: {tipAnchor.left}px; top: {tipAnchor.top}px;">
@@ -583,6 +592,10 @@
         padding: 20px;
         min-width: 360px;
         max-width: 450px;
+        /* Always 20% inset from top and bottom; scroll when content is
+           taller than that. */
+        max-height: 60vh;
+        overflow-y: auto;
     }
     .tip-target {
         cursor: help;
@@ -667,6 +680,34 @@
         font-family: inherit;
         padding: 4px 6px;
         outline: none;
+    }
+    .settings-tool-category {
+        font-size: 10px;
+        font-weight: 600;
+        color: var(--text-muted);
+        text-transform: uppercase;
+        letter-spacing: 0.5px;
+        margin-top: 4px;
+    }
+    .settings-tool-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 12px;
+        color: var(--text);
+        cursor: pointer;
+        padding: 2px 0;
+    }
+    .settings-tool-row input {
+        accent-color: var(--accent);
+    }
+    .settings-tool-name {
+        font-family: monospace;
+    }
+    .settings-tool-hint {
+        margin-left: auto;
+        font-size: 10px;
+        color: var(--text-muted);
     }
     .settings-select {
         width: 100%;

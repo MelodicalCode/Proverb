@@ -21,9 +21,20 @@ pub struct CanvasNode {
     /// (true, the default) or continue to the next node (false).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_on_fail: Option<bool>,
+    /// Review nodes only: when true, the review gets the screenshot tool so
+    /// it can visually verify the work product before issuing its verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot: Option<bool>,
     /// Subagent nodes only: server name this subagent runs on (None = chat default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
+    /// Per-node tool selection: None = all globally-allowed tools, Some(list) =
+    /// only those tools (intersected with the global allow-list).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<String>>,
+    /// Original nodes/edges retained when folding a legacy capture into review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_capture: Option<serde_json::Value>,
 }
 
 /// A directed edge between two nodes.
@@ -73,6 +84,40 @@ pub struct FlowSummary {
     pub name: String,
 }
 
+/// Migrate only unambiguous capture -> review graphs. Work on a clone so an
+/// unsupported graph never loses nodes, edges, instructions or backend choices.
+pub(crate) fn migrate_screenshots(flow: &mut Flow) -> Result<bool, String> {
+    let mut migrated = flow.clone();
+    let ids: Vec<String> = migrated.nodes.iter().filter(|n| n.node_type == "screenshot").map(|n| n.id.clone()).collect();
+    if ids.is_empty() { return Ok(false); }
+    for id in ids {
+        let legacy = migrated.nodes.iter().find(|n| n.id == id).unwrap().clone();
+        let outgoing: Vec<_> = migrated.edges.iter().filter(|e| e.from == id).cloned().collect();
+        let incoming: Vec<_> = migrated.edges.iter().filter(|e| e.to == id).cloned().collect();
+        let unsafe_graph = || format!("Flow '{}': cannot safely migrate legacy Screenshot '{}'. Original data is unchanged. Connect it directly to a single Review with no other incoming paths and compatible vision settings, then reload.", flow.name, legacy.label);
+        if outgoing.len() != 1 || incoming.is_empty() || outgoing[0].label.as_deref().is_some_and(|l| !l.is_empty()) {
+            return Err(unsafe_graph());
+        }
+        let target = &outgoing[0].to;
+        if migrated.edges.iter().any(|e| e.to == *target && e.from != id) { return Err(unsafe_graph()); }
+        let review = migrated.nodes.iter_mut().find(|n| n.id == *target && n.node_type == "review").ok_or_else(unsafe_graph)?;
+        if review.legacy_capture.is_some() || review.screenshot == Some(false)
+            || (review.server.is_some() && review.server != legacy.server) { return Err(unsafe_graph()); }
+        review.legacy_capture = Some(serde_json::json!({"node": legacy, "incoming": incoming, "outgoing": outgoing}));
+        review.screenshot = Some(true);
+        if review.server.is_none() { review.server = legacy.server.clone(); }
+        if let Some(focus) = legacy.instruction.as_deref().filter(|s| !s.trim().is_empty()) {
+            let instruction = review.instruction.get_or_insert_with(String::new);
+            instruction.push_str(&format!("\nScreenshot verification focus (migrated): {focus}"));
+        }
+        for edge in &mut migrated.edges { if edge.to == id { edge.to = target.clone(); } }
+        migrated.edges.retain(|e| e.from != id);
+        migrated.nodes.retain(|n| n.id != id);
+    }
+    *flow = migrated;
+    Ok(true)
+}
+
 fn proverb_dir() -> Option<std::path::PathBuf> {
     dirs::data_dir().map(|d| d.join("proverb"))
 }
@@ -89,10 +134,25 @@ fn new_flow_id() -> String {
     format!("flow_{}", uuid::Uuid::new_v4())
 }
 
+/// Serializes every load_store → mutate → save_store cycle. Tauri commands
+/// are async and can run concurrently on different threads; without this
+/// lock two commands could each load the store, mutate their own copy, and
+/// write — the second write silently discarding the first command's change
+/// (lost saves, lost created flows, phantom "Flow not found" errors).
+static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run `f` while holding the store lock. Poisoned locks are recovered: a
+/// panic inside one command must not wedge every later store access.
+fn with_store<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    f()
+}
+
 /// Load the flows store, migrating the legacy single-canvas file on first use.
+/// Callers that mutate and save must hold the STORE_LOCK (see with_store).
 pub(crate) fn load_store() -> Result<FlowsStore, String> {
     let path = flows_path().ok_or("No data dir")?;
-    let store = match std::fs::read_to_string(&path) {
+    let mut store = match std::fs::read_to_string(&path) {
         Ok(content) => serde_json::from_str::<FlowsStore>(&content).unwrap_or_default(),
         Err(_) => FlowsStore::default(),
     };
@@ -101,12 +161,13 @@ pub(crate) fn load_store() -> Result<FlowsStore, String> {
         if let Some(legacy) = legacy_canvas_path() {
             if let Ok(content) = std::fs::read_to_string(&legacy) {
                 if let Ok(data) = serde_json::from_str::<CanvasData>(&content) {
-                    let flow = Flow {
+                    let mut flow = Flow {
                         id: new_flow_id(),
                         name: "Default Flow".to_string(),
                         nodes: data.nodes,
                         edges: data.edges,
                     };
+                    migrate_screenshots(&mut flow)?;
                     let active_flow_id = Some(flow.id.clone());
                     let migrated = FlowsStore {
                         flows: vec![flow],
@@ -118,6 +179,9 @@ pub(crate) fn load_store() -> Result<FlowsStore, String> {
                 }
             }
         }
+    }
+    for flow in &mut store.flows {
+        if let Err(error) = migrate_screenshots(flow) { eprintln!("[flow migration] {error}"); }
     }
     Ok(store)
 }
@@ -133,91 +197,109 @@ fn save_store(store: &FlowsStore) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn list_flows() -> Result<Vec<FlowSummary>, String> {
-    let store = load_store()?;
-    Ok(store
-        .flows
-        .iter()
-        .map(|f| FlowSummary {
-            id: f.id.clone(),
-            name: f.name.clone(),
-        })
-        .collect())
+    with_store(|| {
+        let store = load_store()?;
+        Ok(store
+            .flows
+            .iter()
+            .map(|f| FlowSummary {
+                id: f.id.clone(),
+                name: f.name.clone(),
+            })
+            .collect())
+    })
 }
 
 #[tauri::command]
 pub async fn load_flow(id: String) -> Result<CanvasData, String> {
-    let store = load_store()?;
-    match store.flows.iter().find(|f| f.id == id) {
-        Some(flow) => Ok(CanvasData {
-            nodes: flow.nodes.clone(),
-            edges: flow.edges.clone(),
-        }),
-        None => Err(format!("Flow not found: {id}")),
-    }
+    with_store(|| {
+        let mut store = load_store()?;
+        if let Some(flow) = store.flows.iter_mut().find(|f| f.id == id) { migrate_screenshots(flow)?; }
+        save_store(&store)?;
+        match store.flows.iter().find(|f| f.id == id) {
+            Some(flow) => Ok(CanvasData {
+                nodes: flow.nodes.clone(),
+                edges: flow.edges.clone(),
+            }),
+            None => Err(format!("Flow not found: {id}")),
+        }
+    })
 }
 
 #[tauri::command]
 pub async fn save_flow(id: String, name: String, canvas: CanvasData) -> Result<(), String> {
-    let mut store = load_store()?;
-    match store.flows.iter_mut().find(|f| f.id == id) {
-        Some(flow) => {
-            flow.name = name;
-            flow.nodes = canvas.nodes;
-            flow.edges = canvas.edges;
+    with_store(|| {
+        let mut store = load_store()?;
+        match store.flows.iter_mut().find(|f| f.id == id) {
+            Some(flow) => {
+                flow.name = name;
+                flow.nodes = canvas.nodes;
+                flow.edges = canvas.edges;
+            }
+            None => return Err(format!("Flow not found: {id}")),
         }
-        None => return Err(format!("Flow not found: {id}")),
-    }
-    save_store(&store)
+        if let Some(flow) = store.flows.iter_mut().find(|f| f.id == id) { migrate_screenshots(flow)?; }
+        save_store(&store)
+    })
 }
 
 #[tauri::command]
 pub async fn create_flow(name: String) -> Result<Flow, String> {
-    let mut store = load_store()?;
-    let flow = Flow {
-        id: new_flow_id(),
-        name,
-        nodes: Vec::new(),
-        edges: Vec::new(),
-    };
-    store.active_flow_id = Some(flow.id.clone());
-    store.flows.push(flow.clone());
-    save_store(&store)?;
-    Ok(flow)
+    with_store(|| {
+        let mut store = load_store()?;
+        let mut flow = Flow {
+            id: new_flow_id(),
+            name,
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        };
+        migrate_screenshots(&mut flow)?;
+        store.active_flow_id = Some(flow.id.clone());
+        store.flows.push(flow.clone());
+        save_store(&store)?;
+        Ok(flow)
+    })
 }
 
 #[tauri::command]
 pub async fn delete_flow(id: String) -> Result<(), String> {
-    let mut store = load_store()?;
-    let before = store.flows.len();
-    store.flows.retain(|f| f.id != id);
-    if store.flows.len() == before {
-        return Err(format!("Flow not found: {id}"));
-    }
-    if store.active_flow_id.as_deref() == Some(id.as_str()) {
-        store.active_flow_id = store.flows.first().map(|f| f.id.clone());
-    }
-    save_store(&store)
+    with_store(|| {
+        let mut store = load_store()?;
+        let before = store.flows.len();
+        store.flows.retain(|f| f.id != id);
+        if store.flows.len() == before {
+            return Err(format!("Flow not found: {id}"));
+        }
+        if store.active_flow_id.as_deref() == Some(id.as_str()) {
+            store.active_flow_id = store.flows.first().map(|f| f.id.clone());
+        }
+        save_store(&store)
+    })
 }
 
 #[tauri::command]
 pub async fn set_active_flow(id: String) -> Result<(), String> {
-    let mut store = load_store()?;
-    if id.is_empty() {
-        // Empty id clears the active flow (e.g. after deleting a flow).
-        store.active_flow_id = None;
-        return save_store(&store);
-    }
-    if !store.flows.iter().any(|f| f.id == id) {
-        return Err(format!("Flow not found: {id}"));
-    }
-    store.active_flow_id = Some(id);
-    save_store(&store)
+    with_store(|| {
+        let mut store = load_store()?;
+        if id.is_empty() {
+            // Empty id clears the active flow (e.g. after deleting a flow).
+            store.active_flow_id = None;
+            return save_store(&store);
+        }
+        if !store.flows.iter().any(|f| f.id == id) {
+            return Err(format!("Flow not found: {id}"));
+        }
+        store.active_flow_id = Some(id);
+        save_store(&store)
+    })
 }
 
 #[tauri::command]
 pub async fn get_active_flow_id() -> Result<Option<String>, String> {
-    let store = load_store()?;
-    Ok(store.active_flow_id)
+    with_store(|| {
+        let store = load_store()?;
+        Ok(store.active_flow_id)
+    })
 }
 
 /// Standalone export envelope written by `export_flow`.
@@ -232,22 +314,24 @@ struct FlowExport {
 /// shared with another Proverb install.
 #[tauri::command]
 pub async fn export_flow(id: String, path: String) -> Result<(), String> {
-    let store = load_store()?;
-    let flow = store
-        .flows
-        .iter()
-        .find(|f| f.id == id)
-        .ok_or_else(|| format!("Flow not found: {id}"))?;
-    let export = FlowExport {
-        app: "proverb-agent-flow",
-        version: 1,
-        flow: Flow {
-            id: flow.id.clone(),
-            name: flow.name.clone(),
-            nodes: flow.nodes.clone(),
-            edges: flow.edges.clone(),
-        },
-    };
+    let export = with_store(|| {
+        let store = load_store()?;
+        let flow = store
+            .flows
+            .iter()
+            .find(|f| f.id == id)
+            .ok_or_else(|| format!("Flow not found: {id}"))?;
+        Ok::<FlowExport, String>(FlowExport {
+            app: "proverb-agent-flow",
+            version: 1,
+            flow: Flow {
+                id: flow.id.clone(),
+                name: flow.name.clone(),
+                nodes: flow.nodes.clone(),
+                edges: flow.edges.clone(),
+            },
+        })
+    })?;
     std::fs::write(&path, serde_json::to_string_pretty(&export).unwrap())
         .map_err(|e| format!("Cannot write export file: {e}"))
 }
@@ -284,19 +368,76 @@ pub async fn import_flow(path: String) -> Result<Flow, String> {
         return Err("Import file has no nodes or edges".to_string());
     }
 
-    let mut store = load_store()?;
-    let mut final_name = name.clone();
-    if store.flows.iter().any(|f| f.name == final_name) {
-        final_name = format!("{name} (imported)");
+    with_store(|| {
+        let mut store = load_store()?;
+        let mut final_name = name.clone();
+        if store.flows.iter().any(|f| f.name == final_name) {
+            final_name = format!("{name} (imported)");
+        }
+        let mut flow = Flow {
+            id: new_flow_id(),
+            name: final_name,
+            nodes,
+            edges,
+        };
+        migrate_screenshots(&mut flow)?;
+        store.active_flow_id = Some(flow.id.clone());
+        store.flows.push(flow.clone());
+        save_store(&store)?;
+        Ok(flow)
+    })
+}
+
+#[cfg(test)]
+mod review_screenshot_migration_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn legacy_flow() -> Flow {
+        serde_json::from_value(json!({"id": "flow", "name": "legacy", "nodes": [
+            {"id": "work", "type": "step", "label": "Work", "x": 0, "y": 0},
+            {"id": "capture", "type": "screenshot", "label": "Capture", "x": 20, "y": 0, "server": "Custom", "instruction": "verify form", "tools": ["screenshot"]},
+            {"id": "review", "type": "review", "label": "Review", "x": 40, "y": 0, "instruction": "verify task"}
+        ], "edges": [
+            {"id": "incoming", "from": "work", "to": "capture", "label": "yes"},
+            {"id": "outgoing", "from": "capture", "to": "review"}
+        ]})).unwrap()
     }
-    let flow = Flow {
-        id: new_flow_id(),
-        name: final_name,
-        nodes,
-        edges,
-    };
-    store.active_flow_id = Some(flow.id.clone());
-    store.flows.push(flow.clone());
-    save_store(&store)?;
-    Ok(flow)
+
+    #[test]
+    fn bypass_preserves_connectivity_settings_and_original_records() {
+        let mut flow = legacy_flow();
+        let original = serde_json::to_value(&flow.nodes[1]).unwrap();
+        assert!(migrate_screenshots(&mut flow).unwrap());
+        assert_eq!(flow.nodes.len(), 2);
+        assert_eq!(flow.edges.len(), 1);
+        assert_eq!(flow.edges[0].from, "work");
+        assert_eq!(flow.edges[0].to, "review");
+        assert_eq!(flow.edges[0].label.as_deref(), Some("yes"));
+        let review = &flow.nodes[1];
+        assert_eq!(review.screenshot, Some(true));
+        assert_eq!(review.server.as_deref(), Some("Custom"));
+        assert!(review.instruction.as_deref().unwrap().contains("verify form"));
+        assert_eq!(review.legacy_capture.as_ref().unwrap()["node"], original);
+        assert_eq!(review.legacy_capture.as_ref().unwrap()["outgoing"][0]["id"], "outgoing");
+        assert!(!migrate_screenshots(&mut flow).unwrap());
+        let roundtrip: Flow = serde_json::from_value(serde_json::to_value(&flow).unwrap()).unwrap();
+        assert!(roundtrip.nodes[1].legacy_capture.is_some());
+    }
+
+    #[test]
+    fn ambiguous_graphs_are_atomic_and_explained() {
+        for case in 0..4 {
+            let mut flow = legacy_flow();
+            match case {
+                0 => flow.edges.push(CanvasEdge { id: "branch".into(), from: "capture".into(), to: "work".into(), label: None }),
+                1 => flow.edges.push(CanvasEdge { id: "merge".into(), from: "work".into(), to: "review".into(), label: None }),
+                2 => flow.nodes[2].server = Some("Basalt".into()),
+                _ => flow.nodes[2].screenshot = Some(false),
+            }
+            let original = serde_json::to_value(&flow).unwrap();
+            assert!(migrate_screenshots(&mut flow).unwrap_err().contains("Original data is unchanged"));
+            assert_eq!(serde_json::to_value(&flow).unwrap(), original);
+        }
+    }
 }

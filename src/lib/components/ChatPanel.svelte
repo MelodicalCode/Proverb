@@ -152,20 +152,55 @@
                 return { ...f, valid };
             }));
             chatFlows = checked;
+            // If the current chat's flow became invalid (edited in the canvas),
+            // reset it to no flow so a broken flow can't be run by accident.
+            if (activeFlow && !checked.some(f => f.id === activeFlow && f.valid)) {
+                activeFlow = null;
+                if (session) api.setSessionFlow(session.id, null).catch(e => console.error(e));
+            }
         } catch (e) { console.error('Failed to load flows:', e); }
     }
 
     // Load the selected flow's node list so the progress panel can show every
     // node (including pending ones like Finish) from the start of a run.
+    // Nodes are ordered by graph traversal from the Start node (following
+    // edges), not by canvas position or save order, so the progress list
+    // matches the order the flow actually visits them.
     async function loadFlowNodeList(flowId) {
         if (!flowId) { flowNodeList = []; return; }
         try {
             const data = await api.loadFlow(flowId);
-            flowNodeList = (data.nodes || []).map(n => ({
+            const nodes = data.nodes || [];
+            const edges = data.edges || [];
+            const byId = new Map(nodes.map(n => [n.id, n]));
+            const outgoing = new Map(nodes.map(n => [n.id, []]));
+            for (const e of edges) {
+                if (outgoing.has(e.from)) outgoing.get(e.from).push(e.to);
+            }
+            // BFS from the Start node; append any unreachable nodes at the end
+            // (in save order) so nothing is silently dropped.
+            const ordered = [];
+            const seen = new Set();
+            const start = nodes.find(n => n.type === 'input');
+            const queue = start ? [start.id] : nodes.map(n => n.id);
+            while (queue.length) {
+                const id = queue.shift();
+                if (seen.has(id) || !byId.has(id)) continue;
+                seen.add(id);
+                ordered.push(byId.get(id));
+                for (const next of outgoing.get(id) || []) {
+                    if (!seen.has(next)) queue.push(next);
+                }
+            }
+            for (const n of nodes) {
+                if (!seen.has(n.id)) ordered.push(n);
+            }
+            flowNodeList = ordered.map(n => ({
                 id: n.id,
                 label: n.label,
                 type: n.type,
                 agent: n.agent || 'main',
+                tools: n.tools || null,
             }));
         } catch (e) {
             console.error('Failed to load flow nodes:', e);
@@ -179,7 +214,108 @@
         repoPickerOpen = false;
         branchPickerOpen = false;
         serverPickerOpen = false;
+        toolPickerOpen = false;
+        chatToolPickerOpen = false;
         if (flowPickerOpen) loadChatFlows();
+    }
+
+    // Tool-rounds picker: choosing a value persists it to the app settings
+    // (the flow runner reads max_tool_calls_per_node at each step). 0 means
+    // unlimited. The user can still extend mid-run from the limit prompt.
+    function toggleToolPicker() {
+        toolPickerOpen = !toolPickerOpen;
+        repoPickerOpen = false;
+        branchPickerOpen = false;
+        serverPickerOpen = false;
+        flowPickerOpen = false;
+        chatToolPickerOpen = false;
+    }
+
+    // Per-chat tool selector: narrows which tools this chat may use, on top
+    // of the global settings allow-list and per-node selection. Changes push
+    // to the backend immediately (also applies mid-run at the next step).
+    function toggleChatToolPicker() {
+        chatToolPickerOpen = !chatToolPickerOpen;
+        repoPickerOpen = false;
+        branchPickerOpen = false;
+        serverPickerOpen = false;
+        flowPickerOpen = false;
+        toolPickerOpen = false;
+    }
+
+    function toggleChatTool(name) {
+        const next = new Set(chatDisabledTools);
+        if (next.has(name)) next.delete(name);
+        else next.add(name);
+        chatDisabledTools = next;
+        if (session) {
+            api.setChatDisabledTools(session.id, [...next]).catch(e => console.error(e));
+            // Persist per-session so the toolbar reflects the real filter
+            // after tab switches and app restarts.
+            api.setSessionDisabledTools(session.id, [...next]).catch(e => console.error(e));
+        }
+    }
+
+    function chatToolsLabel() {
+        const total = chatToolDefs.length;
+        const enabled = total - chatDisabledTools.size;
+        if (chatDisabledTools.size === 0) return 'All tools';
+        return `${enabled}/${total} tools`;
+    }
+
+    // Tool-conflict warning: before sending, check whether the active flow's
+    // nodes need tools that this chat (or the global settings) has disabled.
+    // Filter chain: global Allowed Tools ∩ chat 🧰 selector ∩ node selection.
+    let toolConflict = $state(null); // { tools: [{name, nodes: [labels]}] } or null
+    // The message content the user already acknowledged a conflict for;
+    // only that exact message skips the check (resends of other prompts
+    // are still validated).
+    let toolConflictAcked = $state('');
+
+    async function findToolConflicts() {
+        if (!activeFlow) return null;
+        try {
+            const data = await api.loadFlow(activeFlow);
+            const nodes = data.nodes || [];
+            const settings = await api.getAgentCanvasSettings();
+            const globalDisabled = new Set(settings.disabled_tools || []);
+            const conflicts = new Map(); // tool name -> [node labels]
+            for (const n of nodes) {
+                if (!n.tools || !Array.isArray(n.tools)) continue; // no selection = all allowed
+                for (const tool of n.tools) {
+                    if (globalDisabled.has(tool) || chatDisabledTools.has(tool)) {
+                        if (!conflicts.has(tool)) conflicts.set(tool, []);
+                        conflicts.get(tool).push(n.label);
+                    }
+                }
+            }
+            if (conflicts.size === 0) return null;
+            return {
+                tools: [...conflicts.entries()].map(([name, nodeLabels]) => ({ name, nodes: nodeLabels })),
+            };
+        } catch (e) {
+            console.error('Tool conflict check failed:', e);
+            return null;
+        }
+    }
+
+    async function selectToolRounds(value) {
+        toolPickerOpen = false;
+        if (value === maxToolCalls) return;
+        try {
+            const s = await api.getAgentCanvasSettings();
+            await api.saveAgentCanvasSettings({
+                max_tool_calls_per_node: value === 0 ? 1000 : value,
+                context_compact_threshold: s.context_compact_threshold,
+            });
+            maxToolCalls = value;
+        } catch (e) { console.error('Failed to save tool rounds:', e); }
+    }
+
+    function toolRoundsLabel() {
+        // 0 (unlimited) is normalized to 0 on load; the chip shows ∞ for it.
+        if (maxToolCalls === 0) return '∞';
+        return String(maxToolCalls);
     }
 
     function selectChatFlow(flow) {
@@ -209,6 +345,8 @@
         repoPickerOpen = false;
         branchPickerOpen = false;
         flowPickerOpen = false;
+        toolPickerOpen = false;
+        chatToolPickerOpen = false;
         if (serverPickerOpen) loadChatServers();
     }
 
@@ -392,6 +530,8 @@
     let unlistenError = null;
     let unlistenNarration = null;
     let unlistenToolLimit = null;
+    let unlistenToolApproval = null;
+    let unlistenPlanQuestions = null;
     // Flow-mode progress: [{ node_id, node_label, node_type, status: 'pending'|'running'|'done' }]
     let flowSteps = $state([]);
     // Flow manager narration lines shown alongside the progress list.
@@ -400,6 +540,15 @@
     let flowComplete = $state(false);
     // Tool-limit prompt: { node_label, limit } while a step awaits a choice.
     let toolLimitPrompt = $state(null);
+    // Tool permission mode: 'manual' asks approve/deny for every tool call,
+    // 'allow_all' lets the agent run tools without prompting.
+    let toolPermission = $state('manual');
+    // Pending tool-approval request: { id, name, args, node_label } or null.
+    let toolApproval = $state(null);
+    // Pending plan-node questions: { id, node_id, node_label, questions } or null.
+    let planQuestions = $state(null);
+    // Per-question selections for the plan card, keyed by question index.
+    let planAnswers = $state({});
     // Completed flow panels collapse; the user can expand to review the steps.
     let flowProgressExpanded = $state(false);
     // Per-section collapse state for the flow progress panel.
@@ -407,6 +556,15 @@
     // The flow's full node list (label + type), used to render pending nodes.
     let flowNodeList = $state([]);
     let maxToolCalls = $state(6);
+    // Tool-rounds picker in the chat context bar (next to the flow selector).
+    let toolPickerOpen = $state(false);
+    const TOOL_ROUND_OPTIONS = [5, 10, 15, 25, 50, 75, 100, 0]; // 0 = unlimited
+    // Per-chat tool filter: which tools this chat is allowed to use. Empty
+    // set = all tools allowed (still filtered by global settings + node
+    // selection). The picker sits next to the Manual/Allow-all toggle.
+    let chatToolPickerOpen = $state(false);
+    let chatDisabledTools = $state(new Set());
+    let chatToolDefs = $state([]);
     let session = $state(null);
     // Chat tabs: every session is a tab; switching tabs preserves each chat
     let chatTabs = $state([]); // [{ id, title, updated_at }]
@@ -564,6 +722,10 @@
 
     onMount(async () => {
         loadReposForChat();
+        // Load the tool registry for the per-chat tool selector.
+        api.listToolDefinitions()
+            .then(defs => { chatToolDefs = defs || []; })
+            .catch(e => console.error('Failed to load tool definitions:', e));
         unlistenChunk = await listen('speech://chunk', () => {});
         unlistenSpeechText = await listen('speech://text', (e) => {
             const text = (e.payload || '').trim();
@@ -624,8 +786,12 @@
             liveStats = null;
             activeServer = tab.server || null;
             activeFlow = tab.flow || null;
-            // Make sure the flow list is loaded so the id resolves to its name.
-            if (activeFlow && chatFlows.length === 0) loadChatFlows();
+            // Restore this tab's persisted tool filter so the toolbar matches
+            // what the backend will actually enforce for this session.
+            chatDisabledTools = new Set(tab.disabled_tools || []);
+            // Make sure the flow list is loaded so the id resolves to its name
+            // (loadChatFlows also resets the selection if the flow is invalid).
+            if (activeFlow) loadChatFlows();
             scrollToBottom();
             applyTabContext(tab);
             refreshContextUsage();
@@ -741,6 +907,36 @@
         await dispatchMessage(content);
     }
 
+    // Acknowledge the tool-conflict warning and send the pending message
+    // anyway (the disabled tools simply won't be offered to the model).
+    // The ack is scoped to this exact message content so a resend of a
+    // different prompt still gets validated.
+    async function acceptToolConflict() {
+        if (!toolConflict) return;
+        toolConflictAcked = pendingConflictContent || '';
+        toolConflict = null;
+        // Re-dispatch the last user message: it was cleared from the editor
+        // when send() ran, so keep a copy for the retry.
+        if (pendingConflictContent) {
+            const content = pendingConflictContent;
+            pendingConflictContent = null;
+            await dispatchMessage(content);
+        }
+    }
+
+    // Dismiss the warning without sending — the draft stays cleared, so put
+    // the message back in the editor for the user to adjust.
+    function cancelToolConflict() {
+        toolConflict = null;
+        if (pendingConflictContent && tiptapEditor) {
+            tiptapEditor.commands.setContent(pendingConflictContent);
+            input = pendingConflictContent;
+        }
+        pendingConflictContent = null;
+    }
+
+    let pendingConflictContent = $state(null);
+
     // Resend a previously sent user prompt (hover ↻ button on a bubble).
     async function resendMessage(content) {
         if (!content || sending || dispatching) return;
@@ -762,6 +958,10 @@
     // flow run or a direct streaming response.
     async function stopChat() {
         if (!session) return;
+        // Clear the Approve/Deny prompt immediately: the backend wakes the
+        // paused run on stop, so leaving the prompt up would let a late
+        // click resolve an approval for a run that is already unwinding.
+        toolApproval = null;
         try {
             await api.stopChat(session.id);
         } catch (e) {
@@ -785,6 +985,23 @@
             scrollToBottom();
             return;
         }
+
+        // Warn before sending if the flow's nodes need tools this chat has
+        // disabled — unless the user already acknowledged the conflict for
+        // this exact message (resends of other prompts are re-checked).
+        if (toolConflictAcked !== content) {
+            const conflict = await findToolConflicts();
+            if (conflict) {
+                toolConflict = conflict;
+                pendingConflictContent = content;
+                dispatching = false;
+                scrollToBottom();
+                return;
+            }
+        }
+        toolConflict = null;
+        toolConflictAcked = '';
+        pendingConflictContent = null;
 
         sending = true;
         messages = [...messages, { role: 'user', content, timestamp: Date.now() }];
@@ -839,11 +1056,16 @@
             unlistenDone = await listen(`chat://done/${s.id}`, (event) => {
                 // Flush any buffered deltas before committing the message.
                 if (deltaFlushTimer) { clearTimeout(deltaFlushTimer); deltaFlushTimer = null; }
-                const finalContent = streamingContent + pendingDelta;
+                const streamed = streamingContent + pendingDelta;
                 pendingDelta = '';
+                streamingContent = '';
+                // Prefer the backend's final response: some replies (e.g. a
+                // BLOCKED review verdict) are composed without streaming, so
+                // relying on streamed deltas alone would drop them. Fall back
+                // to the streamed text when the payload carries no response.
+                const finalContent = event.payload?.response || streamed;
                 if (finalContent) {
                     messages = [...messages, { role: 'assistant', content: finalContent, timestamp: Date.now() }];
-                    streamingContent = '';
                 }
                 // A user-initiated stop: show the stopped marker in the chat.
                 if (event.payload?.stopped) {
@@ -866,7 +1088,7 @@
                 // Finish) show from the start, then track progress + errors.
                 await loadFlowNodeList(activeFlow);
                 api.getAgentCanvasSettings()
-                    .then(s => { if (s?.max_tool_calls_per_node) maxToolCalls = s.max_tool_calls_per_node; })
+                    .then(s => { if (s?.max_tool_calls_per_node) maxToolCalls = s.max_tool_calls_per_node >= 1000 ? 0 : s.max_tool_calls_per_node; })
                     .catch(e => console.error(e));
                 flowSteps = flowNodeList.map(n => ({
                     node_id: n.id,
@@ -890,7 +1112,7 @@
                     const p = event.payload || {};
                     const idx = flowSteps.findLastIndex(st => st.node_id === p.node_id && st.status === 'running');
                     if (idx >= 0) {
-                        flowSteps = flowSteps.map((st, i) => i === idx ? { ...st, status: 'done' } : st);
+                        flowSteps = flowSteps.map((st, i) => i === idx ? { ...st, status: 'done', response: p.response || '' } : st);
                     }
                 });
                 unlistenError = await listen(`chat://error/${s.id}`, (event) => {
@@ -908,9 +1130,24 @@
                     toolLimitPrompt = event.payload || { node_label: '', limit: 0 };
                     scrollToBottom();
                 });
+                // Tool-approval requests fire in both flow and direct-chat
+                // modes whenever the permission mode is 'manual'.
+                unlistenToolApproval = await listen(`chat://tool-approval/${s.id}`, (event) => {
+                    // Resolution acks ({ id, resolved }) must not clobber the
+                    // pending request — that made the prompt jump to the
+                    // orphan slot at the bottom before snapping back.
+                    if (event.payload?.resolved) return;
+                    toolApproval = event.payload || null;
+                    scrollToBottom();
+                });
+                unlistenPlanQuestions = await listen(`chat://plan-questions/${s.id}`, (event) => {
+                    planQuestions = event.payload || null;
+                    planAnswers = {};
+                    scrollToBottom();
+                });
             }
 
-            await api.sendMessage(s.id, messageContent, activeServer, activeFlow);
+            await api.sendMessage(s.id, messageContent, activeServer, activeFlow, toolPermission);
         } catch (e) {
             // A user-initiated stop is expected — no error bubble for it.
             const msg = String(e);
@@ -937,6 +1174,10 @@
         if (unlistenError) { unlistenError(); unlistenError = null; }
         if (unlistenNarration) { unlistenNarration(); unlistenNarration = null; }
         if (unlistenToolLimit) { unlistenToolLimit(); unlistenToolLimit = null; }
+        if (unlistenToolApproval) { unlistenToolApproval(); unlistenToolApproval = null; }
+        if (unlistenPlanQuestions) { unlistenPlanQuestions(); unlistenPlanQuestions = null; }
+        toolApproval = null;
+        planQuestions = null;
     }
 
     function cleanupListeners() {
@@ -958,6 +1199,39 @@
         try {
             await api.resolveToolLimitPrompt(flowId, extend);
         } catch (e) { console.error('Failed to resolve tool limit:', e); }
+    }
+
+    // Approve or deny a pending tool call (manual permission mode).
+    async function resolveToolApproval(approve) {
+        if (!session || !toolApproval) return;
+        const req = toolApproval;
+        toolApproval = null;
+        try {
+            await api.resolveToolApproval(req.id, approve);
+        } catch (e) { console.error('Failed to resolve tool approval:', e); }
+    }
+
+    // Send the user's answers to a pending plan-node question set.
+    async function resolvePlanQuestions(answer) {
+        if (!session || !planQuestions) return;
+        const req = planQuestions;
+        planQuestions = null;
+        try {
+            await api.resolvePlanQuestions(req.id, answer);
+        } catch (e) { console.error('Failed to resolve plan questions:', e); }
+    }
+
+    // Build the full answer set from the current per-question selections.
+    // Only submits once every question has an answer; partial selections
+    // are held until the user fills in the rest.
+    function submitPlanAnswers() {
+        if (!planQuestions) return;
+        const allAnswered = planQuestions.questions.every((_, i) => planAnswers[i]?.trim());
+        if (!allAnswered) return;
+        const answer = planQuestions.questions
+            .map((q, i) => `Q: ${q.question} A: ${planAnswers[i]}`)
+            .join('\n');
+        resolvePlanQuestions(answer);
     }
 
 
@@ -1019,7 +1293,7 @@
         whisperPoll = setInterval(checkWhisper, 5000);
         loadChatServers();
         api.getAgentCanvasSettings()
-            .then(s => { if (s?.max_tool_calls_per_node) maxToolCalls = s.max_tool_calls_per_node; })
+            .then(s => { if (s?.max_tool_calls_per_node) maxToolCalls = s.max_tool_calls_per_node >= 1000 ? 0 : s.max_tool_calls_per_node; })
             .catch(e => console.error(e));
         // Load the flow list so a restored session's flow id resolves to its name.
         loadChatFlows();
@@ -1033,6 +1307,10 @@
                 app.activeSession = session;
                 activeServer = sessions[0].server || null;
                 activeFlow = sessions[0].flow || null;
+                // Restore the persisted per-chat tool filter for the tab.
+                chatDisabledTools = new Set(sessions[0].disabled_tools || []);
+                // loadChatFlows() (called below) resets the selection if the
+                // restored flow is no longer valid.
                 const history = await api.getSessionMessages(session.id);
                 messages = history.map(m => ({ role: m.role, content: m.content, timestamp: m.timestamp || Date.now() }));
                 scrollToBottom();
@@ -1134,6 +1412,9 @@
                                 <span class="flow-section-toggle">{collapsedSections[st.node_id] ? '▸' : '▾'}</span>
                             </button>
                             {#if !collapsedSections[st.node_id]}
+                                {#if st.status === 'done' && st.response}
+                                    <div class="flow-step-response markdown">{@html renderMarkdown(st.response)}</div>
+                                {/if}
                                 {#each narrationForStep as line}
                                     <div class="flow-narration">{@html renderMarkdown(line.message)}</div>
                                 {/each}
@@ -1150,9 +1431,95 @@
                                         </div>
                                     </div>
                                 {/if}
+                                {#if toolApproval && toolApproval.node_id === st.node_id}
+                                    <div class="tool-approval-prompt">
+                                        <div class="tool-approval-text">
+                                            <strong>{st.node_label}</strong> wants to {toolApproval.summary || toolApproval.name}
+                                        </div>
+                                        <div class="tool-limit-buttons">
+                                            <button class="tool-limit-btn" onclick={() => resolveToolApproval(false)}>Deny</button>
+                                            <button class="tool-limit-btn tool-limit-extend" onclick={() => resolveToolApproval(true)}>Approve</button>
+                                        </div>
+                                    </div>
+                                {/if}
+                                {#if planQuestions && planQuestions.node_id === st.node_id}
+                                    <div class="plan-questions-card">
+                                        <div class="plan-questions-header">📋 {planQuestions.node_label} — the agent has questions</div>
+                                        {#each planQuestions.questions as q, i}
+                                            <div class="plan-question-text">{q.question}</div>
+                                            <div class="plan-options">
+                                                {#each q.options || [] as option, oi}
+                                                    <button
+                                                        class="plan-option-btn"
+                                                        class:plan-option-recommended={q.recommended === oi}
+                                                        class:plan-option-selected={planAnswers[i] === option}
+                                                        onclick={() => { planAnswers[i] = option; submitPlanAnswers(); }}
+                                                    >{option}{#if q.recommended === oi}<span class="plan-recommended-badge">recommended</span>{/if}</button>
+                                                {/each}
+                                            </div>
+                                            <input
+                                                class="plan-custom-input"
+                                                placeholder="Or type a custom answer..."
+                                                value={planAnswers[i] || ''}
+                                                oninput={(e) => { planAnswers[i] = e.currentTarget.value; }}
+                                                onkeydown={(e) => { if (e.key === 'Enter' && planAnswers[i]?.trim()) submitPlanAnswers(); }}
+                                            />
+                                        {/each}
+                                        <div class="plan-submit-row">
+                                            <button
+                                                class="plan-submit-btn"
+                                                disabled={!planQuestions.questions.every((_, i) => planAnswers[i]?.trim())}
+                                                onclick={submitPlanAnswers}
+                                            >Submit answers</button>
+                                        </div>
+                                    </div>
+                                {/if}
                             {/if}
                         </div>
                     {/each}
+                    {#if planQuestions && !flowSteps.some(st => st.node_id === planQuestions.node_id)}
+                        <div class="plan-questions-card">
+                            <div class="plan-questions-header">📋 {planQuestions.node_label} — the agent has questions</div>
+                            {#each planQuestions.questions as q, i}
+                                <div class="plan-question-text">{q.question}</div>
+                                <div class="plan-options">
+                                    {#each q.options || [] as option, oi}
+                                        <button
+                                            class="plan-option-btn"
+                                            class:plan-option-recommended={q.recommended === oi}
+                                            class:plan-option-selected={planAnswers[i] === option}
+                                            onclick={() => { planAnswers[i] = option; submitPlanAnswers(); }}
+                                        >{option}{#if q.recommended === oi}<span class="plan-recommended-badge">recommended</span>{/if}</button>
+                                    {/each}
+                                </div>
+                                <input
+                                    class="plan-custom-input"
+                                    placeholder="Or type a custom answer..."
+                                    value={planAnswers[i] || ''}
+                                    oninput={(e) => { planAnswers[i] = e.currentTarget.value; }}
+                                    onkeydown={(e) => { if (e.key === 'Enter' && planAnswers[i]?.trim()) submitPlanAnswers(); }}
+                                />
+                            {/each}
+                            <div class="plan-submit-row">
+                                <button
+                                    class="plan-submit-btn"
+                                    disabled={!planQuestions.questions.every((_, i) => planAnswers[i]?.trim())}
+                                    onclick={submitPlanAnswers}
+                                >Submit answers</button>
+                            </div>
+                        </div>
+                    {/if}
+                    {#if toolApproval && !flowSteps.some(st => st.node_id === toolApproval.node_id)}
+                        <div class="tool-approval-prompt">
+                            <div class="tool-approval-text">
+                                <strong>{toolApproval.node_label || 'The agent'}</strong> wants to {toolApproval.summary || toolApproval.name}
+                            </div>
+                            <div class="tool-limit-buttons">
+                                <button class="tool-limit-btn" onclick={() => resolveToolApproval(false)}>Deny</button>
+                                <button class="tool-limit-btn tool-limit-extend" onclick={() => resolveToolApproval(true)}>Approve</button>
+                            </div>
+                        </div>
+                    {/if}
                     {@const orphanNarration = flowNarration.filter(l => !l.node_id || !flowSteps.some(st => st.node_id === l.node_id))}
                     {#each orphanNarration as line}
                         <div class="flow-narration">{@html renderMarkdown(line.message)}</div>
@@ -1172,6 +1539,36 @@
                 <div class="content thinking">Thinking...</div>
             </div>
         {/if}
+        {#if toolApproval && !activeFlow}
+            <div class="tool-approval-prompt">
+                <div class="tool-approval-text">
+                    <strong>The agent</strong> wants to {toolApproval.summary || toolApproval.name}
+                </div>
+                <div class="tool-limit-buttons">
+                    <button class="tool-limit-btn" onclick={() => resolveToolApproval(false)}>Deny</button>
+                    <button class="tool-limit-btn tool-limit-extend" onclick={() => resolveToolApproval(true)}>Approve</button>
+                </div>
+            </div>
+        {/if}
+        {#if toolConflict}
+            <div class="tool-conflict-prompt">
+                <div class="tool-conflict-text">
+                    ⚠ This flow needs tools that are turned off for this chat:
+                    {#each toolConflict.tools as t}
+                        <div class="tool-conflict-row">
+                            <strong>{t.name}</strong>
+                            {#if t.nodes.length}<span class="tool-conflict-nodes">needed by {t.nodes.join(', ')}</span>{/if}
+                            <span class="tool-conflict-where">{chatDisabledTools.has(t.name) ? 'disabled in this chat' : 'disabled in global settings'}</span>
+                        </div>
+                    {/each}
+                    <div class="tool-conflict-hint">The agent won't be able to use them — results may not happen as expected. Enable them via the 🧰 selector or Settings → Allowed Tools, or send anyway.</div>
+                </div>
+                <div class="tool-limit-buttons">
+                    <button class="tool-limit-btn" onclick={cancelToolConflict}>Cancel</button>
+                    <button class="tool-limit-btn tool-conflict-accept" onclick={acceptToolConflict}>I understand, send</button>
+                </div>
+            </div>
+        {/if}
     </div>
     {#if sending && liveStats}
         <div class="stats-bar live">{formatStats(liveStats)}</div>
@@ -1180,7 +1577,7 @@
     {/if}
     <div class="repo-context-bar">
         <div class="repo-picker-wrap">
-            <button class="repo-chip" onclick={() => { repoPickerOpen = !repoPickerOpen; branchPickerOpen = false; flowPickerOpen = false; }} title="Switch repository">
+            <button class="repo-chip" onclick={() => { repoPickerOpen = !repoPickerOpen; branchPickerOpen = false; flowPickerOpen = false; toolPickerOpen = false; chatToolPickerOpen = false; }} title="Switch repository">
                 {activeRepo ? '⌂ ' + activeRepo.name : '⌂ Select repository'} <span class="chip-arrow">▾</span>
             </button>
             {#if repoPickerOpen}
@@ -1199,7 +1596,7 @@
         </div>
         {#if activeRepo}
             <div class="branch-picker-wrap">
-                <button class="repo-chip branch" onclick={() => { branchPickerOpen = !branchPickerOpen; repoPickerOpen = false; flowPickerOpen = false; if (!branchPickerOpen) { newBranchMode = false; newBranchName = ''; newBranchBase = ''; showRemoteList = false; } }} title="Switch branch" disabled={repoBranchLoading}>
+                <button class="repo-chip branch" onclick={() => { branchPickerOpen = !branchPickerOpen; repoPickerOpen = false; flowPickerOpen = false; toolPickerOpen = false; chatToolPickerOpen = false; if (!branchPickerOpen) { newBranchMode = false; newBranchName = ''; newBranchBase = ''; showRemoteList = false; } }} title="Switch branch" disabled={repoBranchLoading}>
                     {repoBranchLoading ? '...' : '⎇ ' + (activeBranch || '?')} <span class="chip-arrow">▾</span>
                 </button>
                 {#if branchPickerOpen}
@@ -1315,6 +1712,22 @@
                 </div>
             {/if}
         </div>
+        <div class="tool-picker-wrap">
+            <button class="repo-chip tools" onclick={toggleToolPicker} title="Max tool-call rounds per flow node (you can still extend mid-run)">
+                ⛏ {toolRoundsLabel()} <span class="chip-arrow">▾</span>
+            </button>
+            {#if toolPickerOpen}
+                <div class="repo-dropdown">
+                    {#each TOOL_ROUND_OPTIONS as opt}
+                        <button class="repo-option" class:active={maxToolCalls === opt}
+                            onclick={() => selectToolRounds(opt)}
+                            title={opt === 0 ? 'No per-node tool-call limit' : 'Up to ' + opt + ' tool rounds per node'}>
+                            {opt === 0 ? '∞ Unlimited' : opt + ' rounds'}
+                        </button>
+                    {/each}
+                </div>
+            {/if}
+        </div>
     </div>
     <div class="input-area">
         <div class="editor-toolbar">
@@ -1340,6 +1753,51 @@
             <button class="toolbar-btn" title="Heading" onclick={() => insertMd('heading')}>H</button>
             <button class="toolbar-btn" title="Blockquote" onclick={() => insertMd('quote')}>"</button>
             <button class="toolbar-btn" title="Horizontal rule" onclick={() => insertMd('hr')}>―</button>
+            <span class="toolbar-sep"></span>
+            <button
+                class="toolbar-btn perm-btn"
+                class:perm-manual={toolPermission === 'manual'}
+                class:perm-allow={toolPermission !== 'manual'}
+                title={toolPermission === 'manual'
+                    ? 'Tool calls: manual — every tool call asks for approval. Click to allow all.'
+                    : 'Tool calls: allow all — the agent runs tools without asking. Click to require manual approval.'}
+                onclick={() => {
+                    const next = toolPermission === 'manual' ? 'allow_all' : 'manual';
+                    toolPermission = next;
+                    // Push the change to an in-flight flow run immediately so
+                    // switching to allow all takes effect on the next tool
+                    // call without waiting for another approval prompt.
+                    if (session && sending) {
+                        api.setToolPermission(session.id, next === 'manual').catch(() => {});
+                    }
+                }}
+            >{toolPermission === 'manual' ? '🔒 Manual' : '🔓 Allow all'}</button>
+            <div class="chat-tool-picker-wrap">
+                <button
+                    class="toolbar-btn"
+                    class:chat-tools-filtered={chatDisabledTools.size > 0}
+                    onclick={toggleChatToolPicker}
+                    title="Tools available to this chat — narrows the global allow-list and per-node selections"
+                >🧰 {chatToolsLabel()} <span class="chip-arrow">▾</span></button>
+                {#if chatToolPickerOpen}
+                    <div class="chat-tool-dropdown">
+                        {#each chatToolDefs as tool (tool.name)}
+                            <label class="chat-tool-option">
+                                <input
+                                    type="checkbox"
+                                    checked={!chatDisabledTools.has(tool.name)}
+                                    onchange={() => toggleChatTool(tool.name)}
+                                />
+                                <span class="chat-tool-name">{tool.name}</span>
+                                {#if tool.dangerous}<span class="chat-tool-warn">⚠</span>{/if}
+                            </label>
+                        {/each}
+                        {#if chatToolDefs.length === 0}
+                            <div class="repo-option empty">No tools available</div>
+                        {/if}
+                    </div>
+                {/if}
+            </div>
             {#if contextUsage && contextUsage.context_window > 0}
                 {@const frac = contextUsage.fraction}
                 {@const pct = Math.round(frac * 100)}
@@ -1631,8 +2089,24 @@
         margin: 4px 0;
     }
     .markdown :global(ul), .markdown :global(ol) {
+        margin: 6px 0;
+        padding-left: 22px;
+    }
+    .markdown :global(li) {
+        margin: 4px 0;
+        line-height: 1.5;
+    }
+    /* Nested lists indent further and read as sub-sections. */
+    .markdown :global(li > ul), .markdown :global(li > ol) {
         margin: 4px 0;
         padding-left: 20px;
+    }
+    .markdown :global(ul ul), .markdown :global(ol ol),
+    .markdown :global(ul ol), .markdown :global(ol ul) {
+        list-style-type: circle;
+    }
+    .markdown :global(ol ol) {
+        list-style-type: lower-alpha;
     }
     .markdown :global(code) {
         background: var(--bg);
@@ -1859,6 +2333,220 @@
         background: color-mix(in srgb, var(--success) 12%, transparent);
     }
 
+    .tool-approval-prompt {
+        margin-top: 6px;
+        padding: 8px;
+        background: var(--bg-tertiary);
+        border: 1px solid var(--accent);
+        border-radius: 6px;
+    }
+
+    .plan-questions-card {
+        margin-top: 6px;
+        padding: 8px;
+        background: var(--bg-tertiary);
+        border: 1px solid var(--success);
+        border-radius: 6px;
+    }
+
+    .plan-questions-header {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--text);
+        margin-bottom: 6px;
+    }
+
+    .plan-question-text {
+        font-size: 11px;
+        color: var(--text);
+        margin-bottom: 4px;
+    }
+
+    .plan-options {
+        display: flex;
+        gap: 4px;
+        flex-wrap: wrap;
+        margin-bottom: 4px;
+    }
+
+    .plan-option-btn {
+        background: var(--bg-secondary);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        color: var(--text);
+        font-size: 11px;
+        font-family: inherit;
+        padding: 3px 10px;
+        cursor: pointer;
+    }
+
+    .plan-option-btn:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+    }
+
+    .plan-option-recommended {
+        border-color: var(--success);
+        color: var(--success);
+    }
+
+    .plan-option-selected {
+        background: color-mix(in srgb, var(--success) 18%, var(--bg-secondary));
+        border-color: var(--success);
+        color: var(--success);
+        font-weight: 600;
+    }
+
+    .plan-recommended-badge {
+        font-size: 9px;
+        background: color-mix(in srgb, var(--success) 20%, transparent);
+        color: var(--success);
+        border-radius: 3px;
+        padding: 0 4px;
+        margin-left: 4px;
+    }
+
+    .plan-custom-input {
+        display: block;
+        width: 100%;
+        box-sizing: border-box;
+        background: var(--bg-secondary);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        color: var(--text);
+        font-size: 10px;
+        font-family: inherit;
+        padding: 3px 6px;
+        margin-bottom: 4px;
+    }
+    .plan-submit-row {
+        display: flex;
+        justify-content: flex-end;
+        margin-top: 6px;
+    }
+    .plan-submit-btn {
+        background: var(--accent);
+        border: none;
+        border-radius: 4px;
+        color: #fff;
+        font-size: 11px;
+        font-family: inherit;
+        padding: 4px 12px;
+        cursor: pointer;
+    }
+    .plan-submit-btn:disabled {
+        opacity: 0.4;
+        cursor: default;
+    }
+    .tool-approval-text {
+        font-size: 11px;
+        color: var(--text);
+        margin-bottom: 6px;
+        line-height: 1.4;
+    }
+    .toolbar-sep {
+        width: 1px;
+        align-self: stretch;
+        background: var(--border);
+        margin: 2px 4px;
+    }
+    .perm-btn {
+        font-size: 10px;
+        padding: 2px 6px;
+    }
+    .perm-btn.perm-manual {
+        border-color: var(--warning);
+        color: var(--warning);
+    }
+    .perm-btn.perm-allow {
+        border-color: var(--error);
+        color: var(--error);
+        background: color-mix(in srgb, var(--error) 10%, transparent);
+    }
+    .chat-tool-picker-wrap {
+        position: relative;
+        display: inline-flex;
+    }
+    .toolbar-btn.chat-tools-filtered {
+        border-color: var(--warning);
+        color: var(--warning);
+    }
+    .chat-tool-dropdown {
+        position: absolute;
+        bottom: calc(100% + 6px);
+        left: 0;
+        z-index: 60;
+        min-width: 180px;
+        background: var(--bg-tertiary);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 6px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
+    }
+    .chat-tool-option {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 11px;
+        color: var(--text);
+        padding: 3px 4px;
+        border-radius: 4px;
+        cursor: pointer;
+    }
+    .chat-tool-option:hover {
+        background: var(--bg-secondary);
+    }
+    .chat-tool-option input {
+        accent-color: var(--accent);
+    }
+    .chat-tool-name {
+        flex: 1;
+    }
+    .chat-tool-warn {
+        color: var(--warning);
+        font-size: 10px;
+    }
+    .tool-conflict-prompt {
+        margin: 6px 12px;
+        padding: 8px;
+        background: var(--bg-tertiary);
+        border: 1px solid var(--warning);
+        border-radius: 6px;
+    }
+    .tool-conflict-text {
+        font-size: 11px;
+        color: var(--text);
+        margin-bottom: 6px;
+        line-height: 1.5;
+    }
+    .tool-conflict-row {
+        margin-top: 3px;
+        display: flex;
+        align-items: baseline;
+        gap: 6px;
+        flex-wrap: wrap;
+    }
+    .tool-conflict-nodes {
+        color: var(--text-muted);
+        font-size: 10px;
+    }
+    .tool-conflict-where {
+        color: var(--warning);
+        font-size: 10px;
+    }
+    .tool-conflict-hint {
+        margin-top: 5px;
+        color: var(--text-muted);
+        font-size: 10px;
+    }
+    .tool-limit-btn.tool-conflict-accept {
+        border-color: var(--warning);
+        color: var(--warning);
+    }
+
     .flow-step-spinner {
         color: var(--accent);
         animation: flow-spin 1.2s linear infinite;
@@ -1878,6 +2566,16 @@
         margin: 2px 0 2px 2px;
         padding-left: 8px;
     }
+    .flow-step-response {
+        padding: 4px 0 4px 4px;
+        border-left: 2px solid var(--accent);
+        margin: 2px 0 2px 2px;
+        padding-left: 8px;
+        font-size: 12px;
+        color: var(--text);
+    }
+    .flow-step-response :global(p) { margin: 4px 0; }
+    .flow-step-response :global(pre) { margin: 4px 0; }
 
     .flow-step-label { flex: 1; }
 
@@ -1913,7 +2611,7 @@
         padding: 4px 12px 0;
         align-items: center;
     }
-    .repo-picker-wrap, .branch-picker-wrap, .server-picker-wrap, .flow-picker-wrap {
+    .repo-picker-wrap, .branch-picker-wrap, .server-picker-wrap, .flow-picker-wrap, .tool-picker-wrap {
         position: relative;
     }
     .repo-chip {
@@ -1932,6 +2630,7 @@
     .repo-chip.branch { color: var(--text-muted); }
     .repo-chip.server { color: var(--text-muted); }
     .repo-chip.flow { color: var(--text-muted); }
+    .repo-chip.tools { color: var(--text-muted); }
     .server-offline { color: var(--text-muted); font-size: 8px; vertical-align: middle; }
     .chip-arrow { font-size: 9px; color: var(--text-muted); }
     .repo-dropdown {

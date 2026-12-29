@@ -114,6 +114,7 @@ pub fn run() {
             session::set_session_repo,
             session::set_session_server,
             session::set_session_flow,
+            session::set_session_disabled_tools,
             session::get_session_flow,
             session::rename_session,
             session::close_session,
@@ -161,10 +162,15 @@ pub fn run() {
             canvas::export_flow,
             canvas::import_flow,
             // Flow execution engine
+            flow_runner::list_tool_definitions,
             flow_runner::run_flow,
             flow_runner::stop_flow,
             flow_runner::stop_chat,
             flow_runner::resolve_tool_limit_prompt,
+            flow_runner::resolve_tool_approval,
+            flow_runner::set_tool_permission,
+            flow_runner::set_chat_disabled_tools,
+            flow_runner::resolve_plan_questions,
             // Terminal
             terminal::spawn_terminal,
             terminal::write_terminal,
