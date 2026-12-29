@@ -2,14 +2,14 @@
     import { api } from '$lib/api/tauri.js';
     import { state as app } from '$lib/stores/app.svelte.js';
     import { onMount, onDestroy } from 'svelte';
+    import { on } from 'svelte/events';
 
     onMount(loadLocalRepoNames);
 
     /** @param {HTMLElement} node */
     function stopClickPropagation(node) {
-        const stop = (/** @type {MouseEvent} */ event) => event.stopPropagation();
-        node.addEventListener('click', stop);
-        return () => node.removeEventListener('click', stop);
+        // Run delegated child handlers before stopping the popup's click.
+        return on(node, 'click', event => event.stopPropagation());
     }
 
     // GitHub repos
