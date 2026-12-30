@@ -39,9 +39,18 @@ pub struct SessionRepo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredMessage {
+    pub id: i64,
     pub role: String,
     pub content: String,
     pub timestamp: String,
+    /// Source chat title when this message was forwarded from another chat.
+    pub forwarded_from: Option<String>,
+    /// True when this message has been forwarded to another chat.
+    pub forwarded: bool,
+    /// How many times this message has been forwarded.
+    pub forwarded_count: i64,
+    /// JSON array of target chat titles it was forwarded to.
+    pub forwarded_to: Option<String>,
 }
 
 pub struct SessionState {
@@ -78,6 +87,14 @@ impl SessionState {
             let sql = format!("ALTER TABLE sessions ADD COLUMN {}", col);
             let _ = conn.execute_batch(&sql); // ignore if column already exists
         }
+        // Migration: forwarded-message provenance (idempotent). Stores the
+        // source chat's title so the target chat can label the message, plus
+        // a count and the target chat titles on the SOURCE message so it can
+        // show a "forwarded to N chats" tooltip.
+        let _ = conn.execute_batch("ALTER TABLE messages ADD COLUMN forwarded_from TEXT");
+        let _ = conn.execute_batch("ALTER TABLE messages ADD COLUMN forwarded INTEGER NOT NULL DEFAULT 0");
+        let _ = conn.execute_batch("ALTER TABLE messages ADD COLUMN forwarded_count INTEGER NOT NULL DEFAULT 0");
+        let _ = conn.execute_batch("ALTER TABLE messages ADD COLUMN forwarded_to TEXT");
         Ok(Self {
             db: Mutex::new(conn),
         })
@@ -318,14 +335,19 @@ pub async fn get_session_messages(
 ) -> Result<Vec<StoredMessage>, String> {
     let db = state.db.lock().unwrap();
     let mut stmt = db
-        .prepare("SELECT role, content, timestamp FROM messages WHERE session_id = ?1 ORDER BY id")
+        .prepare("SELECT id, role, content, timestamp, forwarded_from, forwarded, forwarded_count, forwarded_to FROM messages WHERE session_id = ?1 ORDER BY id")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(rusqlite::params![session_id], |row| {
             Ok(StoredMessage {
-                role: row.get(0)?,
-                content: row.get(1)?,
-                timestamp: row.get(2)?,
+                id: row.get(0)?,
+                role: row.get(1)?,
+                content: row.get(2)?,
+                timestamp: row.get(3)?,
+                forwarded_from: row.get(4)?,
+                forwarded: row.get(5)?,
+                forwarded_count: row.get(6)?,
+                forwarded_to: row.get(7)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -390,6 +412,66 @@ pub async fn delete_message(
     db.execute(
         "DELETE FROM messages WHERE session_id = ?1 AND timestamp = ?2",
         rusqlite::params![session_id, timestamp],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Append a message to another session's history (used by the chat's
+/// "forward to chat" action). Returns the stored message so the caller can
+/// refresh the target tab.
+#[tauri::command]
+pub async fn forward_message(
+    state: tauri::State<'_, SessionState>,
+    session_id: String,
+    role: String,
+    content: String,
+    forwarded_from: String,
+    source_message_id: Option<i64>,
+    target_title: String,
+) -> Result<(), String> {
+    if role != "user" && role != "assistant" {
+        return Err(format!("Cannot forward a message with role \"{role}\""));
+    }
+    let db = state.db.lock().unwrap();
+    // Insert directly (not via store_message) so the new row's id is known
+    // and provenance can be stamped on exactly this message.
+    db.execute(
+        "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?1, ?2, ?3, ?4)",
+        rusqlite::params![session_id, role, content, now()],
+    )
+    .map_err(|e| e.to_string())?;
+    db.execute(
+        "UPDATE messages SET forwarded_from = ?2 WHERE id = ?1",
+        rusqlite::params![db.last_insert_rowid(), forwarded_from],
+    )
+    .map_err(|e| e.to_string())?;
+    // Flag the source message so the originating chat can show a
+    // "forwarded to N chats" indicator, tracking each target's title.
+    if let Some(source_id) = source_message_id {
+        let existing: (i64, Option<String>) = db
+            .query_row(
+                "SELECT forwarded_count, forwarded_to FROM messages WHERE id = ?1",
+                rusqlite::params![source_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        let mut targets: Vec<String> = existing
+            .1
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok())
+            .unwrap_or_default();
+        targets.push(target_title);
+        let json = serde_json::to_string(&targets).unwrap_or_else(|_| "[]".into());
+        db.execute(
+            "UPDATE messages SET forwarded = 1, forwarded_count = forwarded_count + 1, forwarded_to = ?2 WHERE id = ?1",
+            rusqlite::params![source_id, json],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    db.execute(
+        "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
+        rusqlite::params![session_id, now()],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -696,14 +778,34 @@ pub async fn send_message(
     tool_permission: Option<String>,
 ) -> Result<String, String> {
     // Tool permission mode from the chat's toolbar toggle: "manual" asks the
-    // user to approve every tool call; anything else allows all.
-    let manual_permissions = tool_permission.as_deref() == Some("manual");
+    // user to approve every tool call, "assisted" asks only for destructive
+    // calls (e.g. overwriting an existing file); anything else allows all.
+    let permission = crate::flow_runner::ToolPermissionMode::from_str(
+        tool_permission.as_deref().unwrap_or("allow_all"),
+    );
     // Flow mode: route the message through the flow execution engine instead
     // of a direct AI call. The flow runner streams on chat:// channels and
     // persists the final response itself.
     if let Some(flow_id) = flow_id.filter(|f| !f.is_empty()) {
         restore_chat_policy(&state, &session_id).await?;
-        return crate::flow_runner::run_flow_for_chat(app, state, session_id, content, server, flow_id, manual_permissions).await;
+        // The chat's repo binding (name, local path, branch) is part of the
+        // flow's working context: the plan node and other agents need to know
+        // which repository and branch they are operating on.
+        let repo = {
+            let db = state.db.lock().unwrap();
+            db.query_row(
+                "SELECT repo_name, repo_path, repo_branch FROM sessions WHERE id = ?1",
+                rusqlite::params![session_id],
+                |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, Option<String>>(1)?, row.get::<_, Option<String>>(2)?)),
+            ).map_err(|e| e.to_string())?
+        };
+        let repo = match repo {
+            (Some(name), Some(path), branch) if !name.is_empty() && !path.is_empty() => {
+                Some(SessionRepo { name, path, branch })
+            }
+            _ => None,
+        };
+        return crate::flow_runner::run_flow_for_chat(app, state, session_id, content, server, flow_id, permission, repo).await;
     }
 
     // Resolve the target server BEFORE persisting the user message: a per-chat

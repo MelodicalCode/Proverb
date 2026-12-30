@@ -109,6 +109,7 @@ pub fn run() {
             session::get_session_messages,
             session::send_message,
             session::delete_message,
+            session::forward_message,
             session::get_session_context_usage,
             session::compress_session,
             session::set_session_repo,
@@ -176,6 +177,8 @@ pub fn run() {
             flow_runner::set_chat_disabled_tools,
             flow_runner::set_chat_forced_manual_tools,
             flow_runner::resolve_plan_questions,
+            flow_runner::resolve_plan_feedback,
+            flow_runner::resolve_plan_approval,
             // Terminal
             terminal::spawn_terminal,
             terminal::write_terminal,

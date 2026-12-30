@@ -6,6 +6,15 @@ export const api = {
     listSessions: () => invoke('list_sessions'),
     getSessionMessages: (sessionId) => invoke('get_session_messages', { sessionId }),
     deleteMessage: (sessionId, timestamp) => invoke('delete_message', { sessionId, timestamp }),
+    /**
+     * @param {string} sessionId
+     * @param {string} role
+     * @param {string} content
+     * @param {string} forwardedFrom
+     * @param {number | null} sourceMessageId
+     * @param {string} targetTitle
+     */
+    forwardMessage: (sessionId, role, content, forwardedFrom, sourceMessageId = null, targetTitle = 'Chat') => invoke('forward_message', { sessionId, role, content, forwardedFrom, sourceMessageId, targetTitle }),
     getSessionContextUsage: (sessionId, server = null) => invoke('get_session_context_usage', { sessionId, server }),
     sendMessage: (sessionId, content, server = null, flowId = null, toolPermission = 'manual') => invoke('send_message', { sessionId, content, server, flowId, toolPermission }),
     compressSession: (sessionId) => invoke('compress_session', { sessionId }),
@@ -73,10 +82,29 @@ export const api = {
     stopChat: (sessionId) => invoke('stop_chat', { sessionId }),
     resolveToolLimitPrompt: (flowId, extend, requestId = null) => invoke('resolve_tool_limit_prompt', { flowId, extend, requestId }),
     resolveToolApproval: (id, approve) => invoke('resolve_tool_approval', { id, approve }),
-    setToolPermission: (sessionId, manual) => invoke('set_tool_permission', { sessionId, manual }),
+    /** @param {string} sessionId @param {'manual'|'assisted'|'allow_all'} mode */
+    setToolPermission: (sessionId, mode) => invoke('set_tool_permission', { sessionId, mode }),
     setChatDisabledTools: (sessionId, disabled) => invoke('set_chat_disabled_tools', { sessionId, disabled }),
     setChatForcedManualTools: (sessionId, forced) => invoke('set_chat_forced_manual_tools', { sessionId, forced }),
+    /**
+     * Answer a pending plan-node question set.
+     * @param {string} id - The plan-questions request id.
+     * @param {string} answer - The user's combined answers.
+     */
     resolvePlanQuestions: (id, answer) => invoke('resolve_plan_questions', { id, answer }),
+    /**
+     * Submit freeform feedback for a pending plan-node revision round.
+     * @param {string} id - The plan-feedback request id.
+     * @param {string} feedback - The user's feedback text.
+     */
+    resolvePlanFeedback: (id, feedback) => invoke('resolve_plan_feedback', { id, feedback }),
+    /**
+     * Approve or reject a pending plan-node design approval.
+     * @param {string} id - The plan-approval request id.
+     * @param {boolean} approved - True to approve the design document.
+     * @param {string | null} feedback - Optional rejection feedback.
+     */
+    resolvePlanApproval: (id, approved, feedback = null) => invoke('resolve_plan_approval', { id, approved, feedback }),
 
     // Terminal
     spawnTerminal: (cols, rows) => invoke('spawn_terminal', { cols, rows }),

@@ -179,6 +179,9 @@
         // Let components that hardcode color-scheme (scrollbars, form controls) adapt.
         const lightSchemes = ['light', 'high-contrast-light', 'solarized-light', 'tokyo-day'];
         root.style.colorScheme = lightSchemes.includes(name) ? 'light' : 'dark';
+        // Expose the scheme name as an attribute so components can scope
+        // scheme-specific overrides (e.g. the user chat bubble in high contrast).
+        root.dataset.colorScheme = name;
         // Notify the terminal panel so xterm re-themes too.
         app.colorScheme = name;
     }

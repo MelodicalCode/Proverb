@@ -219,3 +219,58 @@ test('parallel tool-limit requests resolve against their run snapshot', async ()
     assert.equal(h.eval('toolLimitPrompts.length'), 1);
     assert.equal(h.eval('toolLimitPrompts[0].id'), 'one');
 });
+
+test('plan design phase resolves feedback and approval against the run snapshot', async () => {
+    /** @type {any[][]} */
+    const feedbackCalls = [];
+    /** @type {any[][]} */
+    const approvalCalls = [];
+    const h = harness({
+        resolvePlanFeedback: async (...args) => { feedbackCalls.push(args); },
+        resolvePlanApproval: async (...args) => { approvalCalls.push(args); },
+    });
+    h.eval(`session={id:'a'}; activeDispatch={flowId:'f'};
+        planFeedbackRequests=[{id:'fb1', node_id:'plan1'}];
+        planApprovalRequests=[{id:'ap1', node_id:'plan1'}];
+        planFeedbackDrafts={fb1:'tighten the scope'};
+        planRejectDrafts={ap1:'rethink edge cases'}`);
+    await h.eval('submitPlanFeedback(planFeedbackRequests[0])');
+    assert.deepEqual(feedbackCalls[0], ['fb1', 'tighten the scope']);
+    assert.equal(h.eval('planFeedbackRequests.length'), 0);
+    await h.eval('resolvePlanDesign(false, planApprovalRequests[0])');
+    assert.deepEqual(approvalCalls[0], ['ap1', false, 'rethink edge cases']);
+    assert.equal(h.eval('planApprovalRequests.length'), 0);
+    // Approval marks the node approved and keeps the document visible.
+    h.eval(`planApprovalRequests=[{id:'ap2', node_id:'plan1'}];
+        planDocuments=[{node_id:'plan1', document:'# Mission'}]`);
+    await h.eval('resolvePlanDesign(true, planApprovalRequests[0])');
+    assert.deepEqual(approvalCalls[1], ['ap2', true, null]);
+    assert.equal(h.eval('approvedPlanNodes.has("plan1")'), true);
+    assert.equal(h.eval('planDocuments.length'), 1);
+    // A cancelled dispatch never resolves.
+    h.eval("activeDispatch={flowId:'f', cancelled:true}; planApprovalRequests=[{id:'ap3', node_id:'plan1'}]");
+    await h.eval('resolvePlanDesign(true, planApprovalRequests[0])');
+    assert.equal(approvalCalls.length, 2);
+});
+
+test('plan document events replace the node entry and approval acks mark approved', async () => {
+    const h = harness();
+    h.eval("session={id:'a'}; activeFlow='flow'; defaultServer='server'");
+    h.eval("loadFlowNodeList = async () => {}");
+    const run = h.eval("dispatchMessage('hello')");
+    await until(() => h.events.has('chat://plan-feedback/a'));
+    const emit = (/** @type {string} */ name, /** @type {any} */ payload) => h.events.get(name)?.({ payload });
+    emit('chat://plan-document/a', { node_id: 'plan1', node_label: 'Design', document: '# v1', round: 1, state: 'drafting' });
+    emit('chat://plan-document/a', { node_id: 'plan1', node_label: 'Design', document: '# v2', round: 2, state: 'revising' });
+    assert.equal(h.eval('planDocuments.length'), 1);
+    assert.equal(h.eval('planDocuments[0].document'), '# v2');
+    emit('chat://plan-approval/a', { id: 'ap1', node_id: 'plan1', document: '# v2', message: 'approve?' });
+    assert.equal(h.eval('planApprovalRequests.length'), 1);
+    emit('chat://plan-approval/a', { id: 'ap1', node_id: 'plan1', resolved: true, approved: true });
+    assert.equal(h.eval('planApprovalRequests.length'), 0);
+    assert.equal(h.eval('approvedPlanNodes.has("plan1")'), true);
+    emit('chat://plan-feedback/a', { id: 'fb1', node_id: 'plan1', round: 3 });
+    assert.equal(h.eval('planFeedbackRequests.length'), 1);
+    h.eval('activeDispatch.cancelled = true');
+    await run;
+});

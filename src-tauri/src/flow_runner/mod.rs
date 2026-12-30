@@ -8,7 +8,7 @@ use crate::canvas::{CanvasEdge, CanvasNode, Flow};
 use futures::StreamExt;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::Emitter;
 
@@ -203,7 +203,7 @@ fn resolve_tool_limit(flow_id: &str, request_id: Option<&str>, node_id: Option<&
     true
 }
 
-enum PromptKind { ToolLimit, Approval, Questions }
+enum PromptKind { ToolLimit, Approval, Questions, PlanFeedback, PlanApproval }
 struct PendingPrompt { id: String, kind: PromptKind }
 impl Drop for PendingPrompt {
     fn drop(&mut self) {
@@ -211,6 +211,8 @@ impl Drop for PendingPrompt {
             PromptKind::ToolLimit => clear_tool_limit_waiter(&self.id),
             PromptKind::Approval => clear_tool_approval(&self.id),
             PromptKind::Questions => clear_plan_questions(&self.id),
+            PromptKind::PlanFeedback => clear_plan_feedback(&self.id),
+            PromptKind::PlanApproval => clear_plan_approvals(&self.id),
         }
     }
 }
@@ -304,6 +306,26 @@ struct PlanQuestionState {
     answer: Mutex<Option<String>>,
 }
 
+/// Pending plan-node freeform feedback (revising state), keyed by request id.
+/// `resolve_plan_feedback` fills the text and notifies.
+static PLAN_FEEDBACK: Mutex<Option<HashMap<String, Arc<PlanQuestionState>>>> = Mutex::new(None);
+
+/// Lock a plan waiter map, recovering from a poisoned lock so a panicking
+/// sibling cannot strand other runs' waiters.
+fn lock_plan_map<T>(map: &Mutex<Option<HashMap<String, Arc<T>>>>) -> std::sync::MutexGuard<'_, Option<HashMap<String, Arc<T>>>> {
+    map.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Pending plan-node approval proposals, keyed by request id. The user's
+/// verdict (approve/reject + optional feedback) fills the slot and notifies.
+static PLAN_APPROVALS: Mutex<Option<HashMap<String, Arc<PlanApprovalState>>>> = Mutex::new(None);
+
+struct PlanApprovalState {
+    notify: tokio::sync::Notify,
+    verdict: Mutex<Option<(bool, Option<String>)>>,
+}
+
+
 /// Running total of streamed output tokens for in-flight chat flow runs,
 /// keyed by session id. Every delta emitted during a chat-mode flow adds to
 /// it so the stats footer reflects the whole flow, not just the final reply.
@@ -373,43 +395,91 @@ pub(crate) fn clear_tool_approval(id: &str) {
     }
 }
 
+/// Tool permission modes for chat flow runs.
+/// - `manual`: prompt for every tool call.
+/// - `assisted`: prompt only for destructive calls (e.g. overwriting an
+///   existing file with write_file); everything else runs freely.
+/// - `allow_all`: never prompt (per-tool 🔒 forced-manual still prompts).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ToolPermissionMode {
+    Manual,
+    Assisted,
+    AllowAll,
+}
+
+impl ToolPermissionMode {
+    pub fn from_str(value: &str) -> Self {
+        match value {
+            "manual" => Self::Manual,
+            "assisted" => Self::Assisted,
+            _ => Self::AllowAll,
+        }
+    }
+
+    /// True when this mode prompts for every tool call.
+    fn prompts_everything(self) -> bool {
+        matches!(self, Self::Manual)
+    }
+
+    /// True when this mode prompts for destructive calls.
+    fn prompts_destructive(self) -> bool {
+        matches!(self, Self::Manual | Self::Assisted)
+    }
+}
+
 /// Live tool-permission flags for in-flight chat flow runs, keyed by session
 /// id. The tool loop re-checks the flag before every approval prompt, so the
-/// user can flip the chat's Manual/Allow-all toggle mid-run and the change
-/// takes effect on the next tool call.
-static MANUAL_PERMISSIONS: Mutex<Option<HashMap<String, Arc<AtomicBool>>>> = Mutex::new(None);
+/// user can flip the chat's permission toggle mid-run and the change takes
+/// effect on the next tool call.
+static PERMISSION_MODES: Mutex<Option<HashMap<String, Arc<AtomicU8>>>> = Mutex::new(None);
 
-pub(crate) fn set_manual_permission(session_id: &str, manual: bool) -> Arc<AtomicBool> {
-    let flag = Arc::new(AtomicBool::new(manual));
-    if let Ok(mut map) = MANUAL_PERMISSIONS.lock() {
+fn permission_mode_code(mode: ToolPermissionMode) -> u8 {
+    match mode {
+        ToolPermissionMode::Manual => 0,
+        ToolPermissionMode::Assisted => 1,
+        ToolPermissionMode::AllowAll => 2,
+    }
+}
+
+fn permission_mode_from_code(code: u8) -> ToolPermissionMode {
+    match code {
+        0 => ToolPermissionMode::Manual,
+        1 => ToolPermissionMode::Assisted,
+        _ => ToolPermissionMode::AllowAll,
+    }
+}
+
+pub(crate) fn set_permission_mode(session_id: &str, mode: ToolPermissionMode) -> Arc<AtomicU8> {
+    let flag = Arc::new(AtomicU8::new(permission_mode_code(mode)));
+    if let Ok(mut map) = PERMISSION_MODES.lock() {
         map.get_or_insert_with(HashMap::new)
             .insert(session_id.to_string(), flag.clone());
     }
     flag
 }
 
-pub(crate) fn clear_manual_permission(session_id: &str) {
-    if let Ok(mut map) = MANUAL_PERMISSIONS.lock() {
+pub(crate) fn clear_permission_mode(session_id: &str) {
+    if let Ok(mut map) = PERMISSION_MODES.lock() {
         if let Some(m) = map.as_mut() {
             m.remove(session_id);
         }
     }
 }
 
-/// Update the live permission mode for an in-flight chat run: true = manual
-/// (prompt for every tool call), false = allow all. Returns false if no run
-/// is in flight for the session.
+/// Update the live permission mode for an in-flight chat run: "manual" asks
+/// for every tool call, "assisted" asks only for destructive calls, anything
+/// else allows all. Returns an error if no run is in flight for the session.
 #[tauri::command]
-pub async fn set_tool_permission(session_id: String, manual: bool) -> Result<(), String> {
+pub async fn set_tool_permission(session_id: String, mode: String) -> Result<(), String> {
     let flag = {
-        let Ok(map) = MANUAL_PERMISSIONS.lock() else { return Err("No running flow".to_string()) };
+        let Ok(map) = PERMISSION_MODES.lock() else { return Err("No running flow".to_string()) };
         let Some(m) = map.as_ref() else { return Err("No running flow".to_string()) };
         match m.get(&session_id) {
             Some(f) => f.clone(),
             None => return Err(format!("No running flow for session: {session_id}")),
         }
     };
-    flag.store(manual, Ordering::Relaxed);
+    flag.store(permission_mode_code(ToolPermissionMode::from_str(&mode)), Ordering::Relaxed);
     Ok(())
 }
 
@@ -436,6 +506,30 @@ pub async fn set_chat_disabled_tools(session_id: String, disabled: Vec<String>) 
         }
     }
     Ok(())
+}
+
+/// Per-chat repository binding (name, local path, branch) for the duration of
+/// a flow run, keyed by session id. Agents use it to know which repository
+/// and branch they are operating on (e.g. the plan node's working context).
+static CHAT_REPOS: Mutex<Option<HashMap<String, crate::session::SessionRepo>>> = Mutex::new(None);
+
+pub(crate) fn set_chat_repo(session_id: &str, repo: crate::session::SessionRepo) {
+    if let Ok(mut map) = CHAT_REPOS.lock() {
+        map.get_or_insert_with(HashMap::new).insert(session_id.to_string(), repo);
+    }
+}
+
+pub(crate) fn clear_chat_repo(session_id: &str) {
+    if let Ok(mut map) = CHAT_REPOS.lock() {
+        if let Some(m) = map.as_mut() {
+            m.remove(session_id);
+        }
+    }
+}
+
+fn chat_repo(session_id: &str) -> Option<crate::session::SessionRepo> {
+    let map = CHAT_REPOS.lock().ok()?;
+    map.as_ref()?.get(session_id).cloned()
 }
 
 /// Per-chat forced-manual tools: tool names that always require approval,
@@ -500,6 +594,91 @@ pub async fn resolve_plan_questions(id: String, answer: String) -> Result<(), St
     };
     if let Ok(mut slot) = state.answer.lock() {
         *slot = Some(answer);
+    }
+    state.notify.notify_one();
+    Ok(())
+}
+
+/// Register a pending plan-feedback request and return its state. The caller
+/// emits `chat://plan-feedback/{session_id}` with the request id, then awaits
+/// the notify; `resolve_plan_feedback` fills the text and wakes it.
+fn set_plan_feedback(id: &str) -> Arc<PlanQuestionState> {
+    let state = Arc::new(PlanQuestionState {
+        notify: tokio::sync::Notify::new(),
+        answer: Mutex::new(None),
+    });
+    {
+        let mut map = lock_plan_map(&PLAN_FEEDBACK);
+        map.get_or_insert_with(HashMap::new)
+            .insert(id.to_string(), state.clone());
+    }
+    state
+}
+
+pub(crate) fn clear_plan_feedback(id: &str) {
+    let mut map = lock_plan_map(&PLAN_FEEDBACK);
+    if let Some(m) = map.as_mut() {
+        m.remove(id);
+    }
+}
+
+/// Submit freeform feedback for a pending plan-node revision round.
+#[tauri::command]
+pub async fn resolve_plan_feedback(id: String, feedback: String) -> Result<(), String> {
+    let state = {
+        let map = lock_plan_map(&PLAN_FEEDBACK);
+        let Some(m) = map.as_ref() else { return Err("No pending plan feedback".to_string()) };
+        match m.get(&id) {
+            Some(s) => s.clone(),
+            None => return Err(format!("No pending plan feedback: {id}")),
+        }
+    };
+    if let Ok(mut slot) = state.answer.lock() {
+        *slot = Some(feedback);
+    }
+    state.notify.notify_one();
+    Ok(())
+}
+
+/// Register a pending plan-approval request and return its state. The caller
+/// emits `chat://plan-approval/{session_id}` with the request id, then awaits
+/// the notify; `resolve_plan_approval` fills the verdict and wakes it.
+fn set_plan_approval(id: &str) -> Arc<PlanApprovalState> {
+    let state = Arc::new(PlanApprovalState {
+        notify: tokio::sync::Notify::new(),
+        verdict: Mutex::new(None),
+    });
+    {
+        let mut map = lock_plan_map(&PLAN_APPROVALS);
+        map.get_or_insert_with(HashMap::new)
+            .insert(id.to_string(), state.clone());
+    }
+    state
+}
+
+pub(crate) fn clear_plan_approvals(id: &str) {
+    let mut map = lock_plan_map(&PLAN_APPROVALS);
+    if let Some(m) = map.as_mut() {
+        m.remove(id);
+    }
+}
+
+/// Resolve a pending plan-approval proposal: the user approves (the flow
+/// proceeds with the design document) or rejects (optionally with feedback,
+/// which sends the node back to revising). Approval is never automatic —
+/// the agent can only propose it.
+#[tauri::command]
+pub async fn resolve_plan_approval(id: String, approved: bool, feedback: Option<String>) -> Result<(), String> {
+    let state = {
+        let map = lock_plan_map(&PLAN_APPROVALS);
+        let Some(m) = map.as_ref() else { return Err("No pending plan approval".to_string()) };
+        match m.get(&id) {
+            Some(s) => s.clone(),
+            None => return Err(format!("No pending plan approval: {id}")),
+        }
+    };
+    if let Ok(mut slot) = state.verdict.lock() {
+        *slot = Some((approved, feedback.filter(|f| !f.trim().is_empty())));
     }
     state.notify.notify_one();
     Ok(())
@@ -589,24 +768,20 @@ fn system_prompt(node: &CanvasNode, agent: &str, prev: Option<&CanvasNode>, next
             .unwrap_or(default);
         format!("\n\nUser's instructions are as follows:\n{text}")
     };
-    // Plan nodes: the strict JSON-questions envelope is always applied so the
-    // run loop can parse the model's clarifying questions.
+    // Plan nodes: the shared orientation is always applied; the per-state
+    // envelope (plan_state_prompt) is appended by the plan loop, which knows
+    // which phase of the iterative design phase the node is in.
     if node.node_type == "plan" {
         return format!(
-            "{position}You are a planning node in an automated flow. Your job is to scan \
-             the user's request and the context so far, then probe the user with short \
-             clarifying questions ONLY where the answer would materially change what the \
-             next nodes do — never ask questions that are merely interesting or tangential. \
-             Ask up to 10 questions, but only as many as genuinely needed (often zero). \
-             Respond ONLY with a JSON array (no prose, no markdown fences): \
-             [{{\"question\": \"...\", \"options\": [\"...\", \"...\"], \"recommended\": 0}}] \
-             where each question has 2-4 short options and \"recommended\" is the 0-based \
-             index of the option you recommend. If no clarification is genuinely needed, \
-             respond with an empty array [].\
+            "{position}You are a planning node in an automated flow, running an iterative \
+             design phase. The user's request is a seed, not a specification: your job is to \
+             probe it, draft a design document, and refine it with the user until they \
+             explicitly approve it. The approved document becomes the authoritative shared \
+             understanding for every downstream node in the flow.\
              {}",
             instructions_section(
-                "Scan the user's request and ask any clarifying questions needed before \
-                 the flow proceeds."
+                "Probe the request, draft the design document, and refine it with the user \
+                 until they approve it."
             )
         );
     }
@@ -733,6 +908,75 @@ fn system_prompt(node: &CanvasNode, agent: &str, prev: Option<&CanvasNode>, next
     )
 }
 
+/// The per-state envelope appended to a plan node's system prompt. Each
+/// state defines what the model must do this round and the exact JSON
+/// envelope the run loop parses from its reply.
+fn plan_state_prompt(state: PlanPhaseState) -> String {
+    let envelope = "| \"state\": one of \"probing\", \"drafting\", \"revising\", \
+        \"awaiting_approval\" (the state you are reporting), \
+        \"questions\": array of clarifying questions (may be empty), \
+        \"document\": the full markdown design document (only when you have one) |";
+    match state {
+        PlanPhaseState::Probing => format!(
+            "CURRENT STATE: probing. The user's request is a seed, not a specification. \
+             The request may be a software task, a research question, or anything else — \
+             adapt to what it actually is. If the working context names a repository, \
+             explore it before asking questions (ground your questions in what you find); \
+             if there is no repository, do not invent one or ask about repository setup \
+             unless the request genuinely needs it. Ask questions ONLY where the answer \
+             would materially change what downstream nodes do. Push back on assumptions. \
+             Surface tradeoffs. Ask up to 10 \
+             questions, but only as many as genuinely needed (often zero). When you have \
+             enough clarity, report \"drafting\" so the design document can be written. \
+             Respond with a single JSON object (no prose outside it): \
+             {{\"state\": \"probing\"|\"drafting\", \"questions\": \
+             [{{\"question\": \"...\", \"options\": [\"...\", \"...\"], \"recommended\": 0}}], \
+             \"document\": null}} where each question has 2-4 short options and \
+             \"recommended\" is the 0-based index of the option you recommend. {envelope}"
+        ),
+        PlanPhaseState::Drafting => format!(
+            "CURRENT STATE: drafting. Generate the full markdown design document from the \
+             seed request, the user's answers, and your codebase exploration. It must \
+             contain these sections as markdown headings: Mission (the refined mission), \
+             Decisions (decisions made AND rejected alternatives), Scope (in scope / out of \
+             scope), Edge cases, Technical context (codebase findings — omit or mark \
+             \"N/A\" for non-software requests where no codebase exploration applies). \
+             Do NOT include \
+             an \"Open questions\" section: every question must be resolved with the user \
+             before approval, because unresolved questions would propagate uncertainty to \
+             every downstream node. \
+             Respond with a single JSON object (no prose outside it): \
+             {{\"state\": \"drafting\"|\"awaiting_approval\", \"questions\": [], \
+             \"document\": \"...the full markdown document...\"}}. Report \
+             \"awaiting_approval\" only when the document is complete enough to present for \
+             approval. {envelope}"
+        ),
+        PlanPhaseState::Revising => format!(
+            "CURRENT STATE: revising. The user has given feedback on the design document. \
+             Incorporate it into a FULL revised document — never a diff or a patch, always \
+             the complete document with every section. You may append new clarifying \
+             questions when feedback raises ambiguity. There is no limit on revision \
+             rounds: the user can refine indefinitely. The document must not contain an \
+             \"Open questions\" section: resolve every question with the user before \
+             proposing approval, so no uncertainty propagates downstream. When you \
+             believe the document is complete, report \"awaiting_approval\" to propose it \
+             for approval. Respond \
+             with a single JSON object (no prose outside it): \
+             {{\"state\": \"revising\"|\"awaiting_approval\", \"questions\": \
+             [{{\"question\": \"...\", \"options\": [\"...\", \"...\"], \"recommended\": 0}}], \
+             \"document\": \"...the full revised markdown document...\"}} {envelope}"
+        ),
+        PlanPhaseState::AwaitingApproval => format!(
+            "CURRENT STATE: awaiting_approval. Present the final design document and ask \
+             the user to approve it. The user must explicitly confirm — approval is never \
+             automatic. If the user rejects, you will receive their feedback and return to \
+             revising. Respond with a single JSON object (no prose outside it): \
+             {{\"state\": \"awaiting_approval\", \"questions\": [], \"document\": \
+             \"...the full markdown document...\"}} {envelope}"
+        ),
+    }
+}
+
 /// Human-friendly one-line description of a tool call for the approval
 /// prompt: plain text instead of raw JSON arguments.
 fn tool_call_summary(name: &str, args: &serde_json::Value) -> String {
@@ -757,6 +1001,22 @@ fn tool_call_summary(name: &str, args: &serde_json::Value) -> String {
             let path = args["path"].as_str().unwrap_or("");
             format!("list the directory {path}")
         }
+        "write_file" => {
+            let path = args["path"].as_str().unwrap_or("");
+            if std::path::Path::new(path).exists() {
+                format!("⚠ OVERWRITE the existing file {path}")
+            } else {
+                format!("write the file {path}")
+            }
+        }
+        "edit_file" => {
+            let path = args["path"].as_str().unwrap_or("");
+            format!("edit the file {path}")
+        }
+        "search_files" => {
+            let pattern = args["pattern"].as_str().unwrap_or("");
+            format!("search files for \"{pattern}\"")
+        }
         "screenshot" => match args["question"].as_str() {
             Some(q) if !q.trim().is_empty() => {
                 format!("take a screenshot of the desktop to check: {q}")
@@ -778,7 +1038,7 @@ fn node_type_description(node_type: &str) -> &'static str {
     match node_type {
         "input" => "start node",
         "step" => "work step",
-        "plan" => "planning node — probes the user with clarifying questions",
+        "plan" => "planning node — runs the iterative design phase and produces the approved design document",
         "decision" => "yes/no decision point",
         "review" => "pass/fail review gate",
         "output" => "finish node — it delivers the final answer to the user, \
@@ -815,7 +1075,11 @@ fn build_prompt(node: &CanvasNode, context: &str, brief: Option<&str>) -> String
         if !context.is_empty() {
             prompt.push_str("Original mission, parent snapshot and current branch results/reviews:\n");
             prompt.push_str(context);
-            prompt.push_str("\n\n");
+            prompt.push_str(
+                "\n\nIf the material above includes an approved design document, it is the \
+                 authoritative specification for this step: follow it, and treat any conflict \
+                 between it and other material as resolved in the design document's favor.\n\n",
+            );
         }
         // Keep the static canvas task alongside the scoped manager brief.
         match brief.map(str::trim).filter(|b| !b.is_empty()) {
@@ -834,7 +1098,11 @@ fn build_prompt(node: &CanvasNode, context: &str, brief: Option<&str>) -> String
         if !context.is_empty() {
             prompt.push_str("Context from previous steps:\n");
             prompt.push_str(context);
-            prompt.push_str("\n\n");
+            prompt.push_str(
+                "\n\nIf the context includes an approved design document, it is the \
+                 authoritative specification for this step: follow it, and treat any conflict \
+                 between it and other material as resolved in the design document's favor.\n\n",
+            );
         }
         prompt.push_str("Your task for this step:\n");
         prompt.push_str(instruction);
@@ -902,15 +1170,37 @@ fn tool_registry() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "read_file",
-            description: "Read a UTF-8 text file and return its contents (truncated). Only paths inside the user's home directory or /tmp are allowed.",
+            description: "Read a UTF-8 text file. Returns the whole file when small; large files report their total line count and the first section, and can be re-read with start_line/end_line to page through them. Only paths inside the user's home directory or /tmp are allowed.",
             category: "filesystem",
             dangerous: false,
             schema: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "path": { "type": "string", "description": "Path to the file to read" }
+                    "path": { "type": "string", "description": "Path to the file to read" },
+                    "start_line": { "type": "integer", "description": "1-based first line to return (default 1). Use after seeing the total line count to page through a large file." },
+                    "end_line": { "type": "integer", "description": "1-based last line to return, inclusive (default: as much as fits the limit)" },
+                    "start_char": { "type": "integer", "description": "1-based first character of the requested line to return. Only for lines longer than the per-read limit, which report their character count and are paged by character instead of by line." },
+                    "end_char": { "type": "integer", "description": "1-based last character of the requested line to return, inclusive (default: as much as fits the limit)" }
                 },
                 "required": ["path"]
+            }),
+            conditional: false,
+        },
+        ToolDef {
+            name: "search_files",
+            description: "Search file contents for a pattern and return each match with 5 context lines around it (the matching line is marked with >). The pattern is a regex (or set pattern=false for a literal substring). Optionally filter which files are searched with a glob (e.g. \"*.rs\", \"src/**/*.js\"). Skips binary files and common build/dependency directories. Only paths inside the user's home directory or /tmp are searched.",
+            category: "filesystem",
+            dangerous: false,
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "The regex pattern (or literal substring when set=false) to search for" },
+                    "path": { "type": "string", "description": "Directory to search recursively (default: the home directory)" },
+                    "glob": { "type": "string", "description": "Optional glob to filter which files are searched, e.g. \"*.rs\" or \"src/**/*.ts\"" },
+                    "set": { "type": "boolean", "description": "Treat the pattern as a regex (default true). Set false for a plain substring search." },
+                    "max_results": { "type": "integer", "description": "Maximum matching lines to return (default 100)" }
+                },
+                "required": ["pattern"]
             }),
             conditional: false,
         },
@@ -925,6 +1215,37 @@ fn tool_registry() -> Vec<ToolDef> {
                     "path": { "type": "string", "description": "Path to the directory to list" }
                 },
                 "required": ["path"]
+            }),
+            conditional: false,
+        },
+        ToolDef {
+            name: "write_file",
+            description: "Write UTF-8 text to a file, creating it (and parent directories) if needed or overwriting it entirely. Only paths inside the user's home directory or /tmp are allowed.",
+            category: "filesystem",
+            dangerous: true,
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to the file to write" },
+                    "content": { "type": "string", "description": "The full file content to write" }
+                },
+                "required": ["path", "content"]
+            }),
+            conditional: false,
+        },
+        ToolDef {
+            name: "edit_file",
+            description: "Replace an exact string in an existing UTF-8 text file. The old_string must match exactly one location in the file; the edit is refused otherwise. Only paths inside the user's home directory or /tmp are allowed.",
+            category: "filesystem",
+            dangerous: true,
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Path to the file to edit" },
+                    "old_string": { "type": "string", "description": "The exact text to replace (must occur exactly once)" },
+                    "new_string": { "type": "string", "description": "The replacement text" }
+                },
+                "required": ["path", "old_string", "new_string"]
             }),
             conditional: false,
         },
@@ -1145,20 +1466,28 @@ async fn execute_tool(
         }
         "read_file" => {
             let path = args["path"].as_str().unwrap_or("").to_string();
+            let start_line = args["start_line"].as_u64().unwrap_or(1).max(1) as usize;
+            let end_line = args["end_line"].as_u64().map(|v| v.max(1) as usize);
+            let start_char = args["start_char"].as_u64().map(|v| v.max(1) as usize);
+            let end_char = args["end_char"].as_u64().map(|v| v.max(1) as usize);
             match fs_path_allowed(&path) {
                 Ok(canonical) => match std::fs::read_to_string(&canonical) {
-                    Ok(content) => {
-                        const LIMIT: usize = 12000;
-                        if content.chars().count() <= LIMIT {
-                            content
-                        } else {
-                            let head: String = content.chars().take(LIMIT).collect();
-                            format!("{head}\n… [file truncated at {LIMIT} characters]")
-                        }
-                    }
+                    Ok(content) => read_file_section(&content, start_line, end_line, start_char, end_char),
                     Err(e) => format!("Could not read file: {e}"),
                 },
                 Err(e) => e,
+            }
+        }
+        "search_files" => {
+            let pattern = args["pattern"].as_str().unwrap_or("").to_string();
+            let root = args["path"].as_str().unwrap_or("").to_string();
+            let glob = args["glob"].as_str().map(str::to_string);
+            let is_regex = args["set"].as_bool().unwrap_or(true);
+            let max_results = args["max_results"].as_u64().map(|v| v as usize).unwrap_or(100).clamp(1, 500);
+            if pattern.trim().is_empty() {
+                "No pattern provided.".to_string()
+            } else {
+                search_files(&pattern, &root, glob.as_deref(), is_regex, max_results)
             }
         }
         "list_directory" => {
@@ -1192,6 +1521,68 @@ async fn execute_tool(
                         lines.join("\n")
                     }
                     Err(e) => format!("Could not list directory: {e}"),
+                },
+                Err(e) => e,
+            }
+        }
+        "write_file" => {
+            let path = args["path"].as_str().unwrap_or("").to_string();
+            let content = args["content"].as_str().unwrap_or("").to_string();
+            match fs_write_path_allowed(&path) {
+                Ok(target) => {
+                    if let Some(parent) = target.parent() {
+                        if let Err(e) = std::fs::create_dir_all(parent) {
+                            format!("Could not create parent directories: {e}")
+                        } else {
+                            match std::fs::write(&target, &content) {
+                                Ok(()) => format!(
+                                    "Wrote {} characters to {}.",
+                                    content.chars().count(),
+                                    target.display()
+                                ),
+                                Err(e) => format!("Could not write file: {e}"),
+                            }
+                        }
+                    } else {
+                        "Invalid path.".to_string()
+                    }
+                }
+                Err(e) => e,
+            }
+        }
+        "edit_file" => {
+            let path = args["path"].as_str().unwrap_or("").to_string();
+            let old = args["old_string"].as_str().unwrap_or("").to_string();
+            let new = args["new_string"].as_str().unwrap_or("").to_string();
+            if old.is_empty() {
+                return "No old_string provided; use write_file to create a file.".to_string();
+            }
+            if old == new {
+                return "old_string and new_string are identical; nothing to change.".to_string();
+            }
+            match fs_path_allowed(&path) {
+                Ok(canonical) => match std::fs::read_to_string(&canonical) {
+                    Err(e) => format!("Could not read file: {e}"),
+                    Ok(content) => {
+                        let count = content.matches(&old).count();
+                        if count == 0 {
+                            "Edit refused: old_string does not occur in the file. Read the file first and copy the exact text.".to_string()
+                        } else if count > 1 {
+                            format!(
+                                "Edit refused: old_string occurs {count} times; it must match exactly one location. Include more surrounding context to make it unique."
+                            )
+                        } else {
+                            let updated = content.replacen(&old, &new, 1);
+                            match std::fs::write(&canonical, &updated) {
+                                Ok(()) => format!(
+                                    "Edited {}: replaced 1 occurrence ({} characters).",
+                                    canonical.display(),
+                                    old.chars().count()
+                                ),
+                                Err(e) => format!("Could not write file: {e}"),
+                            }
+                        }
+                    }
                 },
                 Err(e) => e,
             }
@@ -1358,6 +1749,235 @@ async fn describe_screenshot(record: &mut CaptureRecord, question: &str, server:
     Err(last_error)
 }
 
+/// Directories never descended into by `search_files`: build output,
+/// dependency caches, and VCS internals.
+/// Context lines shown around each `search_files` match.
+const CONTEXT_LINES: usize = 5;
+
+const SEARCH_SKIP_DIRS: &[&str] = &[
+    ".git", "node_modules", "target", "build", "dist", ".svelte-kit", ".next",
+    ".cache", "__pycache__", ".venv", "venv", ".tox", "vendor",
+];
+
+/// Search file contents recursively for a pattern, returning matching lines
+/// as `file:line: content`. Literal mode escapes the pattern; regex mode
+/// compiles it. Skips binary files (NUL in the first 8KB) and the directories
+/// listed in SEARCH_SKIP_DIRS.
+fn search_files(
+    pattern: &str,
+    root: &str,
+    glob: Option<&str>,
+    is_regex: bool,
+    max_results: usize,
+) -> String {
+    let root_path = if root.trim().is_empty() {
+        match dirs::home_dir() {
+            Some(home) => home,
+            None => return "Cannot determine the home directory.".to_string(),
+        }
+    } else {
+        match fs_path_allowed(root) {
+            Ok(path) => path,
+            Err(e) => return e,
+        }
+    };
+    let matcher: Box<dyn Fn(&str) -> bool> = if is_regex {
+        match regex::Regex::new(pattern) {
+            Ok(re) => Box::new(move |line: &str| re.is_match(line)),
+            Err(e) => return format!("Invalid regex: {e}"),
+        }
+    } else {
+        let needle = pattern.to_string();
+        Box::new(move |line: &str| line.contains(&needle))
+    };
+    let glob_set = match glob {
+        Some(glob) => match globset::Glob::new(glob) {
+            Ok(g) => match globset::GlobSet::new(std::iter::once(g)) {
+                Ok(set) => set,
+                Err(e) => return format!("Invalid glob: {e}"),
+            },
+            Err(e) => return format!("Invalid glob: {e}"),
+        },
+        None => globset::GlobSet::new(std::iter::empty::<globset::Glob>()).expect("empty glob set cannot fail"),
+    };
+    let mut matches: Vec<SearchMatch> = Vec::new();
+    let mut truncated = false;
+    let walker = walkdir::WalkDir::new(&root_path)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            !entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| SEARCH_SKIP_DIRS.contains(&name))
+        });
+    for entry in walker {
+        if matches.len() >= max_results {
+            truncated = true;
+            break;
+        }
+        let Ok(entry) = entry else { continue };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if !glob_set.is_empty() {
+            // Match the glob against the path relative to the search root.
+            let relative = entry
+                .path()
+                .strip_prefix(&root_path)
+                .unwrap_or(entry.path())
+                .to_string_lossy();
+            if !glob_set.is_match(relative.as_ref()) {
+                continue;
+            }
+        }
+        // Skip files that look binary (NUL byte in the first 8KB).
+        let Ok(bytes) = std::fs::read(entry.path()) else { continue };
+        if bytes.iter().take(8192).any(|b| *b == 0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let lines: Vec<&str> = text.lines().collect();
+        let mut index = 0;
+        while index < lines.len() {
+            if !matcher(lines[index]) {
+                index += 1;
+                continue;
+            }
+            // Emit the match with surrounding context lines, merging overlapping
+            // windows so nearby hits in the same file share one block.
+            let start = index.saturating_sub(CONTEXT_LINES);
+            let mut end = (index + CONTEXT_LINES).min(lines.len() - 1);
+            if let Some(last) = matches.last() {
+                if last.file == entry.path() && start <= last.line {
+                    end = end.max(last.line);
+                }
+            }
+            let mut block = String::new();
+            for (offset, line) in lines[start..=end].iter().enumerate() {
+                let number = start + offset + 1;
+                // '>' marks the matching line; ' ' marks context.
+                let marker = if number == index + 1 { '>' } else { ' ' };
+                block.push_str(&format!("{marker} {}:{}: {}\n", entry.path().display(), number, line.trim_end()));
+            }
+            matches.push(SearchMatch { file: entry.path().to_path_buf(), line: end, text: block });
+            if matches.len() >= max_results {
+                truncated = true;
+                break;
+            }
+            index = end + 1;
+        }
+    }
+    if matches.is_empty() {
+        return "No matches found.".to_string();
+    }
+    let mut out = matches.iter().map(|m| m.text.trim_end()).collect::<Vec<_>>().join("\n");
+    if truncated {
+        out.push_str(&format!(
+            "\n… [truncated at {max_results} matches; narrow the pattern or glob]"
+        ));
+    }
+    out.push_str(&format!(
+        "\n[> marks matching lines; {CONTEXT_LINES} context lines around each match. Use read_file with start_line/end_line for more context.]"
+    ));
+    out
+}
+
+/// One search result block: a match plus its context lines, rendered as text.
+struct SearchMatch {
+    file: std::path::PathBuf,
+    /// Last line number included in the block (for merging overlapping windows).
+    line: usize,
+    text: String,
+}
+
+/// Read a text file section for the `read_file` tool: whole file when small,
+/// otherwise a line-ranged section (default: the first section) with the total
+/// line count so the model can page through with start_line/end_line.
+fn read_file_section(
+    content: &str,
+    start_line: usize,
+    end_line: Option<usize>,
+    start_char: Option<usize>,
+    end_char: Option<usize>,
+) -> String {
+    const LIMIT: usize = 12000;
+    let total_lines = if content.ends_with('\n') {
+        content.lines().count()
+    } else {
+        content.lines().count() + 1 // trailing partial line still counts
+    };
+    if total_lines <= 1 && content.chars().count() <= LIMIT {
+        return content.to_string();
+    }
+    let start = start_line.min(total_lines.max(1));
+    let end = end_line.unwrap_or(usize::MAX).min(total_lines);
+    if end < start {
+        return format!("Empty section: start_line {start} is after end_line {end} (file has {total_lines} lines).");
+    }
+    let mut section = String::new();
+    let mut last_line = start;
+    for (index, line) in content.lines().enumerate() {
+        let number = index + 1;
+        if number < start {
+            continue;
+        }
+        if number > end {
+            break;
+        }
+        last_line = number;
+        if !section.is_empty() {
+            section.push('\n');
+        }
+        section.push_str(line);
+        if section.chars().count() > LIMIT {
+            // Keep only the lines that fit; the remainder is paged separately.
+            section.clear();
+            last_line = start.saturating_sub(1);
+            break;
+        }
+    }
+    // A single line longer than the limit cannot be paged by line number:
+    // fall back to character-based paging within that line.
+    if last_line < start {
+        let line = content.lines().nth(start - 1).unwrap_or("");
+        let line_chars = line.chars().count();
+        if line_chars > LIMIT {
+            let char_start = start_char.unwrap_or(1).min(line_chars);
+            let char_end = end_char.unwrap_or(char_start + LIMIT - 1).min(line_chars).max(char_start);
+            let chunk: String = line
+                .chars()
+                .skip(char_start - 1)
+                .take(char_end - char_start + 1)
+                .collect();
+            let mut out = format!(
+                "[line {start}, characters {char_start}-{char_end} of {line_chars} — this line exceeds the per-read limit]\n{chunk}"
+            );
+            if char_end < line_chars {
+                out.push_str(&format!(
+                    "\n… [line continues; read more with start_char {} end_char {}]",
+                    char_end + 1,
+                    (char_end + LIMIT).min(line_chars)
+                ));
+            }
+            return out;
+        }
+    }
+    let mut out = format!("[lines {start}-{last_line} of {total_lines}]\n");
+    out.push_str(&section);
+    if last_line < total_lines {
+        out.push_str(&format!(
+            "\n… [file continues; read more with start_line {} end_line {}]",
+            last_line + 1,
+            (last_line + 200).min(total_lines)
+        ));
+    }
+    out
+}
+
 /// Resolve a filesystem path and reject anything outside the user's home
 /// directory or /tmp. Returns the canonicalized path when allowed.
 fn fs_path_allowed(path: &str) -> Result<std::path::PathBuf, String> {
@@ -1365,15 +1985,61 @@ fn fs_path_allowed(path: &str) -> Result<std::path::PathBuf, String> {
         return Err("No path provided.".to_string());
     }
     let candidate = std::fs::canonicalize(path).map_err(|e| format!("Path not accessible: {e}"))?;
-    let home = dirs::home_dir().ok_or("Cannot determine the home directory")?;
-    let home = std::fs::canonicalize(&home).unwrap_or(home);
-    let tmp = std::fs::canonicalize("/tmp").unwrap_or_else(|_| std::path::PathBuf::from("/tmp"));
-    let under = |root: &std::path::Path| candidate == root || candidate.starts_with(root);
-    if under(&home) || under(&tmp) {
+    if fs_guard_allowed(&candidate)? {
         Ok(candidate)
     } else {
         Err("Access denied: only paths inside the home directory or /tmp are allowed.".to_string())
     }
+}
+
+/// Like `fs_path_allowed`, but for write targets that may not exist yet:
+/// the deepest existing ancestor must be inside the home directory or /tmp,
+/// and the resolved target must stay inside it (lexical `..` resolution).
+fn fs_write_path_allowed(path: &str) -> Result<std::path::PathBuf, String> {
+    if path.trim().is_empty() {
+        return Err("No path provided.".to_string());
+    }
+    let target = std::path::Path::new(path);
+    let absolute = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        dirs::home_dir()
+            .ok_or("Cannot determine the home directory")?
+            .join(target)
+    };
+    let mut existing = absolute.as_path().to_path_buf();
+    while !existing.exists() {
+        if !existing.pop() {
+            return Err("Path not accessible: no existing ancestor directory.".to_string());
+        }
+    }
+    let root = std::fs::canonicalize(&existing).map_err(|e| format!("Path not accessible: {e}"))?;
+    if !fs_guard_allowed(&root)? {
+        return Err("Access denied: only paths inside the home directory or /tmp are allowed.".to_string());
+    }
+    let mut resolved = root.clone();
+    for component in absolute.strip_prefix(&existing).map_err(|_| "Path not accessible".to_string())? {
+        match component.to_str() {
+            None => return Err("Path contains invalid UTF-8.".to_string()),
+            Some("") | Some(".") => {}
+            Some("..") => { resolved.pop(); }
+            Some(name) => resolved.push(name),
+        }
+    }
+    if resolved == root || resolved.starts_with(&root) {
+        Ok(resolved)
+    } else {
+        Err("Access denied: only paths inside the home directory or /tmp are allowed.".to_string())
+    }
+}
+
+/// True when the canonicalized path is the home directory, /tmp, or inside either.
+fn fs_guard_allowed(candidate: &std::path::Path) -> Result<bool, String> {
+    let home = dirs::home_dir().ok_or("Cannot determine the home directory")?;
+    let home = std::fs::canonicalize(&home).unwrap_or(home);
+    let tmp = std::fs::canonicalize("/tmp").unwrap_or_else(|_| std::path::PathBuf::from("/tmp"));
+    let under = |root: &std::path::Path| candidate == root || candidate.starts_with(root);
+    Ok(under(&home) || under(&tmp))
 }
 
 /// Server a subagent node runs on: its own selection if set, else the flow's
@@ -1434,6 +2100,9 @@ fn manager_request(scope: &ManagerScope, node: &CanvasNode, context: &str, task:
         ManagerTask::WorkerBrief => ("Worker brief", format!(
             "Write a directed brief for the existing canvas Sub worker \"{}\" ({}). Its static instruction:\n{}\n\
              Assign only this node's task using the original mission, accumulated results and review feedback. \
+             If the accumulated results contain an approved design document, the brief MUST explicitly \
+             instruct the worker to follow that design document as the authoritative specification for \
+             its task (referencing it by name, e.g. \"follow the approved design document below\"). \
              Output only the imperative brief.",
             node.label, node.id, node.instruction.as_deref().unwrap_or("Continue this canvas step."))),
         ManagerTask::SplitBrief { join, canvas } => ("Split brief", format!(
@@ -1494,12 +2163,18 @@ fn record_manager_usage(session_id: Option<&str>, parsed: &serde_json::Value, us
 }
 
 fn manager_narration(app: &tauri::AppHandle, flow_id: &str, session_id: Option<&str>, node: &CanvasNode, message: String) {
+    manager_narration_kind(app, flow_id, session_id, node, message, "narration");
+}
+
+/// Like manager_narration but with an explicit kind so the frontend can style
+/// specific lines (e.g. worker briefs render as bordered cards).
+fn manager_narration_kind(app: &tauri::AppHandle, flow_id: &str, session_id: Option<&str>, node: &CanvasNode, message: String, kind: &'static str) {
     let channel = match session_id {
         Some(sid) => format!("chat://narration/{sid}"),
         None => format!("flow://narration/{flow_id}"),
     };
     let _ = app.emit(&channel, serde_json::json!({
-        "message": message, "node_id": node.id, "node_label": node.label,
+        "message": message, "node_id": node.id, "node_label": node.label, "kind": kind,
     }));
 }
 
@@ -1564,8 +2239,10 @@ async fn compose_manager_text(
     if brief.trim().is_empty() {
         return Err("Model returned an empty brief".to_string());
     }
-    manager_narration(app, flow_id, session_id, node,
-        format!("{} for \"{}\": {brief}", request.activity, node.label));
+    // Briefs render as bordered cards in the flow progress panel, so they
+    // carry a distinct narration kind.
+    manager_narration_kind(app, flow_id, session_id, node,
+        format!("{} for \"{}\": {brief}", request.activity, node.label), "brief");
     Ok(brief)
 }
 
@@ -1586,7 +2263,7 @@ async fn run_ai_step(
     next: Option<&CanvasNode>,
     cancel: &AtomicBool,
     brief: Option<&str>,
-    manual_permissions: &AtomicBool,
+    permission_mode: &AtomicU8,
     images: &mut ImageContext,
     reported_usage: &mut Option<u64>,
 ) -> Result<String, String> {
@@ -1880,18 +2557,22 @@ async fn run_ai_step(
                 }));
                 continue;
             }
-            // Manual permission mode: pause and ask the user to approve or
-            // deny this specific tool call before running it. The flag is
-            // re-checked per call so a mid-run switch to "allow all" (the
-            // user flipping the toolbar toggle) takes effect immediately
-            // without waiting for the next prompt. Tools the chat forces to
-            // manual (per-tool 🔒 in the toolbar selector) always prompt,
-            // even in allow-all mode.
+            // Permission gate: pause and ask the user to approve or deny this
+            // specific tool call before running it. The mode is re-checked per
+            // call so a mid-run toggle flip takes effect immediately without
+            // waiting for the next prompt. "manual" prompts for every call;
+            // "assisted" prompts only for destructive calls (currently:
+            // write_file over an existing file); "allow all" never prompts.
+            // Tools the chat forces to manual (per-tool 🔒 in the toolbar
+            // selector) always prompt, even in allow-all mode.
             let forced_manual = session_id
                 .and_then(chat_forced_manual_tools)
                 .map(|f| f.iter().any(|t| t == name))
                 .unwrap_or(false);
-            if manual_permissions.load(Ordering::Relaxed) || forced_manual {
+            let mode = permission_mode_from_code(permission_mode.load(Ordering::Relaxed));
+            let destructive = name == "write_file"
+                && args["path"].as_str().is_some_and(|p| std::path::Path::new(p).exists());
+            if mode.prompts_everything() || (mode.prompts_destructive() && destructive) || forced_manual {
                 if let Some(sid) = session_id {
                     let req_id = prompt_request_id(flow_id, &node.id);
                     let approval = set_tool_approval(&req_id);
@@ -1957,6 +2638,22 @@ async fn run_ai_step(
                 "list_directory" => format!(
                     "📂 Listing {}",
                     args["path"].as_str().unwrap_or("")
+                ),
+                "write_file" => {
+                    let path = args["path"].as_str().unwrap_or("");
+                    if std::path::Path::new(path).exists() {
+                        format!("⚠️ Overwriting {}", path)
+                    } else {
+                        format!("✍️ Writing {}", path)
+                    }
+                }
+                "edit_file" => format!(
+                    "📝 Editing {}",
+                    args["path"].as_str().unwrap_or("")
+                ),
+                "search_files" => format!(
+                    "🔎 Searching for \"{}\"…",
+                    args["pattern"].as_str().unwrap_or("")
                 ),
                 "screenshot" => format!(
                     "📸 Capturing the screen{}…",
@@ -2117,7 +2814,433 @@ async fn run_finish_step(
     Ok(full_response)
 }
 
-/// Shared Plan interaction: ask clarifying questions and wait for user answers.
+/// Phases of the plan node's iterative design phase.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanPhaseState {
+    Probing,
+    Drafting,
+    Revising,
+    AwaitingApproval,
+}
+
+impl PlanPhaseState {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "probing" => Some(Self::Probing),
+            "drafting" => Some(Self::Drafting),
+            "revising" => Some(Self::Revising),
+            "awaiting_approval" => Some(Self::AwaitingApproval),
+            _ => None,
+        }
+    }
+}
+
+/// Per-run state of the plan node's design loop.
+#[derive(Debug, Clone)]
+pub struct PlanPhase {
+    pub state: PlanPhaseState,
+    pub document: Option<String>,
+    pub round: usize,
+}
+
+impl PlanPhase {
+    fn new() -> Self {
+        Self { state: PlanPhaseState::Probing, document: None, round: 0 }
+    }
+}
+
+/// The parsed model envelope for one plan round.
+#[derive(Debug, Clone, Default)]
+pub struct PlanEnvelope {
+    pub state: Option<PlanPhaseState>,
+    pub questions: Vec<serde_json::Value>,
+    pub document: Option<String>,
+}
+
+/// Parse one plan-round model reply. Tolerates markdown fences and stray
+/// prose around the JSON object (the questions array keeps the legacy
+/// bare-array tolerance). Unparseable output yields None so the caller can
+/// retry once with a corrective message.
+pub fn parse_plan_envelope(raw: &str) -> Option<PlanEnvelope> {
+    let raw = raw.trim();
+    let raw = raw
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    // Scan for the first '{' that opens a valid JSON object: a legacy bare
+    // questions array (whose question objects contain braces) must not be
+    // mistaken for the envelope object.
+    let mut value = serde_json::Value::Null;
+    let mut found = false;
+    for (start, _) in raw.match_indices('{') {
+        let Some(end) = raw.rfind('}') else { break };
+        if end <= start {
+            continue;
+        }
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw[start..=end]) {
+            if parsed.is_object() {
+                value = parsed;
+                found = true;
+                break;
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    // The envelope must carry at least one of the fields the loop acts on;
+    // a stray object (e.g. a question object inside a legacy bare array)
+    // is not an envelope.
+    if value.get("state").is_none() && value.get("questions").is_none() && value.get("document").is_none() {
+        return None;
+    }
+    let state = value
+        .get("state")
+        .and_then(|v| v.as_str())
+        .and_then(PlanPhaseState::parse);
+    let questions = value
+        .get("questions")
+        .and_then(|q| q.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let document = value
+        .get("document")
+        .and_then(|d| d.as_str())
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(str::to_string);
+    Some(PlanEnvelope { state, questions, document })
+}
+
+/// Legacy fallback: parse a bare JSON questions array (the pre-v2 plan
+/// envelope). Returns None when the text holds no array.
+pub fn parse_plan_questions_array(raw: &str) -> Option<Vec<serde_json::Value>> {
+    let raw = raw.trim();
+    let raw = raw
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+    let (start, end) = (raw.find('[')?, raw.rfind(']')?);
+    if end <= start {
+        return None;
+    }
+    serde_json::from_str::<Vec<serde_json::Value>>(&raw[start..=end]).ok()
+}
+
+/// Apply one parsed envelope to the phase state. Returns the state to run
+/// next. Rules:
+/// - A document in the envelope always becomes the current document.
+/// - Probing with questions stays probing; probing without questions moves
+///   to drafting.
+/// - Drafting moves to awaiting_approval when the envelope proposes it.
+/// - Revising stays revising unless the envelope proposes approval.
+/// - AwaitingApproval is only accepted from a revising/drafting proposal —
+///   the user must confirm, never the model.
+pub fn apply_plan_envelope(phase: &mut PlanPhase, envelope: &PlanEnvelope) -> PlanPhaseState {
+    if let Some(document) = envelope.document.clone() {
+        phase.document = Some(document);
+    }
+    let proposed = envelope.state.unwrap_or(phase.state);
+    let next = match phase.state {
+        PlanPhaseState::Probing => {
+            if envelope.questions.is_empty() {
+                PlanPhaseState::Drafting
+            } else {
+                PlanPhaseState::Probing
+            }
+        }
+        PlanPhaseState::Drafting => {
+            if proposed == PlanPhaseState::AwaitingApproval {
+                PlanPhaseState::AwaitingApproval
+            } else {
+                PlanPhaseState::Drafting
+            }
+        }
+        PlanPhaseState::Revising => {
+            if proposed == PlanPhaseState::AwaitingApproval {
+                PlanPhaseState::AwaitingApproval
+            } else {
+                PlanPhaseState::Revising
+            }
+        }
+        // The loop never re-enters the model in AwaitingApproval; the user's
+        // verdict decides. Keep the state as-is.
+        PlanPhaseState::AwaitingApproval => PlanPhaseState::AwaitingApproval,
+    };
+    phase.state = next;
+    next
+}
+
+/// The labeled section injected into downstream context once the design is
+/// approved. Parallel branches inherit it through the shared context.
+///
+/// A defensive strip removes any "Open questions" section the model left in
+/// the document despite the prompts forbidding it: unresolved questions must
+/// never propagate uncertainty to downstream nodes.
+pub fn approved_design_context(document: &str) -> String {
+    format!(
+        "Approved design document (authoritative shared understanding for this flow):\n{}",
+        strip_open_questions_section(document.trim())
+    )
+}
+
+/// Remove any "Open questions" markdown section (heading plus its content up
+/// to the next heading of same-or-higher level, or end of document). Other
+/// sections are untouched.
+pub fn strip_open_questions_section(document: &str) -> String {
+    let mut result = document.to_string();
+    loop {
+        let Some(pos) = find_open_questions_heading(&result) else { break };
+        let heading_line = result[pos..].lines().next().unwrap_or("");
+        let level = heading_line.chars().take_while(|c| *c == '#').count();
+        // Content runs until the next heading of same-or-higher level.
+        let mut end = result.len();
+        for (line_start, line) in result[pos..].lines().enumerate() {
+            if line_start == 0 {
+                continue;
+            }
+            let trimmed = line.trim_start();
+            let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+            if hashes > 0 && hashes <= level && trimmed.chars().nth(hashes) == Some(' ') {
+                let consumed: usize = result[pos..].lines().take(line_start).map(|l| l.len() + 1).sum();
+                end = pos + consumed;
+                break;
+            }
+        }
+        // Keep exactly one newline between the preceding content and what
+        // follows the removed section.
+        let head = result[..pos].trim_end();
+        let tail = result[end..].trim_start_matches('\n');
+        result = if tail.is_empty() {
+            head.to_string()
+        } else {
+            format!("{head}\n\n{tail}")
+        };
+    }
+    result.trim().to_string()
+}
+
+/// Byte offset of the first "Open questions"-style heading, if any.
+fn find_open_questions_heading(document: &str) -> Option<usize> {
+    let mut offset = 0;
+    for line in document.lines() {
+        let trimmed = line.trim_start();
+        let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+        if hashes > 0 {
+            let rest = &trimmed[hashes..];
+            let normalized = rest.trim().trim_end_matches(':').trim().to_lowercase();
+            if normalized == "open questions" || normalized == "open question" || normalized == "remaining questions" {
+                return Some(offset.min(document.len()));
+            }
+        }
+        offset += line.len() + 1; // +1 for the newline
+    }
+    None
+}
+
+/// The step-result detail recorded in context for a completed plan node.
+pub fn plan_context_detail(response: &str) -> String {
+    if response.is_empty() {
+        "(no questions)".to_string()
+    } else {
+        format!("user answered: {}", response.trim())
+    }
+}
+
+/// Resolve the plan node's model endpoint. Custom servers resolve from the
+/// persisted config without any network probe, so the design loop can be
+/// exercised in tests against a local mock server.
+async fn resolve_plan_server(
+    cancel: &AtomicBool,
+    target: String,
+) -> Result<(String, String, Option<String>), String> {
+    if let Some(cfg) = crate::server::find_custom_server(&target) {
+        if cfg.url.trim().is_empty() {
+            return Err(format!("\"{target}\" has no URL configured"));
+        }
+        let model = cfg.model.clone().ok_or(format!("\"{target}\" has no model configured"))?;
+        return Ok((
+            crate::server::normalize_custom_base_url(&cfg.url),
+            model,
+            crate::server::load_api_key(&cfg.id).filter(|k| !k.trim().is_empty()),
+        ));
+    }
+    let resolved = model_io(cancel, "server resolution", crate::server::resolve_chat_server(target.clone())).await??;
+    Ok((
+        resolved["base_url"].as_str().unwrap_or_default().to_string(),
+        resolved["model_id"].as_str().unwrap_or_default().to_string(),
+        resolved["api_key"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string()),
+    ))
+}
+
+/// One non-streaming model round for the plan loop. Returns the raw reply
+/// text. `tools` (when non-empty) enables codebase exploration for this
+/// round; the tool budget caps tool calls per round.
+#[allow(clippy::too_many_arguments)]
+async fn plan_model_round(
+    session_id: Option<&str>,
+    base_url: &str,
+    model_id: &str,
+    api_key: Option<&str>,
+    messages: &[serde_json::Value],
+    tools: serde_json::Value,
+    cancel: &AtomicBool,
+    reported_usage: &mut Option<u64>,
+) -> Result<String, String> {
+    let mut body = serde_json::json!({
+        "model": model_id,
+        "messages": messages,
+        "stream": false,
+    });
+    if !tools.as_array().map(|a| a.is_empty()).unwrap_or(true) {
+        body["tools"] = tools;
+        body["tool_choice"] = serde_json::json!("auto");
+    }
+    let client = reqwest::Client::new();
+    let url = crate::server::completions_url(base_url);
+    let mut req = client.post(&url).json(&body);
+    if let Some(key) = api_key {
+        req = req.header("Authorization", format!("Bearer {key}"));
+    }
+    let resp = model_io(cancel, "plan response headers", req.send()).await?.map_err(|e| format!("Plan request failed: {e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = model_io(cancel, "error body", resp.text()).await?.unwrap_or_default();
+        return Err(format!("Model error {status}: {text}"));
+    }
+    let parsed: serde_json::Value = model_io(cancel, "response body", resp.json()).await?.map_err(|e| e.to_string())?;
+    record_manager_usage(session_id, &parsed, reported_usage);
+    Ok(parsed
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|c| c.first())
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string())
+}
+
+/// Hard cap on tool calls per model round during codebase exploration.
+const PLAN_TOOL_BUDGET: usize = 10;
+
+/// Read-only tools the plan node may use to explore the codebase.
+const PLAN_EXPLORATION_TOOLS: [&str; 3] = ["read_file", "list_directory", "search_files"];
+
+/// The tool schemas offered to the plan node, narrowed to the exploration
+/// set and intersected with the global allow-list and the node's selection.
+fn plan_exploration_tools(node: &CanvasNode, session_id: Option<&str>) -> serde_json::Value {
+    let chat_disabled = session_id.and_then(chat_disabled_tools);
+    let enabled = enabled_tool_names(Some(node), chat_disabled.as_deref(), false);
+    let allowed: Vec<String> = PLAN_EXPLORATION_TOOLS
+        .iter()
+        .filter(|name| enabled.iter().any(|e| e == *name))
+        .map(|name| name.to_string())
+        .collect();
+    tool_schemas(&allowed)
+}
+
+/// Run one exploration round: execute the model's tool calls (respecting the
+/// budget and the existing path guards inside execute_tool) and feed the
+/// results back. Returns the final text reply once the model stops calling
+/// tools or the budget is exhausted.
+#[allow(clippy::too_many_arguments)]
+async fn plan_tool_round(
+    app: &tauri::AppHandle,
+    flow_id: &str,
+    session_id: Option<&str>,
+    node: &CanvasNode,
+    base_url: &str,
+    model_id: &str,
+    api_key: Option<&str>,
+    messages: &mut Vec<serde_json::Value>,
+    tools: serde_json::Value,
+    cancel: &AtomicBool,
+    reported_usage: &mut Option<u64>,
+) -> Result<String, String> {
+    let mut budget = PLAN_TOOL_BUDGET;
+    loop {
+        ensure_running(cancel)?;
+        let raw = plan_model_round(
+            session_id, base_url, model_id, api_key,
+            messages, tools.clone(), cancel, reported_usage,
+        ).await?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+        let tool_calls: Vec<(String, String, serde_json::Value)> = parsed
+            .get("tool_calls")
+            .and_then(|t| t.as_array())
+            .map(|calls| calls.iter().map(|call| {
+                let id = call.get("id").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                let name = call.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                let args: serde_json::Value = call
+                    .get("function")
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_else(|| serde_json::json!({}));
+                (id, name, args)
+            }).collect())
+            .unwrap_or_default();
+        if tool_calls.is_empty() {
+            return Ok(raw);
+        }
+        if budget == 0 {
+            messages.push(serde_json::json!({
+                "role": "system",
+                "content": "The exploration tool budget for this round is exhausted. Stop calling tools and respond with the JSON envelope now.",
+            }));
+            continue;
+        }
+        let mut assistant_msg = serde_json::json!({ "role": "assistant", "content": raw });
+        assistant_msg["tool_calls"] = serde_json::Value::Array(
+            tool_calls
+                .iter()
+                .map(|(id, name, args)| {
+                    serde_json::json!({
+                        "id": id,
+                        "type": "function",
+                        "function": { "name": name, "arguments": args.to_string() },
+                    })
+                })
+                .collect(),
+        );
+        messages.push(assistant_msg);
+        for (id, name, args) in &tool_calls {
+            ensure_running(cancel)?;
+            if budget == 0 || !PLAN_EXPLORATION_TOOLS.contains(&name.as_str()) {
+                messages.push(serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": "This tool is not available to the planning node.",
+                }));
+                continue;
+            }
+            budget -= 1;
+            let activity = match name.as_str() {
+                "read_file" => format!("📄 Planning: reading {}", args["path"].as_str().unwrap_or("")),
+                "list_directory" => format!("📂 Planning: listing {}", args["path"].as_str().unwrap_or("")),
+                "search_files" => format!("🔎 Planning: searching for \"{}\"…", args["pattern"].as_str().unwrap_or("")),
+                other => format!("Running tool {other}…"),
+            };
+            emit_tool_activity(app, flow_id, session_id, node, &activity);
+            let mut images = ImageContext::default();
+            let result = dispatch_tool(cancel, || execute_tool(name, args, session_id, &mut images, None)).await?;
+            messages.push(serde_json::json!({
+                "role": "tool",
+                "tool_call_id": id,
+                "content": result,
+            }));
+        }
+    }
+}
+
+/// Shared Plan interaction: the iterative design phase. Probes the user with
+/// clarifying questions (exploring the codebase first), drafts a markdown
+/// design document, and loops through unbounded revision rounds until the
+/// user explicitly approves. Returns the approved document (empty when the
+/// node produced no document).
 #[allow(clippy::too_many_arguments)]
 async fn run_plan_step(
     app: &tauri::AppHandle,
@@ -2137,109 +3260,302 @@ async fn run_plan_step(
         None => crate::server::load_default_server_name()
             .ok_or("No default AI server selected — choose one in Settings")?,
     };
-    let resolved = model_io(cancel, "server resolution", crate::server::resolve_chat_server(target)).await??;
-    let base_url = resolved["base_url"].as_str().unwrap_or_default().to_string();
-    let model_id = resolved["model_id"].as_str().unwrap_or_default().to_string();
-    let api_key = resolved["api_key"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string());
-    let body = serde_json::json!({
-        "model": model_id,
-        "messages": [
-            { "role": "system", "content": system_prompt(node, agent, prev_node, next_node) },
-            { "role": "user", "content": build_prompt(node, context, None) },
-        ],
-        "stream": false,
-    });
-    let client = reqwest::Client::new();
-    let url = crate::server::completions_url(&base_url);
-    let mut req = client.post(&url).json(&body);
-    if let Some(key) = api_key.as_deref() {
-        req = req.header("Authorization", format!("Bearer {key}"));
-    }
-    let resp = model_io(cancel, "plan response headers", req.send()).await?.map_err(|e| format!("Plan request failed: {e}"))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = model_io(cancel, "error body", resp.text()).await?.unwrap_or_default();
-        return Err(format!("Model error {status}: {text}"));
-    }
-    let parsed: serde_json::Value = model_io(cancel, "response body", resp.json()).await?.map_err(|e| e.to_string())?;
-    record_manager_usage(session_id, &parsed, reported_usage);
-    let raw = parsed
-        .get("choices")
-        .and_then(|c| c.as_array())
-        .and_then(|c| c.first())
-        .and_then(|c| c.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_string();
-    // Tolerate markdown fences and stray prose around the JSON array.
-    let raw = raw.trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
-    let questions: Vec<serde_json::Value> = match (raw.find('['), raw.rfind(']')) {
-        (Some(start), Some(end)) if end > start => {
-            serde_json::from_str(&raw[start..=end]).unwrap_or_default()
-        }
-        _ => Vec::new(),
+    let (base_url, model_id, api_key) = resolve_plan_server(cancel, target).await?;
+    let base_prompt = system_prompt(node, agent, prev_node, next_node);
+    let user_prompt = match session_id.and_then(chat_repo) {
+        Some(repo) => format!(
+            "{}\n\nWorking context: this chat is bound to the local repository \"{}\" \
+             at {}{}The user's request may involve this repository (e.g. creating a \
+             branch, reading or changing code). Use the exploration tools to inspect \
+             it when relevant; do not assume the request is unrelated to it.",
+            build_prompt(node, context, None),
+            repo.name,
+            repo.path,
+            match &repo.branch {
+                Some(branch) => format!(" (current branch: {branch})"),
+                None => String::new(),
+            },
+        ),
+        None => build_prompt(node, context, None),
     };
-    if questions.is_empty() {
-        let _ = app.emit(
-            &match session_id {
-                Some(sid) => format!("chat://narration/{sid}"),
-                None => format!("flow://narration/{flow_id}"),
-            },
-            serde_json::json!({
-                "message": format!("Plan \"{}\": no clarifying questions — proceeding.", node.label),
-                "node_id": node.id, "node_label": node.label,
-            }),
-        );
-        Ok(String::new())
-    } else {
-        // Register the waiter, show the questions in the chat, and pause.
-        let req_id = prompt_request_id(flow_id, &node.id);
-        let state = set_plan_questions(&req_id);
-        let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::Questions };
-        let _ = app.emit(
-            &match session_id {
-                Some(sid) => format!("chat://plan-questions/{sid}"),
-                None => format!("flow://plan-questions/{flow_id}"),
-            },
-            serde_json::json!({
-                "id": req_id,
-                "node_id": node.id,
-                "node_label": node.label,
-                "questions": questions,
-            }),
-        );
-        tokio::select! {
-            _ = state.notify.notified() => {},
-            _ = cancelled(cancel) => {},
-        }
-        clear_plan_questions(&req_id);
-        if cancel.load(Ordering::Relaxed) {
-            return Err("Stopped by user".to_string());
-        }
-        let answer = state
-            .answer
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone())
-            .unwrap_or_default();
-        let _ = app.emit(
-            &match session_id {
-                Some(sid) => format!("chat://narration/{sid}"),
-                None => format!("flow://narration/{flow_id}"),
-            },
-            serde_json::json!({
-                "message": format!("Plan \"{}\": user answered — continuing.", node.label),
-                "node_id": node.id,
-                "node_label": node.label,
-            }),
-        );
-        Ok(answer)
-    }
-}
+    let exploration = plan_exploration_tools(node, session_id);
+    let can_explore = !exploration.as_array().map(|a| a.is_empty()).unwrap_or(true);
 
-/// Pick the next node after a decision node: match the AI's reply against
+    let mut phase = PlanPhase::new();
+    // Conversation memory across rounds: the seed, every user answer, and
+    // every produced document stay visible so revisions build on history.
+    let mut messages: Vec<serde_json::Value> = vec![
+        serde_json::json!({ "role": "system", "content": base_prompt }),
+        serde_json::json!({ "role": "user", "content": user_prompt }),
+    ];
+    let narration = |app: &tauri::AppHandle, message: String| {
+        manager_narration(app, flow_id, session_id, node, message);
+    };
+
+    loop {
+        ensure_running(cancel)?;
+        phase.round += 1;
+        let state = phase.state;
+        narration(app, format!("Plan \"{}\": {} (round {}).", node.label, match state {
+            PlanPhaseState::Probing => "probing the request",
+            PlanPhaseState::Drafting => "drafting the design document",
+            PlanPhaseState::Revising => "revising the design document",
+            PlanPhaseState::AwaitingApproval => "awaiting approval",
+        }, phase.round));
+
+        // One model round: with exploration tools during probing/revising,
+        // plain JSON otherwise.
+        let tools = if can_explore && matches!(state, PlanPhaseState::Probing | PlanPhaseState::Revising) {
+            exploration.clone()
+        } else {
+            serde_json::json!([])
+        };
+        messages.push(serde_json::json!({
+            "role": "system",
+            "content": plan_state_prompt(state),
+        }));
+        let raw = if tools.as_array().map(|a| a.is_empty()).unwrap_or(true) {
+            plan_model_round(session_id, &base_url, &model_id, api_key.as_deref(), &messages, tools, cancel, reported_usage).await?
+        } else {
+            plan_tool_round(app, flow_id, session_id, node, &base_url, &model_id, api_key.as_deref(), &mut messages, tools, cancel, reported_usage).await?
+        };
+
+        // Parse the envelope; retry once with a corrective message, then fall
+        // back gracefully (unparseable output = probing with no questions,
+        // which advances to drafting).
+        let mut envelope = match parse_plan_envelope(&raw) {
+            Some(envelope) => envelope,
+            None => {
+                messages.push(serde_json::json!({ "role": "assistant", "content": raw }));
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": "Your previous reply could not be parsed. Respond with ONLY a single JSON object: {\"state\": \"probing\"|\"drafting\"|\"revising\"|\"awaiting_approval\", \"questions\": [...], \"document\": \"...\"}. No prose, no markdown fences.",
+                }));
+                let retry = plan_model_round(session_id, &base_url, &model_id, api_key.as_deref(), &messages, serde_json::json!([]), cancel, reported_usage).await?;
+                parse_plan_envelope(&retry).unwrap_or_else(|| {
+                    // Legacy tolerance: a bare questions array still works.
+                    PlanEnvelope {
+                        state: None,
+                        questions: parse_plan_questions_array(&retry).unwrap_or_default(),
+                        document: None,
+                    }
+                })
+            }
+        };
+        // A legacy bare-array reply (no JSON object) is still valid probing.
+        if envelope.state.is_none() && envelope.document.is_none() && !envelope.questions.is_empty() {
+            envelope.state = Some(PlanPhaseState::Probing);
+        }
+        messages.push(serde_json::json!({ "role": "assistant", "content": raw }));
+
+        let next = apply_plan_envelope(&mut phase, &envelope);
+
+        match next {
+            PlanPhaseState::Probing => {
+                if envelope.questions.is_empty() {
+                    // apply_plan_envelope already moved to Drafting; this arm
+                    // is unreachable, but keep the invariant explicit.
+                    continue;
+                }
+                // Show the questions in the chat and pause for answers.
+                let req_id = prompt_request_id(flow_id, &node.id);
+                let waiter = set_plan_questions(&req_id);
+                let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::Questions };
+                let _ = app.emit(
+                    &match session_id {
+                        Some(sid) => format!("chat://plan-questions/{sid}"),
+                        None => format!("flow://plan-questions/{flow_id}"),
+                    },
+                    serde_json::json!({
+                        "id": req_id,
+                        "node_id": node.id,
+                        "node_label": node.label,
+                        "questions": envelope.questions,
+                    }),
+                );
+                tokio::select! {
+                    _ = waiter.notify.notified() => {},
+                    _ = cancelled(cancel) => {},
+                }
+                clear_plan_questions(&req_id);
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Stopped by user".to_string());
+                }
+                let answer = waiter.answer.lock().ok().and_then(|slot| slot.clone()).unwrap_or_default();
+                narration(app, format!("Plan \"{}\": user answered — continuing.", node.label));
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": format!("Answers to the clarifying questions:\n{answer}"),
+                }));
+            }
+            PlanPhaseState::Drafting => {
+                if let Some(document) = phase.document.clone() {
+                    let _ = app.emit(
+                        &match session_id {
+                            Some(sid) => format!("chat://plan-document/{sid}"),
+                            None => format!("flow://plan-document/{flow_id}"),
+                        },
+                        serde_json::json!({
+                            "id": node.id,
+                            "node_id": node.id,
+                            "node_label": node.label,
+                            "document": document,
+                            "round": phase.round,
+                            "state": "drafting",
+                        }),
+                    );
+                }
+            }
+            PlanPhaseState::Revising => {
+                if let Some(document) = phase.document.clone() {
+                    let _ = app.emit(
+                        &match session_id {
+                            Some(sid) => format!("chat://plan-document/{sid}"),
+                            None => format!("flow://plan-document/{flow_id}"),
+                        },
+                        serde_json::json!({
+                            "id": node.id,
+                            "node_id": node.id,
+                            "node_label": node.label,
+                            "document": document,
+                            "round": phase.round,
+                            "state": "revising",
+                        }),
+                    );
+                }
+                if !envelope.questions.is_empty() {
+                    let req_id = prompt_request_id(flow_id, &node.id);
+                    let waiter = set_plan_questions(&req_id);
+                    let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::Questions };
+                    let _ = app.emit(
+                        &match session_id {
+                            Some(sid) => format!("chat://plan-questions/{sid}"),
+                            None => format!("flow://plan-questions/{flow_id}"),
+                        },
+                        serde_json::json!({
+                            "id": req_id,
+                            "node_id": node.id,
+                            "node_label": node.label,
+                            "questions": envelope.questions,
+                        }),
+                    );
+                    tokio::select! {
+                        _ = waiter.notify.notified() => {},
+                        _ = cancelled(cancel) => {},
+                    }
+                    clear_plan_questions(&req_id);
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("Stopped by user".to_string());
+                    }
+                    let answer = waiter.answer.lock().ok().and_then(|slot| slot.clone()).unwrap_or_default();
+                    messages.push(serde_json::json!({
+                        "role": "user",
+                        "content": format!("Answers to the appended questions:\n{answer}"),
+                    }));
+                }
+                // Freeform feedback round: the user refines the document.
+                let req_id = prompt_request_id(flow_id, &node.id);
+                let waiter = set_plan_feedback(&req_id);
+                let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::PlanFeedback };
+                let _ = app.emit(
+                    &match session_id {
+                        Some(sid) => format!("chat://plan-feedback/{sid}"),
+                        None => format!("flow://plan-feedback/{flow_id}"),
+                    },
+                    serde_json::json!({
+                        "id": req_id,
+                        "node_id": node.id,
+                        "node_label": node.label,
+                        "round": phase.round,
+                    }),
+                );
+                tokio::select! {
+                    _ = waiter.notify.notified() => {},
+                    _ = cancelled(cancel) => {},
+                }
+                clear_plan_feedback(&req_id);
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Stopped by user".to_string());
+                }
+                let feedback = waiter.answer.lock().ok().and_then(|slot| slot.clone()).unwrap_or_default();
+                narration(app, format!("Plan \"{}\": user feedback received — revising.", node.label));
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": format!("Feedback on the design document:\n{feedback}"),
+                }));
+            }
+            PlanPhaseState::AwaitingApproval => {
+                let document = phase.document.clone().unwrap_or_default();
+                let _ = app.emit(
+                    &match session_id {
+                        Some(sid) => format!("chat://plan-document/{sid}"),
+                        None => format!("flow://plan-document/{flow_id}"),
+                    },
+                    serde_json::json!({
+                        "id": node.id,
+                        "node_id": node.id,
+                        "node_label": node.label,
+                        "document": document,
+                        "round": phase.round,
+                        "state": "awaiting_approval",
+                    }),
+                );
+                let req_id = prompt_request_id(flow_id, &node.id);
+                let waiter = set_plan_approval(&req_id);
+                let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::PlanApproval };
+                let _ = app.emit(
+                    &match session_id {
+                        Some(sid) => format!("chat://plan-approval/{sid}"),
+                        None => format!("flow://plan-approval/{flow_id}"),
+                    },
+                    serde_json::json!({
+                        "id": req_id,
+                        "node_id": node.id,
+                        "node_label": node.label,
+                        "document": document,
+                        "message": format!("Plan \"{}\": the agent proposes the design is complete — approve or reject.", node.label),
+                    }),
+                );
+                tokio::select! {
+                    _ = waiter.notify.notified() => {},
+                    _ = cancelled(cancel) => {},
+                }
+                clear_plan_approvals(&req_id);
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Stopped by user".to_string());
+                }
+                let (approved, feedback) = waiter.verdict.lock().ok().and_then(|slot| slot.clone()).unwrap_or((false, None));
+                if approved {
+                    narration(app, format!("Plan \"{}\": design approved — the document is now shared with every downstream node.", node.label));
+                    let _ = app.emit(
+                        &match session_id {
+                            Some(sid) => format!("chat://plan-approval/{sid}"),
+                            None => format!("flow://plan-approval/{flow_id}"),
+                        },
+                        serde_json::json!({ "id": req_id, "node_id": node.id, "resolved": true, "approved": true }),
+                    );
+                    return Ok(document);
+                }
+                narration(app, format!("Plan \"{}\": design rejected — back to revising.", node.label));
+                let _ = app.emit(
+                    &match session_id {
+                        Some(sid) => format!("chat://plan-approval/{sid}"),
+                        None => format!("flow://plan-approval/{flow_id}"),
+                    },
+                    serde_json::json!({ "id": req_id, "node_id": node.id, "resolved": true, "approved": false }),
+                );
+                phase.state = PlanPhaseState::Revising;
+                messages.push(serde_json::json!({
+                    "role": "user",
+                    "content": match feedback {
+                        Some(feedback) => format!("The design was rejected. Feedback:\n{feedback}"),
+                        None => "The design was rejected without further feedback. Revise it and propose approval again.".to_string(),
+                    },
+                }));
+            }
+        }
+    }
+}/// Pick the next node after a decision node: match the AI's reply against
 /// outgoing edge labels; fall back to the first outgoing edge.
 fn route_decision(flow: &Flow, node_id: &str, response: &str) -> Option<String> {
     let outgoing: Vec<&CanvasEdge> = flow
@@ -2397,7 +3713,7 @@ pub async fn run_flow(
     // Register (and reset) the cancellation flag for this run.
     let (run_id, cancel) = register_run(&flow_id, session_id.as_deref());
     // Canvas Test runs always allow all tools (no chat permission bar there).
-    let allow_all = Arc::new(AtomicBool::new(true));
+    let allow_all = Arc::new(AtomicU8::new(permission_mode_code(ToolPermissionMode::AllowAll)));
     let mut reported_completion = None;
     let result = run_flow_inner(&app, &flow_id, &cancel, user_message.as_deref(), session_id.as_deref(), None, &allow_all, &mut reported_completion).await;
     clear_cancel_flag(&run_id);
@@ -2433,12 +3749,13 @@ pub async fn run_flow_for_chat(
     content: String,
     server: Option<String>,
     flow_id: String,
-    manual_permissions: bool,
+    permission: ToolPermissionMode,
+    repo: Option<crate::session::SessionRepo>,
 ) -> Result<String, String> {
     // Live permission flag: the frontend can flip the toolbar toggle to
     // "allow all" mid-run; set_tool_permission updates this so the tool loop
     // stops prompting without waiting for the next approval.
-    let manual_flag = set_manual_permission(&session_id, manual_permissions);
+    let permission_flag = set_permission_mode(&session_id, permission);
     // Persist the user message before running the flow.
     {
         let db = state.db.lock().unwrap();
@@ -2446,6 +3763,10 @@ pub async fn run_flow_for_chat(
     }
 
     let (run_id, cancel) = register_run(&flow_id, Some(&session_id));
+    // The chat's repo binding is part of the run's working context.
+    if let Some(repo) = &repo {
+        set_chat_repo(&session_id, repo.clone());
+    }
     // Wall time for the whole flow, used by the chat's stats footer.
     let flow_start = std::time::Instant::now();
     // Shared token counter: every streamed delta during the flow adds to it.
@@ -2459,12 +3780,13 @@ pub async fn run_flow_for_chat(
         Some(&content),
         Some(&session_id),
         server.as_deref(),
-        &manual_flag,
+        &permission_flag,
         &mut reported_completion,
     )
     .await;
     clear_cancel_flag(&run_id);
-    clear_manual_permission(&session_id);
+    clear_permission_mode(&session_id);
+    clear_chat_repo(&session_id);
     let elapsed = flow_start.elapsed().as_secs_f64().max(0.001);
     // Prefer the server's real completion count (custom endpoints report it
     // via stream_options.include_usage); fall back to the estimated counter.
@@ -2629,7 +3951,7 @@ struct BranchCtx<'a> {
     flow_id: &'a str,
     session_id: Option<&'a str>,
     cancel: &'a AtomicBool,
-    manual_permissions: &'a AtomicBool,
+    permission_mode: &'a AtomicU8,
     server_override: Option<&'a str>,
     images: ImageContext,
     usage: Option<u64>,
@@ -2640,7 +3962,7 @@ impl BranchExecutor for BranchCtx<'_> {
     fn fork(&self) -> Self {
         Self {
             app: self.app, flow_id: self.flow_id, session_id: self.session_id,
-            cancel: self.cancel, manual_permissions: self.manual_permissions,
+            cancel: self.cancel, permission_mode: self.permission_mode,
             server_override: self.server_override, images: ImageContext::default(), usage: None,
             scope: self.scope.clone(),
         }
@@ -2707,7 +4029,7 @@ impl BranchExecutor for BranchCtx<'_> {
                 _ => run_ai_step(
                     self.app, self.flow_id, self.session_id, node, context,
                     target.as_deref(), previous, next, self.cancel, brief.as_deref(),
-                    self.manual_permissions, &mut self.images, &mut self.usage,
+                    self.permission_mode, &mut self.images, &mut self.usage,
                 ).await?,
             };
             let _ = self.app.emit(
@@ -2778,11 +4100,17 @@ fn walk_branch<'a, E: BranchExecutor>(
             });
             if !context.is_empty() { context.push('\n'); }
             let detail = match node.node_type.as_str() {
-                "plan" if response.is_empty() => "(no questions)".to_string(),
-                "plan" => format!("user answered: {}", response.trim()),
+                "plan" => plan_context_detail(&response),
                 _ => response.trim().to_string(),
             };
             context.push_str(&format!("Step \"{}\": {}", node.label, detail));
+            // The approved design document is the authoritative shared
+            // understanding: inject it into the branch context so every
+            // downstream node (and sibling branches after the join) sees it.
+            if node.node_type == "plan" && !response.is_empty() {
+                if !context.is_empty() { context.push('\n'); }
+                context.push_str(&approved_design_context(&response));
+            }
             if node.node_type == "output" {
                 let output = steps.iter().map(|s| format!("Step \"{}\": {}", s.node_label, s.response.trim()))
                     .collect::<Vec<_>>().join("\n");
@@ -2884,7 +4212,7 @@ async fn run_flow_inner(
     user_message: Option<&str>,
     session_id: Option<&str>,
     server_override: Option<&str>,
-    manual_permissions: &AtomicBool,
+    permission_mode: &AtomicU8,
     reported_completion: &mut Option<u64>,
 ) -> Result<FlowRunResult, String> {
     let store = crate::canvas::load_store()?;
@@ -3105,9 +4433,15 @@ async fn run_flow_inner(
                 response: response.clone(), parallel_group: None,
             });
             if !context.is_empty() { context.push('\n'); }
-            context.push_str(&format!("Step \"{}\": {}", node.label,
-                if response.is_empty() { "(no questions)".into() }
-                else { format!("user answered: {}", response.trim()) }));
+            context.push_str(&format!("Step \"{}\": {}", node.label, plan_context_detail(&response)));
+            // The approved design document is the authoritative shared
+            // understanding: inject it into the run context so every
+            // downstream node (including parallel branches, which inherit
+            // the context) sees it for the rest of the flow.
+            if !response.is_empty() {
+                if !context.is_empty() { context.push('\n'); }
+                context.push_str(&approved_design_context(&response));
+            }
         } else {
 
             // Step / decision / review nodes: announce the step, then call the AI.
@@ -3152,7 +4486,7 @@ async fn run_flow_inner(
                 next_node,
                 cancel,
                 pending_brief.as_deref(),
-                manual_permissions,
+                permission_mode,
                 &mut images,
                 reported_completion,
             )
@@ -3212,7 +4546,7 @@ async fn run_flow_inner(
                 }),
             );
             let mut executor = BranchCtx {
-                app, flow_id, session_id, cancel, manual_permissions,
+                app, flow_id, session_id, cancel, permission_mode,
                 server_override, images: ImageContext::default(), usage: None,
                 scope: manager_scope.clone(),
             };
@@ -3369,6 +4703,170 @@ pub async fn resolve_tool_limit_prompt(flow_id: String, extend: bool, request_id
         Err(format!("No pending tool-limit prompt for flow: {flow_id}"))
     }
 }
+#[cfg(test)]
+mod plan_phase_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn node() -> CanvasNode {
+        serde_json::from_value(serde_json::json!({
+            "id": "plan1", "type": "plan", "label": "Design", "x": 0, "y": 0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn envelope_parsing_tolerates_fences_and_prose() {
+        let raw = "Sure! Here is the envelope:\n```json\n{\"state\": \"drafting\", \"questions\": [], \"document\": \"# Mission\\nDo the thing\"}\n```\nLet me know.";
+        let envelope = parse_plan_envelope(raw).expect("fenced envelope parses");
+        assert_eq!(envelope.state, Some(PlanPhaseState::Drafting));
+        assert!(envelope.questions.is_empty());
+        assert_eq!(envelope.document.as_deref(), Some("# Mission\nDo the thing"));
+    }
+
+    #[test]
+    fn envelope_parsing_rejects_garbage_and_legacy_arrays_fall_back() {
+        assert!(parse_plan_envelope("no json here").is_none());
+        assert!(parse_plan_envelope("{\"state\": \"weird\"}").is_some());
+        let legacy = "```json\n[{\"question\": \"Q?\", \"options\": [\"a\", \"b\"], \"recommended\": 0}]\n```";
+        let questions = parse_plan_questions_array(legacy).expect("legacy array parses");
+        assert_eq!(questions.len(), 1);
+        // A bare array is not an object envelope: the object parser must
+        // reject it so the caller falls back to the array parser.
+        assert!(parse_plan_envelope(legacy).is_none());
+    }
+
+    #[test]
+    fn state_transitions_follow_the_design_loop() {
+        let mut phase = PlanPhase::new();
+        assert_eq!(phase.state, PlanPhaseState::Probing);
+        // Probing with questions stays probing.
+        let env = PlanEnvelope {
+            state: Some(PlanPhaseState::Probing),
+            questions: vec![serde_json::json!({"question": "Q?"})],
+            document: None,
+        };
+        assert_eq!(apply_plan_envelope(&mut phase, &env), PlanPhaseState::Probing);
+        // Probing without questions advances to drafting.
+        let env = PlanEnvelope::default();
+        assert_eq!(apply_plan_envelope(&mut phase, &env), PlanPhaseState::Drafting);
+        // Drafting stays drafting until it proposes approval.
+        let env = PlanEnvelope {
+            state: Some(PlanPhaseState::Drafting),
+            questions: vec![],
+            document: Some("# Mission\nv1".into()),
+        };
+        assert_eq!(apply_plan_envelope(&mut phase, &env), PlanPhaseState::Drafting);
+        assert_eq!(phase.document.as_deref(), Some("# Mission\nv1"));
+        // Drafting proposing approval moves to awaiting_approval.
+        let env = PlanEnvelope {
+            state: Some(PlanPhaseState::AwaitingApproval),
+            questions: vec![],
+            document: None,
+        };
+        assert_eq!(apply_plan_envelope(&mut phase, &env), PlanPhaseState::AwaitingApproval);
+        // Revising stays revising unless it proposes approval (unbounded cycles).
+        phase.state = PlanPhaseState::Revising;
+        let env = PlanEnvelope {
+            state: Some(PlanPhaseState::Revising),
+            questions: vec![],
+            document: Some("# Mission\nv2".into()),
+        };
+        assert_eq!(apply_plan_envelope(&mut phase, &env), PlanPhaseState::Revising);
+        assert_eq!(phase.document.as_deref(), Some("# Mission\nv2"));
+        let env = PlanEnvelope {
+            state: Some(PlanPhaseState::AwaitingApproval),
+            questions: vec![],
+            document: None,
+        };
+        assert_eq!(apply_plan_envelope(&mut phase, &env), PlanPhaseState::AwaitingApproval);
+    }
+
+    #[test]
+    fn approved_document_is_labeled_for_downstream_context() {
+        let section = approved_design_context("# Mission\nBuild it.");
+        assert!(section.starts_with("Approved design document (authoritative shared understanding for this flow):"));
+        assert!(section.contains("# Mission"));
+        assert_eq!(plan_context_detail(""), "(no questions)");
+        assert_eq!(plan_context_detail("  answer  "), "user answered: answer");
+    }
+
+    #[test]
+    fn open_questions_sections_never_reach_downstream_context() {
+        // Trailing section: removed entirely.
+        let doc = "# Mission\nBuild it.\n\n## Open questions\n- What about X?\n- What about Y?";
+        let stripped = strip_open_questions_section(doc);
+        assert_eq!(stripped, "# Mission\nBuild it.");
+        // Mid-document section: removed up to the next same-level heading.
+        let doc = "# Mission\nBuild it.\n\n## Open questions\n- Ambiguity?\n\n## Scope\nIn and out.";
+        let stripped = strip_open_questions_section(doc);
+        assert_eq!(stripped, "# Mission\nBuild it.\n\n## Scope\nIn and out.");
+        // Variants and a colon suffix are caught; other headings are not.
+        assert_eq!(strip_open_questions_section("## Open Question:\nstuff"), "");
+        assert_eq!(strip_open_questions_section("## Remaining questions\nstuff"), "");
+        assert_eq!(strip_open_questions_section("## Closed questions\nkeep me"), "## Closed questions\nkeep me");
+        // The labeled downstream context carries the stripped document.
+        let section = approved_design_context(doc);
+        assert!(!section.contains("Open questions"), "{section}");
+        assert!(section.contains("## Scope"), "{section}");
+    }
+
+    #[test]
+    fn exploration_tools_are_read_only_and_respect_node_selection() {
+        let mut n = node();
+        let tools = plan_exploration_tools(&n, None);
+        let names: Vec<String> = tools.as_array().unwrap().iter()
+            .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+            .collect();
+        for expected in ["read_file", "list_directory", "search_files"] {
+            assert!(names.contains(&expected.to_string()), "{expected} offered");
+        }
+        assert!(!names.contains(&"write_file".to_string()));
+        assert!(!names.contains(&"run_command".to_string()));
+        // A node's explicit tool selection narrows the set further.
+        n.tools = Some(vec!["read_file".to_string()]);
+        let tools = plan_exploration_tools(&n, None);
+        let names: Vec<String> = tools.as_array().unwrap().iter()
+            .map(|t| t["function"]["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, vec!["read_file".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn feedback_and_approval_waiters_resolve_independently() {
+        let feedback_id = prompt_request_id("flow", "plan1");
+        let feedback = set_plan_feedback(&feedback_id);
+        let approval_id = prompt_request_id("flow", "plan1");
+        let approval = set_plan_approval(&approval_id);
+        resolve_plan_feedback(feedback_id.clone(), "make the scope smaller".into()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), feedback.notify.notified()).await.unwrap();
+        assert_eq!(feedback.answer.lock().unwrap().as_deref(), Some("make the scope smaller"));
+        // The approval waiter is untouched by the feedback resolution.
+        resolve_plan_approval(approval_id.clone(), false, Some("rethink scope".into())).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), approval.notify.notified()).await.unwrap();
+        assert_eq!(*approval.verdict.lock().unwrap(), Some((false, Some("rethink scope".to_string()))));
+        clear_plan_feedback(&feedback_id);
+        clear_plan_approvals(&approval_id);
+        assert!(resolve_plan_feedback(feedback_id.clone(), "late".into()).await.is_err());
+        assert!(resolve_plan_approval(approval_id.clone(), true, None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn pending_plan_prompts_are_cleared_on_drop() {
+        let id = prompt_request_id("flow", "plan1");
+        let feedback = set_plan_feedback(&id);
+        let approval = set_plan_approval(&id);
+        assert!(lock_plan_map(&PLAN_FEEDBACK).as_ref().is_some_and(|m| m.get(&id).is_some_and(|s| Arc::ptr_eq(s, &feedback))), "waiter registered");
+        assert!(lock_plan_map(&PLAN_APPROVALS).as_ref().is_some_and(|m| m.get(&id).is_some_and(|s| Arc::ptr_eq(s, &approval))), "waiter registered");
+        drop(feedback);
+        drop(approval);
+        clear_plan_feedback(&id);
+        clear_plan_approvals(&id);
+        assert!(lock_plan_map(&PLAN_FEEDBACK).as_ref().is_none_or(|m| !m.contains_key(&id)), "waiter cleared");
+        assert!(lock_plan_map(&PLAN_APPROVALS).as_ref().is_none_or(|m| !m.contains_key(&id)), "waiter cleared");
+    }
+}
+
 #[cfg(test)]
 mod live_waiter_tests {
     use super::*;
@@ -3608,6 +5106,138 @@ mod review_screenshot_tests {
         assert!(!has(&off, "screenshot"));
         assert!(!has(&off, "query_screenshot"));
         assert!(has(&filter_tool_names(Some(&node("work", "step")), None, false, &[]), "screenshot"));
+    }
+
+    #[test]
+    fn file_edit_tools_are_registered_dangerous_and_gated() {
+        let registry = tool_registry();
+        for name in ["write_file", "edit_file"] {
+            let tool = registry.iter().find(|t| t.name == name).expect("tool registered");
+            assert_eq!(tool.category, "filesystem");
+            assert!(tool.dangerous, "{name} must require approval attention");
+        }
+        let has = |list: &[String], tool: &str| list.iter().any(|s| s == tool);
+        let enabled = filter_tool_names(Some(&node("work", "step")), None, false, &[]);
+        assert!(has(&enabled, "write_file") && has(&enabled, "edit_file"));
+        let denied = vec!["write_file".to_string(), "edit_file".to_string()];
+        let filtered = filter_tool_names(Some(&node("work", "step")), None, false, &denied);
+        assert!(!has(&filtered, "write_file") && !has(&filtered, "edit_file"));
+        assert!(tool_call_summary("write_file", &json!({"path": "/home/u/a.txt"})).contains("/home/u/a.txt"));
+        assert!(tool_call_summary("edit_file", &json!({"path": "/home/u/a.txt"})).contains("/home/u/a.txt"));
+    }
+
+    #[test]
+    fn search_files_finds_matches_and_respects_globs_and_skips() {
+        let dir = std::env::temp_dir().join(format!("proverb-search-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules")).unwrap();
+        std::fs::write(dir.join("src").join("a.rs"), "fn main() {}\nlet needle = 1;\n").unwrap();
+        std::fs::write(dir.join("src").join("b.txt"), "needle in text\n").unwrap();
+        std::fs::write(dir.join("node_modules").join("c.rs"), "needle here\n").unwrap();
+        std::fs::write(dir.join("binary.bin"), [0u8, 1, 2]).unwrap();
+        let root = dir.display().to_string();
+        let literal = search_files("needle", &root, None, false, 100);
+        assert!(literal.contains("> ") && literal.contains("a.rs:2:"), "{literal}");
+        assert!(literal.contains("b.txt:1:"), "{literal}");
+        assert!(!literal.contains("node_modules"), "{literal}");
+        // Context lines surround the match and the match line is marked with '>'.
+        assert!(literal.contains("  ") && literal.contains("fn main"), "{literal}");
+        assert!(literal.contains("context lines"), "{literal}");
+        let regex = search_files(r"needle\s*=\s*\d+", &root, Some("*.rs"), true, 100);
+        assert!(regex.contains("a.rs:2:"), "{regex}");
+        assert!(!regex.contains("b.txt"), "{regex}");
+        // Nearby matches in one file merge into a single context block.
+        let near = std::env::temp_dir().join(format!("proverb-search-near-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&near).unwrap();
+        std::fs::write(near.join("x.txt"), "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nneedle1\nl\nm\nneedle2\n").unwrap();
+        let merged = search_files("needle", &near.display().to_string(), None, false, 100);
+        assert_eq!(merged.matches("needle1").count() + merged.matches("needle2").count(), 2, "{merged}");
+        assert!(merged.matches("a:").count() <= 1, "{merged}");
+        std::fs::remove_dir_all(&near).unwrap();
+        let capped = search_files("needle", &root, None, false, 1);
+        assert!(capped.contains("truncated at 1"), "{capped}");
+        let bad = search_files("[", &root, None, true, 10);
+        assert!(bad.contains("Invalid regex"), "{bad}");
+        let none = search_files("absent-pattern-xyz", &root, None, false, 10);
+        assert_eq!(none, "No matches found.");
+        let outside = search_files("needle", "/etc", None, false, 10);
+        assert!(outside.contains("Access denied") || outside.contains("not accessible"), "{outside}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_file_summary_flags_overwrites_of_existing_files() {
+        let dir = std::env::temp_dir().join(format!("proverb-overwrite-summary-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("here.txt");
+        std::fs::write(&existing, "x").unwrap();
+        let fresh = dir.join("new.txt");
+        assert!(tool_call_summary("write_file", &json!({"path": existing.display().to_string()})).contains("OVERWRITE"));
+        assert!(!tool_call_summary("write_file", &json!({"path": fresh.display().to_string()})).contains("OVERWRITE"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_file_pages_large_files_by_line_range() {
+        let content: String = (1..=500).map(|n| format!("line {n}\n")).collect();
+        let whole = read_file_section(&content, 1, None, None, None);
+        assert!(whole.starts_with("[lines 1-"), "{whole}");
+        assert!(whole.contains("of 500"), "{whole}");
+        // The whole file fits under the limit, so no paging hint is needed.
+        assert!(!whole.contains("start_line"), "{whole}");
+        let section = read_file_section(&content, 20000, None, None, None);
+        assert!(section.starts_with("[lines 500-500 of 500]"), "{section}");
+        let beyond = read_file_section(&content, 400, Some(600), None, None);
+        assert!(beyond.starts_with("[lines 400-500 of 500]"), "{beyond}");
+        let mid = read_file_section(&content, 498, Some(500), None, None);
+        assert!(mid.starts_with("[lines 498-500 of 500]"), "{mid}");
+        assert!(mid.contains("line 500"), "{mid}");
+        let inverted = read_file_section(&content, 10, Some(5), None, None);
+        assert!(inverted.contains("Empty section"), "{inverted}");
+        // A single line longer than the limit is paged by character instead.
+        let long = format!("{}\nsecond line", "é".repeat(20000));
+        let paged = read_file_section(&long, 1, None, None, None);
+        assert!(paged.starts_with("[line 1, characters 1-12000 of 20000"), "{paged}");
+        assert!(paged.contains("start_char 12001"), "{paged}");
+        assert!(paged.chars().count() < 13000);
+        let second = read_file_section(&long, 1, None, Some(19999), Some(20000));
+        assert!(second.starts_with("[line 1, characters 19999-20000 of 20000"), "{second}");
+        assert!(!second.contains("line continues"), "{second}");
+        // Small files keep the plain whole-content behavior.
+        assert_eq!(read_file_section("hello\n", 1, None, None, None), "hello\n");
+    }
+
+    #[tokio::test]
+    async fn write_and_edit_tools_enforce_exact_unique_replacement() {
+        let dir = std::env::temp_dir().join(format!("proverb-file-tools-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut images = ImageContext::default();
+        async fn run(
+            name: &'static str,
+            args: serde_json::Value,
+            images: &mut ImageContext,
+        ) -> String {
+            execute_tool(name, &args, None, images, None).await
+        }
+        let path = dir.join("notes.txt");
+        let created = run("write_file", json!({"path": path.display().to_string(), "content": "alpha\nbeta\n"}), &mut images).await;
+        assert!(created.contains("Wrote"), "{created}");
+        let edited = run("edit_file", json!({"path": path.display().to_string(), "old_string": "beta", "new_string": "gamma"}), &mut images).await;
+        assert!(edited.contains("Edited"), "{edited}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "alpha\ngamma\n");
+        let missing = run("edit_file", json!({"path": path.display().to_string(), "old_string": "delta", "new_string": "x"}), &mut images).await;
+        assert!(missing.contains("does not occur"), "{missing}");
+        let dup = run("write_file", json!({"path": path.display().to_string(), "content": "x x\n"}), &mut images).await;
+        assert!(dup.contains("Wrote"), "{dup}");
+        let ambiguous = run("edit_file", json!({"path": path.display().to_string(), "old_string": "x", "new_string": "y"}), &mut images).await;
+        assert!(ambiguous.contains("occurs 2 times"), "{ambiguous}");
+        let empty = run("edit_file", json!({"path": path.display().to_string(), "old_string": "", "new_string": "y"}), &mut images).await;
+        assert!(empty.contains("No old_string"), "{empty}");
+        let outside = run("write_file", json!({"path": "/etc/proverb-test.txt", "content": "x"}), &mut images).await;
+        assert!(outside.contains("Access denied"), "{outside}");
+        let escaped = run("write_file", json!({"path": dir.join("..").join("..").join("etc").display().to_string(), "content": "x"}), &mut images).await;
+        assert!(escaped.contains("Access denied"), "{escaped}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

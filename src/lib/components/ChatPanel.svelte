@@ -581,9 +581,11 @@
         }
     }
 
+    /** @type {{ id?: number, role: string, content: string, timestamp?: number, forwardedFrom?: string | null, forwarded?: boolean, forwardedCount?: number, forwardedTo?: string[] }[]} */
     let messages = $state([]);
     let sending = $state(false);
     let streamingContent = $state('');
+    /** @type {HTMLElement | null} */
     let messagesEl = $state(null);
     let unlistenDelta = null;
     let unlistenDone = null;
@@ -599,9 +601,16 @@
     let unlistenToolLimit = null;
     let unlistenToolApproval = null;
     let unlistenPlanQuestions = null;
+    /** @type {(() => void) | null} */
+    let unlistenPlanDocument = null;
+    /** @type {(() => void) | null} */
+    let unlistenPlanApproval = null;
+    /** @type {(() => void) | null} */
+    let unlistenPlanFeedback = null;
     // Flow-mode progress: [{ node_id, node_label, node_type, status: 'pending'|'running'|'done' }]
     let flowSteps = $state([]);
     // Flow manager narration lines shown alongside the progress list.
+    /** @type {{ message: string, node_id: string | null, kind?: string }[]} */
     let flowNarration = $state([]);
     // True once the flow run finishes successfully (green completion dot).
     let flowComplete = $state(false);
@@ -609,7 +618,8 @@
     // Tool-limit prompt: { node_label, limit } while a step awaits a choice.
     let toolLimitPrompts = $state([]);
     // Tool permission mode: 'manual' asks approve/deny for every tool call,
-    // 'allow_all' lets the agent run tools without prompting.
+    // 'assisted' asks only for destructive calls (e.g. overwriting an existing
+    // file), 'allow_all' lets the agent run tools without prompting.
     let toolPermission = $state('manual');
     // Pending tool-approval request: { id, name, args, node_label } or null.
     let toolApprovals = $state([]);
@@ -619,6 +629,32 @@
     let planQuestions = $derived(planQuestionRequests[0] || null);
     // Per-question selections for the plan card, keyed by question index.
     let planAnswers = $state({});
+    // Iterative design phase state: latest document per plan node
+    // ({ node_id, node_label, document, round, state }), pending approval
+    // request ({ id, node_id, node_label, document, message }), pending
+    // feedback request ({ id, node_id, node_label, round }), and the set of
+    // nodes whose design has been approved.
+    /** @type {{node_id: string, node_label?: string, document?: string, round?: number, state?: string}[]} */
+    let planDocuments = $state([]);
+    /** @type {{id: string, node_id: string, node_label?: string, document?: string, message?: string}[]} */
+    let planApprovalRequests = $state([]);
+    /** @type {{id: string, node_id: string, node_label?: string, round?: number}[]} */
+    let planFeedbackRequests = $state([]);
+    let approvedPlanNodes = $state(new Set());
+    // Freeform feedback drafts keyed by feedback request id.
+    /** @type {Record<string, string>} */
+    let planFeedbackDrafts = $state({});
+    // Rejection feedback drafts keyed by approval request id.
+    /** @type {Record<string, string>} */
+    let planRejectDrafts = $state({});
+    // Collapsed state for the design document panel, keyed by node id.
+    /** @type {Record<string, boolean>} */
+    let planDocCollapsed = $state({});
+    // Nodes whose document was wiped while the agent revises after feedback:
+    // show a status line instead of the stale document until the next
+    // plan-document event re-renders it.
+    /** @type {Set<string>} */
+    let planRevisingNodes = $state(new Set());
     // Completed flow panels collapse; the user can expand to review the steps.
     let flowProgressExpanded = $state(false);
     // Per-section collapse state for the flow progress panel.
@@ -907,6 +943,9 @@
         pendingConflictDraft = null;
         toolConflictAcked = '';
         planAnswers = {};
+        // A forward picker belongs to the tab it was opened in.
+        forwardingMsg = null;
+        forwardTargetId = '';
     }
 
     async function switchTab(tab) {
@@ -924,7 +963,12 @@
             session = tab;
             activeTabId = tab.id;
             app.activeSession = tab;
-            messages = history.map(m => ({ role: m.role, content: m.content, timestamp: m.timestamp || Date.now() }));
+            messages = history.map(m => ({
+                id: m.id, role: m.role, content: m.content, timestamp: m.timestamp || Date.now(),
+                forwardedFrom: m.forwarded_from || null, forwarded: !!m.forwarded,
+                forwardedCount: m.forwarded_count || 0,
+                forwardedTo: m.forwarded_to ? JSON.parse(m.forwarded_to) : [],
+            }));
             activeServer = tab.server || null;
             activeFlow = tab.flow || null;
             chatDisabledTools = new Set(tab.disabled_tools || []);
@@ -965,6 +1009,12 @@
         requestAnimationFrame(() => {
             if (messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
         });
+    }
+
+    // Smooth-scroll the chat all the way down (the "Scroll to bottom" bubble).
+    function smoothScrollToBottom() {
+        if (!messagesEl) return;
+        messagesEl.scrollTo({ top: messagesEl.scrollHeight, behavior: 'smooth' });
     }
 
     function htmlToMarkdown(html) {
@@ -1077,7 +1127,7 @@
         await dispatchMessage(content);
     }
 
-    // Delete a user prompt bubble from the chat (and from persisted history).
+    // Delete a message bubble from the chat (and from persisted history).
     async function deleteMessage(msg) {
         const idx = messages.indexOf(msg);
         if (idx === -1) return;
@@ -1086,6 +1136,89 @@
         if (session && msg.timestamp) {
             api.deleteMessage(session.id, msg.timestamp).catch(e => console.error(e));
         }
+    }
+
+    // Forward a message (user prompt or agent response) into another chat.
+    // The target is picked from a dropdown of the other open tabs; choosing
+    // "New chat" creates a fresh session first.
+    /** @type {{ id?: number, role: string, content: string, index: number } | null} */
+    let forwardingMsg = $state(null); // the message being forwarded, or null
+    let forwardTargetId = $state(''); // selected target tab id ('' = not chosen)
+
+    /** @param {{ id?: number, role: string, content: string }} msg */
+    function startForward(msg) {
+        forwardingMsg = { ...msg, index: messages.indexOf(msg) };
+        forwardTargetId = '';
+        // The picker renders inside the message bubble; make sure it is
+        // visible even when the user has scrolled up.
+        requestAnimationFrame(() => {
+            if (!messagesEl) return;
+            const picker = messagesEl.querySelector('.forward-picker');
+            picker?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        });
+    }
+
+    function cancelForward() {
+        forwardingMsg = null;
+        forwardTargetId = '';
+    }
+
+    async function confirmForward() {
+        const msg = forwardingMsg;
+        if (!msg || !forwardTargetId || !session) return;
+        const targetId = forwardTargetId;
+        // Provenance label: the source chat's title (or "New chat" when the
+        // target is fresh, in which case the source is still this chat).
+        const sourceTitle = session.title || 'Chat';
+        // Persisted row id of the source message, so the backend can flag it
+        // as forwarded in the originating chat.
+        const sourceId = typeof msg.id === 'number' ? msg.id : null;
+        cancelForward();
+        try {
+            let targetTitle;
+            if (targetId === '__new__') {
+                const created = await api.createSession('Forwarded chat');
+                chatTabs = [...chatTabs, created];
+                targetTitle = created.title || 'Forwarded chat';
+                await api.forwardMessage(created.id, msg.role, msg.content, sourceTitle, sourceId, targetTitle);
+            } else {
+                const target = chatTabs.find(t => t.id === targetId);
+                targetTitle = target?.title || 'Chat';
+                await api.forwardMessage(targetId, msg.role, msg.content, sourceTitle, sourceId, targetTitle);
+                // Keep the tab list fresh so titles/updated_at stay current.
+                chatTabs = await api.listSessions();
+            }
+            // Mark the source message locally so its forwarded icon and
+            // tooltip show immediately without a reload.
+            if (sourceId !== null) {
+                messages = messages.map(m => {
+                    if (m.id !== sourceId) return m;
+                    const to = [...(m.forwardedTo || []), targetTitle];
+                    return { ...m, forwarded: true, forwardedCount: to.length, forwardedTo: to };
+                });
+            }
+        } catch (e) {
+            console.error('forwardMessage failed:', e);
+        }
+    }
+
+    // Send a forwarded message to the target chat's agent: dispatches its
+    // content as a new prompt in that chat (switching to it first).
+    /** @param {{ role: string, content: string, forwardedFrom?: string | null, timestamp?: number }} msg */
+    async function sendForwardedToAgent(msg) {
+        if (!msg.forwardedFrom || sending || dispatching || tabLoading) return;
+        const target = chatTabs.find(t => t.id === activeTabId);
+        if (!target) return;
+        // Remove the forwarded copy from this chat's view and history, then
+        // dispatch the content as a fresh prompt.
+        const idx = messages.indexOf(msg);
+        if (idx !== -1) {
+            messages = messages.filter((_, i) => i !== idx);
+            if (session && msg.timestamp) {
+                api.deleteMessage(session.id, msg.timestamp).catch(e => console.error(e));
+            }
+        }
+        await dispatchMessage(msg.content);
     }
 
     // Stop whatever the AI is currently doing for this chat: an in-flight
@@ -1280,6 +1413,7 @@
                     flowNarration = [...flowNarration, {
                         message: event.payload?.message || '',
                         node_id: event.payload?.node_id || null,
+                        kind: event.payload?.kind || 'narration',
                     }];
                     scrollToBottom();
                 });
@@ -1298,6 +1432,29 @@
                 });
                 unlistenPlanQuestions = await listen(`chat://plan-questions/${s.id}`, (event) => {
                     planQuestionRequests = updatePendingPrompts(planQuestionRequests, event.payload);
+                    scrollToBottom();
+                });
+                // Design document updates: replace the node's entry so the
+                // latest revision is the one shown.
+                unlistenPlanDocument = await listen(`chat://plan-document/${s.id}`, (event) => {
+                    const p = event.payload || {};
+                    if (!p.node_id) return;
+                    // A fresh document ends the "revising" status display.
+                    planRevisingNodes = new Set([...planRevisingNodes].filter(id => id !== p.node_id));
+                    planDocuments = [...planDocuments.filter(d => d.node_id !== p.node_id), p];
+                });
+                unlistenPlanApproval = await listen(`chat://plan-approval/${s.id}`, (event) => {
+                    const p = event.payload || {};
+                    if (p.resolved) {
+                        planApprovalRequests = planApprovalRequests.filter(r => r.id !== p.id);
+                        if (p.approved && p.node_id) approvedPlanNodes = new Set([...approvedPlanNodes, p.node_id]);
+                        return;
+                    }
+                    planApprovalRequests = updatePendingPrompts(planApprovalRequests, p);
+                    scrollToBottom();
+                });
+                unlistenPlanFeedback = await listen(`chat://plan-feedback/${s.id}`, (event) => {
+                    planFeedbackRequests = updatePendingPrompts(planFeedbackRequests, event.payload);
                     scrollToBottom();
                 });
             }
@@ -1350,9 +1507,14 @@
         if (unlistenToolLimit) { unlistenToolLimit(); unlistenToolLimit = null; }
         if (unlistenToolApproval) { unlistenToolApproval(); unlistenToolApproval = null; }
         if (unlistenPlanQuestions) { unlistenPlanQuestions(); unlistenPlanQuestions = null; }
+        if (unlistenPlanDocument) { unlistenPlanDocument(); unlistenPlanDocument = null; }
+        if (unlistenPlanApproval) { unlistenPlanApproval(); unlistenPlanApproval = null; }
+        if (unlistenPlanFeedback) { unlistenPlanFeedback(); unlistenPlanFeedback = null; }
         toolApprovals = [];
         toolLimitPrompts = [];
         planQuestionRequests = [];
+        planApprovalRequests = [];
+        planFeedbackRequests = [];
     }
 
     function cleanupListeners() {
@@ -1365,10 +1527,16 @@
         flowProgressExpanded = false;
         collapsedSections = {};
         flowNodeList = [];
+        planDocuments = [];
+        approvedPlanNodes = new Set();
+        planFeedbackDrafts = {};
+        planRejectDrafts = {};
+        planDocCollapsed = {};
+        planRevisingNodes = new Set();
     }
 
     function branchNeedsInput(branch) {
-        const pending = [...toolLimitPrompts, ...toolApprovals, ...planQuestionRequests];
+        const pending = [...toolLimitPrompts, ...toolApprovals, ...planQuestionRequests, ...planApprovalRequests, ...planFeedbackRequests];
         const ids = new Set(branch.steps.map(step => step.node_id));
         let previousSize;
         do {
@@ -1416,17 +1584,94 @@
         } catch (e) { console.error('Failed to resolve plan questions:', e); }
     }
 
+    // Prefill the custom-answer bar with the recommended option when a
+    // question card first appears, so the user can submit without clicking
+    // the option that is already suggested.
+    $effect(() => {
+        const req = planQuestions;
+        if (!req) return;
+        /** @type {Record<string, string>} */
+        const updates = {};
+        let changed = false;
+        req.questions.forEach((/** @type {{recommended?: number, options?: string[]}} */ q, /** @type {number} */ i) => {
+            const key = `${req.id}:${i}`;
+            const current = /** @type {Record<string, string>} */ (planAnswers)[key];
+            if (!current?.trim() && q.recommended != null && q.options?.[q.recommended]) {
+                updates[key] = q.options[q.recommended];
+                changed = true;
+            }
+        });
+        if (changed) planAnswers = { ...planAnswers, ...updates };
+    });
+
+    // Selecting an option only fills its answer bar; the round advances when
+    // the user explicitly presses Submit answers.
+    /** @param {number} index @param {string} option */
+    function selectPlanOption(index, option) {
+        if (!planQuestions) return;
+        planAnswers = { ...planAnswers, [`${planQuestions.id}:${index}`]: option };
+    }
+
     // Build the full answer set from the current per-question selections.
     // Only submits once every question has an answer; partial selections
     // are held until the user fills in the rest.
     function submitPlanAnswers() {
         if (!planQuestions) return;
-        const allAnswered = planQuestions.questions.every((_, i) => planAnswers[`${planQuestions.id}:${i}`]?.trim());
+        const allAnswered = planQuestions.questions.every((/** @type {unknown} */ _, /** @type {number} */ i) => planAnswers[`${planQuestions.id}:${i}`]?.trim());
         if (!allAnswered) return;
         const answer = planQuestions.questions
-            .map((q, i) => `Q: ${q.question} A: ${planAnswers[`${planQuestions.id}:${i}`]}`)
+            .map((/** @type {{question: string}} */ q, /** @type {number} */ i) => `Q: ${q.question} A: ${planAnswers[`${planQuestions.id}:${i}`]}`)
             .join('\n');
         resolvePlanQuestions(answer);
+    }
+
+    // Submit freeform feedback for a pending plan revision round.
+    /** @param {{id: string, node_id: string}} req */
+    async function submitPlanFeedback(req) {
+        if (!session || !req || activeDispatch?.cancelled) return;
+        const feedback = (planFeedbackDrafts[req.id] || '').trim();
+        if (!feedback) return;
+        const run = activeDispatch;
+        try {
+            await api.resolvePlanFeedback(req.id, feedback);
+            if (activeDispatch === run) {
+                planFeedbackRequests = removePendingPrompt(planFeedbackRequests, req);
+                planFeedbackDrafts = { ...planFeedbackDrafts, [req.id]: '' };
+                // Wipe the current document: the agent is revising, and the
+                // stale revision must not stay on screen.
+                planDocuments = planDocuments.filter(d => d.node_id !== req.node_id);
+                planRevisingNodes = new Set([...planRevisingNodes, req.node_id]);
+            }
+        } catch (e) { console.error('Failed to resolve plan feedback:', e); }
+    }
+
+    // Approve or reject a pending plan design approval. Rejection may carry
+    // optional feedback, which sends the node back to revising.
+    /** @param {boolean} approved @param {{id: string, node_id: string}} req */
+    async function resolvePlanDesign(approved, req) {
+        if (!session || !req || activeDispatch?.cancelled) return;
+        const run = activeDispatch;
+        const feedback = approved ? null : (planRejectDrafts[req.id] || '').trim() || null;
+        try {
+            await api.resolvePlanApproval(req.id, approved, feedback);
+            if (activeDispatch === run) {
+                planApprovalRequests = removePendingPrompt(planApprovalRequests, req);
+                if (approved) {
+                    approvedPlanNodes = new Set([...approvedPlanNodes, req.node_id]);
+                } else {
+                    // Send-feedback verdict: wipe the stale document and show
+                    // the revising status until the next revision arrives.
+                    planDocuments = planDocuments.filter(d => d.node_id !== req.node_id);
+                    planRevisingNodes = new Set([...planRevisingNodes, req.node_id]);
+                }
+            }
+        } catch (e) { console.error('Failed to resolve plan approval:', e); }
+    }
+
+    // The latest design document for a flow-progress node, if any.
+    /** @param {string} nodeId */
+    function planDocumentFor(nodeId) {
+        return planDocuments.find(d => d.node_id === nodeId) || null;
     }
 
 
@@ -1540,19 +1785,46 @@
         <button class="new-chat" onclick={newChat} title="Start a new chat">+ New Chat</button>
     </div>
     <div class="messages" bind:this={messagesEl} onscroll={onMessagesScroll}>
-        {#each messages as msg}
+        {#each messages as msg, i}
             <div class="message {msg.role}">
+                {#if msg.forwarded}
+                    <span
+                        class="was-forwarded-icon"
+                        title={(msg.forwardedCount || 0) > 1
+                            ? `Forwarded to ${msg.forwardedCount} chats: ${(msg.forwardedTo || []).join(', ')}`
+                            : `Forwarded to: ${(msg.forwardedTo || []).join(', ') || 'another chat'}`}
+                    >»</span>
+                {/if}
+                {#if msg.forwardedFrom}
+                    <div class="forwarded-tag">From "{msg.forwardedFrom}"</div>
+                {/if}
                 {#if msg.role === 'assistant'}
                     <div class="content markdown">{@html renderMarkdown(msg.content)}</div>
                 {:else}
                     <div class="content">{msg.content}</div>
+                {/if}
+                {#if msg.forwardedFrom}
+                    <button
+                        class="send-to-agent-btn"
+                        title="Send this forwarded message to the agent"
+                        disabled={sending || dispatching}
+                        onclick={() => sendForwardedToAgent(msg)}
+                    >▶ Send to agent</button>
+                {/if}
+                {#if msg.role === 'user' || msg.role === 'assistant'}
+                    <button
+                        class="delete-btn"
+                        title="Delete this message"
+                        disabled={sending}
+                        onclick={() => deleteMessage(msg)}
+                    >🗑</button>
+                    <button
+                        class="forward-btn"
+                        title="Forward this message to another chat"
+                        disabled={sending}
+                        onclick={() => startForward(msg)}
+                    >{msg.role === 'user' ? '⮐' : '⮑'}</button>
                     {#if msg.role === 'user'}
-                        <button
-                            class="delete-btn"
-                            title="Delete this prompt"
-                            disabled={sending}
-                            onclick={() => deleteMessage(msg)}
-                        >🗑</button>
                         <button
                             class="resend-btn"
                             title="Resend this prompt"
@@ -1560,6 +1832,24 @@
                             onclick={() => resendMessage(msg.content)}
                         >↻</button>
                     {/if}
+                {/if}
+                {#if forwardingMsg?.index === i}
+                    <div class="forward-picker">
+                        <span class="forward-picker-label">Forward to:</span>
+                        <select bind:value={forwardTargetId}>
+                            <option value="">Choose a chat…</option>
+                            <option value="__new__">New chat</option>
+                            {#each chatTabs.filter(t => t.id !== activeTabId) as tab (tab.id)}
+                                <option value={tab.id}>{tab.title || 'Chat'}</option>
+                            {/each}
+                        </select>
+                        <button
+                            class="forward-picker-go"
+                            disabled={!forwardTargetId}
+                            onclick={confirmForward}
+                        >Forward</button>
+                        <button class="forward-picker-cancel" onclick={cancelForward}>✕</button>
+                    </div>
                 {/if}
             </div>
         {/each}
@@ -1593,12 +1883,19 @@
                                 {/if}
                                 <span class="flow-section-toggle">{collapsedSections[st.node_id] ? '▸' : '▾'}</span>
                             </button>
-                            {#if !collapsedSections[st.node_id] || toolLimitPrompts.some(p => p.node_id === st.node_id) || toolApprovals.some(p => p.node_id === st.node_id) || planQuestions?.node_id === st.node_id || parallelBranches(flowSteps, st.node_id).some(branchNeedsInput)}
+                            {#if !collapsedSections[st.node_id] || toolLimitPrompts.some(p => p.node_id === st.node_id) || toolApprovals.some(p => p.node_id === st.node_id) || planQuestions?.node_id === st.node_id || planApprovalRequests.some(p => p.node_id === st.node_id) || planFeedbackRequests.some(p => p.node_id === st.node_id) || parallelBranches(flowSteps, st.node_id).some(branchNeedsInput)}
                                 {#if st.response}
                                     <div class="flow-step-response markdown">{@html renderMarkdown(st.response)}</div>
                                 {/if}
-                                {#each narrationForStep as line}
-                                    <div class="flow-narration">{@html renderMarkdown(line.message)}</div>
+                                {#each narrationForStep as line, li}
+                                    <div class={line.kind === 'brief' ? 'flow-brief-card' : 'flow-narration'}>
+                                        {#if line.kind === 'brief'}
+                                            {@html renderMarkdown(line.message.replace(/^(Worker brief|Split brief) for "[^"]*": /, ''))}
+                                        {:else}
+                                            {@html renderMarkdown(line.message)}
+                                        {/if}
+                                        {#if li === narrationForStep.length - 1 && st.status === 'running'}<span class="flow-narration-dots" aria-hidden="true"></span>{/if}
+                                    </div>
                                 {/each}
                                 {#each toolLimitPrompts.filter(prompt => prompt.node_id === st.node_id) as toolLimitPrompt (toolLimitPrompt.id || toolLimitPrompt.node_id)}
                                     <div class="tool-limit-prompt">
@@ -1632,8 +1929,8 @@
                                             <div class="plan-options">
                                                 {#each q.options || [] as option, oi}
                                                     <button
-                                                        class={["plan-option-btn", { "plan-option-recommended": q.recommended === oi, "plan-option-selected": planAnswers[`${planQuestions.id}:${i}`] === option }]}
-                                                        onclick={() => { planAnswers[`${planQuestions.id}:${i}`] = option; submitPlanAnswers(); }}
+                                                        class={["plan-option-btn", { "plan-option-selected": planAnswers[`${planQuestions.id}:${i}`] === option }]}
+                                                        onclick={() => selectPlanOption(i, option)}
                                                     >{option}{#if q.recommended === oi}<span class="plan-recommended-badge">recommended</span>{/if}</button>
                                                 {/each}
                                             </div>
@@ -1641,7 +1938,7 @@
                                                 class="plan-custom-input"
                                                 placeholder="Or type a custom answer..."
                                                 value={planAnswers[`${planQuestions.id}:${i}`] || ''}
-                                                oninput={(e) => { planAnswers[`${planQuestions.id}:${i}`] = e.currentTarget.value; }}
+                                                oninput={(e) => { planAnswers = { ...planAnswers, [`${planQuestions.id}:${i}`]: e.currentTarget.value }; }}
                                                 onkeydown={(e) => { if (e.key === 'Enter' && planAnswers[`${planQuestions.id}:${i}`]?.trim()) submitPlanAnswers(); }}
                                             />
                                         {/each}
@@ -1654,9 +1951,70 @@
                                         </div>
                                     </div>
                                 {/if}
+                                {@render planDesignPanel(st.node_id)}
                                 {@render progressBranches(st.node_id)}
                             {/if}
                         </div>
+                    {/snippet}
+                    {#snippet planDesignPanel(/** @type {string} */ nodeId)}
+                        {const doc = $derived(planDocumentFor(nodeId))}
+                        {const approval = $derived(planApprovalRequests.find(r => r.node_id === nodeId) || null)}
+                        {const feedback = $derived(planFeedbackRequests.find(r => r.node_id === nodeId) || null)}
+                        {const approved = $derived(approvedPlanNodes.has(nodeId))}
+                        {const revising = $derived(planRevisingNodes.has(nodeId))}
+                        {const label = $derived(doc?.node_label || approval?.node_label || feedback?.node_label || 'Design')}
+                        {#if doc || approval || feedback || approved || revising}
+                            <div class="plan-document-card">
+                                <button
+                                    class="plan-document-header"
+                                    onclick={() => { planDocCollapsed = { ...planDocCollapsed, [nodeId]: !planDocCollapsed[nodeId] }; }}
+                                >
+                                    📐 {label} — design document
+                                    {#if approved}<span class="plan-approved-badge">Design approved</span>{/if}
+                                    <span class="plan-section-toggle">{planDocCollapsed[nodeId] ? '▸' : '▾'}</span>
+                                </button>
+                                {#if !planDocCollapsed[nodeId]}
+                                    {#if revising && !doc}
+                                        <div class="plan-revising-status">◌ Taking feedback and improving the design…</div>
+                                    {:else if doc}
+                                        <div class="plan-document-round">Round {doc.round} · {doc.state === 'awaiting_approval' ? 'awaiting approval' : doc.state}</div>
+                                        <div class="plan-document-body markdown">{@html renderMarkdown(doc.document || '')}</div>
+                                    {/if}
+                                    {#if feedback && !approval}
+                                        <div class="plan-feedback-row">
+                                            <textarea
+                                                class="plan-feedback-input"
+                                                placeholder="Feedback for the next revision..."
+                                                rows="3"
+                                                value={planFeedbackDrafts[feedback.id] || ''}
+                                                oninput={(e) => { planFeedbackDrafts = { ...planFeedbackDrafts, [feedback.id]: e.currentTarget.value }; }}
+                                            ></textarea>
+                                            <button
+                                                class="plan-submit-btn"
+                                                disabled={!(planFeedbackDrafts[feedback.id] || '').trim()}
+                                                onclick={() => submitPlanFeedback(feedback)}
+                                            >Send feedback</button>
+                                        </div>
+                                    {/if}
+                                    {#if approval}
+                                        <div class="plan-approval-row">
+                                            <div class="plan-approval-message">{approval.message || 'The agent proposes the design is complete — approve it, or send feedback for another revision.'}</div>
+                                            <textarea
+                                                class="plan-feedback-input"
+                                                placeholder="Optional feedback for the next revision..."
+                                                rows="2"
+                                                value={planRejectDrafts[approval.id] || ''}
+                                                oninput={(e) => { planRejectDrafts = { ...planRejectDrafts, [approval.id]: e.currentTarget.value }; }}
+                                            ></textarea>
+                                            <div class="plan-approval-buttons">
+                                                <button class="plan-submit-btn" onclick={() => resolvePlanDesign(true, approval)}>Approve</button>
+                                                <button class="plan-submit-btn plan-reject-btn" onclick={() => resolvePlanDesign(false, approval)}>Send feedback</button>
+                                            </div>
+                                        </div>
+                                    {/if}
+                                {/if}
+                            </div>
+                        {/if}
                     {/snippet}
                     {#snippet progressBranches(parentId)}
                         {const branches = $derived(parallelBranches(flowSteps, parentId))}
@@ -1696,8 +2054,8 @@
                                 <div class="plan-options">
                                     {#each q.options || [] as option, oi}
                                         <button
-                                            class={["plan-option-btn", { "plan-option-recommended": q.recommended === oi, "plan-option-selected": planAnswers[`${planQuestions.id}:${i}`] === option }]}
-                                            onclick={() => { planAnswers[`${planQuestions.id}:${i}`] = option; submitPlanAnswers(); }}
+                                            class={["plan-option-btn", { "plan-option-selected": planAnswers[`${planQuestions.id}:${i}`] === option }]}
+                                            onclick={() => selectPlanOption(i, option)}
                                         >{option}{#if q.recommended === oi}<span class="plan-recommended-badge">recommended</span>{/if}</button>
                                     {/each}
                                 </div>
@@ -1705,7 +2063,7 @@
                                     class="plan-custom-input"
                                     placeholder="Or type a custom answer..."
                                     value={planAnswers[`${planQuestions.id}:${i}`] || ''}
-                                    oninput={(e) => { planAnswers[`${planQuestions.id}:${i}`] = e.currentTarget.value; }}
+                                    oninput={(e) => { planAnswers = { ...planAnswers, [`${planQuestions.id}:${i}`]: e.currentTarget.value }; }}
                                     onkeydown={(e) => { if (e.key === 'Enter' && planAnswers[`${planQuestions.id}:${i}`]?.trim()) submitPlanAnswers(); }}
                                 />
                             {/each}
@@ -1717,6 +2075,20 @@
                                 >Submit answers</button>
                             </div>
                         </div>
+                    {/if}
+                    {#if planApprovalRequests.some(r => !flowSteps.some(st => st.node_id === r.node_id)) || planFeedbackRequests.some(r => !flowSteps.some(st => st.node_id === r.node_id)) || planDocuments.some(d => !flowSteps.some(st => st.node_id === d.node_id)) || [...planRevisingNodes].some(id => !flowSteps.some(st => st.node_id === id))}
+                        {#each planDocuments.filter(d => !flowSteps.some(st => st.node_id === d.node_id)) as doc (doc.node_id)}
+                            {@render planDesignPanel(doc.node_id)}
+                        {/each}
+                        {#each [...planRevisingNodes].filter(id => !flowSteps.some(st => st.node_id === id) && !planDocuments.some(d => d.node_id === id)) as nodeId (nodeId)}
+                            {@render planDesignPanel(nodeId)}
+                        {/each}
+                        {#each planApprovalRequests.filter(r => !flowSteps.some(st => st.node_id === r.node_id)) as approval (approval.id)}
+                            {@render planDesignPanel(approval.node_id)}
+                        {/each}
+                        {#each planFeedbackRequests.filter(r => !flowSteps.some(st => st.node_id === r.node_id)) as feedback (feedback.id)}
+                            {@render planDesignPanel(feedback.node_id)}
+                        {/each}
                     {/if}
                     {#if toolApproval && !flowSteps.some(st => st.node_id === toolApproval.node_id)}
                         <div class="tool-approval-prompt">
@@ -1730,8 +2102,15 @@
                         </div>
                     {/if}
                     {const orphanNarration = $derived(flowNarration.filter(l => !l.node_id || !flowSteps.some(st => st.node_id === l.node_id)))}
-                    {#each orphanNarration as line}
-                        <div class="flow-narration">{@html renderMarkdown(line.message)}</div>
+                    {#each orphanNarration as line, li}
+                        <div class={line.kind === 'brief' ? 'flow-brief-card' : 'flow-narration'}>
+                            {#if line.kind === 'brief'}
+                                {@html renderMarkdown(line.message.replace(/^(Worker brief|Split brief) for "[^"]*": /, ''))}
+                            {:else}
+                                {@html renderMarkdown(line.message)}
+                            {/if}
+                            {#if li === orphanNarration.length - 1}<span class="flow-narration-dots" aria-hidden="true"></span>{/if}
+                        </div>
                     {/each}
                     {#if flowComplete}
                         <div class="flow-complete">{flowOutcome === 'Flow complete' ? '●' : '⚠'} {flowOutcome}</div>
@@ -1777,6 +2156,11 @@
                     <button class="tool-limit-btn tool-conflict-accept" onclick={acceptToolConflict}>I understand, send</button>
                 </div>
             </div>
+        {/if}
+        {#if !pinnedToBottom}
+            <button class="scroll-to-bottom" onclick={smoothScrollToBottom} title="Scroll to bottom">
+                ↓ Scroll to bottom
+            </button>
         {/if}
     </div>
     {#if sending && liveStats}
@@ -1973,15 +2357,23 @@
             <span class="toolbar-sep"></span>
             <button
                 disabled={dispatching || tabLoading}
-                class={["toolbar-btn perm-btn", { "perm-manual": toolPermission === 'manual', "perm-allow": toolPermission !== 'manual' }]}
+                class={["toolbar-btn perm-btn", {
+                    "perm-manual": toolPermission === 'manual',
+                    "perm-assisted": toolPermission === 'assisted',
+                    "perm-allow": toolPermission === 'allow_all',
+                }]}
                 title={toolPermission === 'manual'
-                    ? 'Tool calls: manual — every tool call asks for approval. Click to allow all.'
-                    : 'Tool calls: allow all — the agent runs tools without asking. Click to require manual approval.'}
+                    ? 'Tool calls: manual — every tool call asks for approval. Click for assisted.'
+                    : toolPermission === 'assisted'
+                        ? 'Tool calls: assisted — only destructive calls (e.g. overwriting an existing file) ask for approval. Click to allow all.'
+                        : 'Tool calls: allow all — the agent runs tools without asking. Click to require manual approval.'}
                 onclick={() => {
-                    const next = toolPermission === 'manual' ? 'allow_all' : 'manual';
+                    const next = toolPermission === 'manual' ? 'assisted'
+                        : toolPermission === 'assisted' ? 'allow_all'
+                        : 'manual';
                     toolPermission = next;
                 }}
-            >{toolPermission === 'manual' ? '🔒 Manual' : '🔓 Allow all'}</button>
+            >{toolPermission === 'manual' ? '🔒 Manual' : toolPermission === 'assisted' ? '🛡 Assisted' : '🔓 Allow all'}</button>
             <div class="chat-tool-picker-wrap">
                 <button
                     class={["toolbar-btn", { "chat-tools-filtered": chatDisabledTools.size > 0 }]}
@@ -2000,7 +2392,7 @@
                                     onchange={() => toggleChatTool(tool.name)}
                                 />
                                 <span class="chat-tool-name">{tool.name}</span>
-                                {#if tool.dangerous}<span class="chat-tool-warn">⚠</span>{/if}
+                                {#if tool.dangerous}<span class="chat-tool-warn" title="Dangerous tool — prompts for approval in manual permission mode, unless forced to manual with 🔒">⚠</span>{/if}
                                 {#if enabled}
                                     <button
                                         type="button"
@@ -2213,27 +2605,62 @@
     .messages {
         flex: 1;
         overflow-y: auto;
-        padding: 12px;
+        padding: 16px 20px;
         display: flex;
         flex-direction: column;
-        gap: 8px;
+        gap: 20px;
+        /* Anchor for the floating "Scroll to bottom" bubble. */
+        position: relative;
     }
+    /* Floating bubble shown when the user has scrolled away from the bottom.
+       Sticky so it hovers at the bottom of the visible scroll area. */
+    .scroll-to-bottom {
+        position: sticky;
+        bottom: 8px;
+        align-self: center;
+        margin-top: auto;
+        background: var(--bg-tertiary);
+        border: 1px solid var(--border);
+        border-radius: 999px;
+        color: var(--text);
+        font-size: 11px;
+        font-family: inherit;
+        padding: 5px 14px;
+        cursor: pointer;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+        z-index: 5;
+    }
+    .scroll-to-bottom:hover {
+        border-color: var(--accent);
+        color: var(--accent);
+    }
+    /* Flat message surfaces (no heavy bubble fills), but user messages stay
+       right-aligned and agent messages left-aligned. */
     .message {
         padding: 8px 12px;
         border-radius: 8px;
         max-width: 85%;
+        /* Anchor for the hover action buttons so they position against this
+           message's own boundary, not the messages container. */
+        position: relative;
     }
     .message.user {
         align-self: flex-end;
-        background: var(--accent);
-        color: white;
+        background: var(--bg-tertiary);
+        color: var(--text);
         position: relative;
+        /* Extra breathing room when a new prompt follows a full response. */
+        margin-top: 12px;
+    }
+    .message.assistant {
+        align-self: flex-start;
+        background: var(--bg-tertiary);
     }
 
     /* Delete button: overlays the top-right corner of a user bubble on hover. */
     .delete-btn {
         position: absolute;
-        top: -7px;
+        top: -11px;
         right: 6px;
         width: 18px;
         height: 18px;
@@ -2250,8 +2677,15 @@
         padding: 0;
         box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
     }
-    .message.user:hover .delete-btn {
+    .message.user:hover .delete-btn,
+    .message.assistant:hover .delete-btn {
         display: flex;
+    }
+    /* Agent responses mirror the user bubble: trash top-left, forward
+       bottom-right. */
+    .message.assistant .delete-btn {
+        right: auto;
+        left: 6px;
     }
     .delete-btn:hover:not(:disabled) {
         color: var(--error);
@@ -2262,10 +2696,50 @@
         cursor: not-allowed;
     }
 
+    /* Forward button: bottom-left corner of a message on hover. */
+    .forward-btn {
+        position: absolute;
+        bottom: -11px;
+        left: 6px;
+        width: 18px;
+        height: 18px;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        background: var(--bg-tertiary);
+        border: 1px solid var(--border);
+        border-radius: 50%;
+        color: var(--text-muted);
+        font-size: 10px;
+        line-height: 1;
+        cursor: pointer;
+        padding: 0;
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+    }
+
+    .message.user:hover .forward-btn,
+    .message.assistant:hover .forward-btn {
+        display: flex;
+    }
+    .message.assistant .forward-btn {
+        left: auto;
+        right: 6px;
+    }
+
+    .forward-btn:hover:not(:disabled) {
+        color: var(--accent);
+        border-color: var(--accent);
+    }
+
+    .forward-btn:disabled {
+        opacity: 0.4;
+        cursor: default;
+    }
+
     /* Resend button: overlays the bottom-right corner of a user bubble on hover. */
     .resend-btn {
         position: absolute;
-        bottom: -7px;
+        bottom: -11px;
         right: 6px;
         width: 18px;
         height: 18px;
@@ -2296,20 +2770,109 @@
         opacity: 0.4;
         cursor: default;
     }
-    .message.assistant {
-        align-self: flex-start;
-        background: var(--bg-tertiary);
+
+    /* Forward target picker: appears at the bottom of the message list. */
+    /* Provenance tag on messages forwarded from another chat. */
+    /* "Was forwarded" indicator on the source message: a small double
+       carrot in the top-left corner of the bubble. */
+    .was-forwarded-icon {
+        position: absolute;
+        top: -9px;
+        left: 6px;
+        font-size: 11px;
+        font-weight: 700;
+        letter-spacing: -1px;
+        color: var(--accent);
+        background: var(--bg-secondary);
+        border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+        border-radius: 4px;
+        padding: 0 4px;
+        line-height: 1.3;
+        /* Interactive so the hover tooltip fires; it carries no click action. */
+        cursor: default;
+        z-index: 1;
+    }
+    .forwarded-tag {
+        display: inline-block;
+        font-size: 10px;
+        color: var(--text-muted);
+        background: color-mix(in srgb, var(--accent) 12%, transparent);
+        border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+        border-radius: 4px;
+        padding: 1px 6px;
+        margin-bottom: 4px;
+    }
+    /* Action button shown only on forwarded messages. */
+    .send-to-agent-btn {
+        display: block;
+        margin-top: 6px;
+        background: color-mix(in srgb, var(--success) 15%, transparent);
+        border: 1px solid var(--success);
+        border-radius: 4px;
+        color: var(--success);
+        font-size: 11px;
+        font-family: inherit;
+        padding: 3px 10px;
+        cursor: pointer;
+    }
+    .send-to-agent-btn:hover:not(:disabled) {
+        background: color-mix(in srgb, var(--success) 25%, transparent);
+    }
+    .send-to-agent-btn:disabled {
+        opacity: 0.4;
+        cursor: default;
+    }
+    .forward-picker {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 6px 10px;
+        margin-top: 8px;
+        background: var(--bg);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+    }
+    .forward-picker-label {
+        font-size: 11px;
+        color: var(--text-muted);
+        white-space: nowrap;
+    }
+    .forward-picker select {
+        flex: 1;
+        min-width: 0;
+        background: var(--bg);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        font-size: 11px;
+        font-family: inherit;
+        padding: 3px 6px;
+    }
+    .forward-picker-go,
+    .forward-picker-cancel {
+        background: color-mix(in srgb, var(--accent) 15%, transparent);
+        border: 1px solid var(--accent);
+        border-radius: 4px;
+        color: var(--accent);
+        font-size: 11px;
+        font-family: inherit;
+        padding: 3px 10px;
+        cursor: pointer;
+    }
+    .forward-picker-go:disabled {
+        opacity: 0.4;
+        cursor: default;
+    }
+    .forward-picker-cancel {
+        background: transparent;
+        border-color: var(--border);
+        color: var(--text-muted);
+        padding: 3px 7px;
     }
     .message.error {
         align-self: flex-start;
         background: color-mix(in srgb, var(--error) 12%, var(--bg-secondary));
         color: var(--error);
-    }
-    .role {
-        font-size: 11px;
-        opacity: 0.7;
-        margin-bottom: 4px;
-        text-transform: uppercase;
     }
     .content {
         white-space: pre-wrap;
@@ -2319,19 +2882,20 @@
         white-space: normal;
     }
     .markdown :global(h1), .markdown :global(h2), .markdown :global(h3), .markdown :global(h4) {
-        margin: 8px 0 4px 0;
+        margin: 14px 0 6px 0;
         font-size: 14px;
     }
     .markdown :global(p) {
-        margin: 4px 0;
+        margin: 8px 0;
+        line-height: 1.55;
     }
     .markdown :global(ul), .markdown :global(ol) {
-        margin: 6px 0;
+        margin: 8px 0;
         padding-left: 22px;
     }
     .markdown :global(li) {
         margin: 4px 0;
-        line-height: 1.5;
+        line-height: 1.55;
     }
     /* Nested lists indent further and read as sub-sections. */
     .markdown :global(li > ul), .markdown :global(li > ol) {
@@ -2346,7 +2910,8 @@
         list-style-type: lower-alpha;
     }
     .markdown :global(code) {
-        background: var(--bg);
+        background: var(--bg-tertiary);
+        border: 1px solid var(--border);
         padding: 1px 4px;
         border-radius: 3px;
         font-family: 'JetBrains Mono', 'Fira Code', monospace;
@@ -2360,10 +2925,11 @@
     }
     .markdown :global(pre) {
         background: var(--bg);
-        padding: 8px;
+        border: 1px solid var(--border);
+        padding: 10px 12px;
         border-radius: 6px;
         overflow-x: auto;
-        margin: 6px 0;
+        margin: 10px 0;
     }
     .markdown :global(pre code) {
         background: transparent;
@@ -2643,11 +3209,6 @@
         color: var(--accent);
     }
 
-    .plan-option-recommended {
-        border-color: var(--success);
-        color: var(--success);
-    }
-
     .plan-option-selected {
         background: color-mix(in srgb, var(--success) 18%, var(--bg-secondary));
         border-color: var(--success);
@@ -2683,19 +3244,145 @@
         margin-top: 6px;
     }
     .plan-submit-btn {
-        background: var(--accent);
-        border: none;
+        background: color-mix(in srgb, var(--success) 15%, transparent);
+        border: 1px solid var(--success);
         border-radius: 4px;
-        color: #fff;
+        color: var(--success);
         font-size: 11px;
         font-family: inherit;
         padding: 4px 12px;
         cursor: pointer;
     }
+    .plan-submit-btn:hover {
+        background: color-mix(in srgb, var(--success) 25%, transparent);
+    }
     .plan-submit-btn:disabled {
         opacity: 0.4;
         cursor: default;
     }
+    /* The approval row's Approve button is green, matching the tool-limit
+       extend button's success styling. */
+    .plan-approval-buttons .plan-submit-btn:not(.plan-reject-btn) {
+        background: color-mix(in srgb, var(--success) 15%, transparent);
+        border: 1px solid var(--success);
+        color: var(--success);
+    }
+    .plan-approval-buttons .plan-submit-btn:not(.plan-reject-btn):hover {
+        background: color-mix(in srgb, var(--success) 25%, transparent);
+    }
+
+    .plan-document-card {
+        margin-top: 6px;
+        padding: 8px;
+        background: var(--bg-tertiary);
+        border: 1px solid var(--accent);
+        border-radius: 6px;
+    }
+
+    .plan-document-header {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        width: 100%;
+        background: none;
+        border: none;
+        color: var(--text);
+        font-size: 11px;
+        font-weight: 600;
+        font-family: inherit;
+        padding: 0;
+        cursor: pointer;
+        text-align: left;
+    }
+
+    .plan-section-toggle {
+        margin-left: auto;
+        font-size: 10px;
+        color: var(--text-muted);
+    }
+
+    .plan-approved-badge {
+        font-size: 9px;
+        background: color-mix(in srgb, var(--success) 20%, transparent);
+        color: var(--success);
+        border-radius: 3px;
+        padding: 0 4px;
+    }
+
+    .plan-document-round {
+        font-size: 10px;
+        color: var(--text-muted);
+        margin: 4px 0;
+    }
+
+    .plan-document-body {
+        font-size: 11px;
+        max-height: 320px;
+        overflow-y: auto;
+        border-top: 1px solid var(--border);
+        padding-top: 6px;
+    }
+
+    .plan-feedback-row {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        margin-top: 6px;
+    }
+
+    .plan-feedback-input {
+        display: block;
+        width: 100%;
+        box-sizing: border-box;
+        background: var(--bg-secondary);
+        border: 1px solid var(--border);
+        border-radius: 4px;
+        color: var(--text);
+        font-size: 10px;
+        font-family: inherit;
+        padding: 3px 6px;
+        resize: vertical;
+    }
+
+    .plan-feedback-row .plan-submit-btn {
+        align-self: flex-end;
+    }
+
+    .plan-approval-row {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        margin-top: 6px;
+        border-top: 1px solid var(--border);
+        padding-top: 6px;
+    }
+
+    .plan-revising-status {
+        font-size: 11px;
+        color: var(--text-muted);
+        padding: 4px 0;
+    }
+
+    .plan-approval-message {
+        font-size: 11px;
+        color: var(--text);
+    }
+
+    .plan-approval-buttons {
+        display: flex;
+        justify-content: flex-end;
+        gap: 6px;
+    }
+
+    .plan-reject-btn {
+        background: color-mix(in srgb, var(--warning, #e0af68) 15%, transparent);
+        border: 1px solid var(--warning, #e0af68);
+        color: var(--warning, #e0af68);
+    }
+    .plan-reject-btn:hover {
+        background: color-mix(in srgb, var(--warning, #e0af68) 25%, transparent);
+    }
+
     .tool-approval-text {
         font-size: 11px;
         color: var(--text);
@@ -2715,6 +3402,10 @@
     .perm-btn.perm-manual {
         border-color: var(--warning);
         color: var(--warning);
+    }
+    .perm-btn.perm-assisted {
+        border-color: var(--accent, #6a9fd8);
+        color: var(--accent, #6a9fd8);
     }
     .perm-btn.perm-allow {
         border-color: var(--error);
@@ -2832,6 +3523,20 @@
         to { transform: rotate(360deg); }
     }
 
+    /* Worker/split briefs: bordered card matching the plan document card so
+       the brief doesn't bleed into surrounding flow-progress styling. */
+    .flow-brief-card {
+        margin: 6px 0 6px 2px;
+        padding: 8px 10px;
+        background: var(--bg-tertiary);
+        border: 1px solid var(--accent);
+        border-radius: 6px;
+        font-size: 12px;
+        color: var(--text);
+    }
+    .flow-brief-card :global(p) { margin: 4px 0; }
+    .flow-brief-card :global(ul), .flow-brief-card :global(ol) { margin: 4px 0; padding-left: 20px; }
+    .flow-brief-card :global(pre) { margin: 4px 0; }
     .flow-narration {
         padding: 2px 0 2px 4px;
         color: var(--text-muted);
@@ -2839,6 +3544,22 @@
         border-left: 2px solid var(--border);
         margin: 2px 0 2px 2px;
         padding-left: 8px;
+    }
+    /* Animated ellipsis appended to the latest narration line while its
+       step is still running, so it is clear work is in progress. */
+    .flow-narration-dots::after {
+        content: '';
+        display: inline-block;
+        width: 1.2em;
+        text-align: left;
+        animation: flow-dots 1.5s steps(4, end) infinite;
+    }
+    @keyframes flow-dots {
+        0%   { content: ''; }
+        25%  { content: '.'; }
+        50%  { content: '..'; }
+        75%  { content: '...'; }
+        100% { content: ''; }
     }
     .flow-step-response {
         padding: 4px 0 4px 4px;

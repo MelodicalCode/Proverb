@@ -646,12 +646,12 @@
     // ---- palette / node creation ----
 
     const PALETTE = [
-        { type: 'input', label: 'Start', title: 'Start node — entry point the chat window hits' },
-        { type: 'plan', label: 'Plan', title: 'Plan node — probes the user with clarifying questions before proceeding' },
-        { type: 'step', label: 'Step', title: 'Process gate / step' },
-        { type: 'review', label: 'Review', title: 'Review gate — results sent back to the main model for approval before continuing' },
-        { type: 'decision', label: 'Decision', title: 'Decision branch' },
-        { type: 'output', label: 'Finish', title: 'Finish node' },
+        { type: 'input', label: 'Start', title: 'Start node — the entry point of the flow. The chat window hits this node to begin execution; its instruction becomes the initial mission handed to the first downstream node.' },
+        { type: 'plan', label: 'Plan', title: 'Plan node — probes the user with clarifying questions before proceeding. Use it when the mission is ambiguous and the agent should ask instead of guessing; the flow pauses until the user answers, then continues with their input folded into the context.' },
+        { type: 'step', label: 'Step', title: 'Step node — the general-purpose work unit. Executes an instruction with the available tools (file read/write/edit, search, web, terminal, screenshot), streams its reasoning, and passes its output downstream. This is where features get built and tasks get done.' },
+        { type: 'review', label: 'Review', title: 'Review gate — judges whether the previous work satisfies the mission. The result is sent back to the model for a PASS/FAIL verdict; a FAIL can loop the flow back to a step node for rework (bounded retries). Optionally verifies visually via screenshot. This is the accountability gate for "does it actually work?"' },
+        { type: 'decision', label: 'Decision', title: 'Decision branch — a yes/no routing point. The model evaluates the condition and the flow follows the Yes or No edge accordingly. Use it to fork the flow into different paths based on what was found or decided upstream.' },
+        { type: 'output', label: 'Finish', title: 'Finish node — terminates the flow and delivers the final answer to the user. It composes a user-facing response from the accumulated work (no further tool calls) and marks the run complete.' },
     ];
 
     // Per-type node dimensions: the single source of truth for node sizing.
@@ -2514,7 +2514,7 @@
                                     <span class="tool-panel-name">{tool.name}</span>
                                     <span class="tool-panel-category">{tool.category}</span>
                                     {#if tool.dangerous}
-                                        <span class="tool-panel-danger" title="Requires approval">⚠</span>
+                                        <span class="tool-panel-danger" title="Dangerous tool — prompts for approval in manual permission mode, unless forced to manual with 🔒">⚠</span>
                                     {/if}
                                 </label>
                             {/each}

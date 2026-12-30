@@ -208,7 +208,7 @@ fn store_api_key(id: &str, key: &str) -> Result<(), String> {
 
 /// Read an API key for a custom server: keyring first, then the plaintext
 /// fallback field. Returns None when no key is stored anywhere.
-fn load_api_key(id: &str) -> Option<String> {
+pub(crate) fn load_api_key(id: &str) -> Option<String> {
     if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, id) {
         if let Ok(key) = entry.get_password() {
             if !key.trim().is_empty() {
@@ -287,7 +287,7 @@ fn save_custom_servers(servers: &[CustomServerConfig]) -> Result<(), String> {
 }
 
 /// Find a custom server by id.
-fn find_custom_server(id: &str) -> Option<CustomServerConfig> {
+pub(crate) fn find_custom_server(id: &str) -> Option<CustomServerConfig> {
     load_custom_servers().into_iter().find(|s| s.id == id)
 }
 
