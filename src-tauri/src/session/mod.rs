@@ -2,7 +2,7 @@ use crate::model::ChatMessage;
 use futures::StreamExt;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tauri::Emitter;
 
@@ -57,6 +57,21 @@ pub struct SessionState {
     pub(crate) db: Mutex<Connection>,
 }
 
+/// Process-wide handle to the session store, registered at startup so modules
+/// outside the Tauri command layer (e.g. the flow runner's tool engine) can
+/// read chat history without needing Tauri state injection.
+static GLOBAL_SESSION_STATE: OnceLock<Arc<SessionState>> = OnceLock::new();
+
+/// Register the session store at startup (idempotent; first call wins).
+pub fn init_global_session_state(state: Arc<SessionState>) {
+    let _ = GLOBAL_SESSION_STATE.set(state);
+}
+
+/// The process-wide session store, if initialized.
+pub fn global_session_state() -> Option<Arc<SessionState>> {
+    GLOBAL_SESSION_STATE.get().cloned()
+}
+
 impl SessionState {
     pub fn new() -> Result<Self, String> {
         let dir = dirs::data_dir()
@@ -106,7 +121,7 @@ fn now() -> String {
 }
 
 #[tauri::command]
-pub async fn create_session(state: tauri::State<'_, SessionState>, title: String) -> Result<Session, String> {
+pub async fn create_session(state: tauri::State<'_, std::sync::Arc<SessionState>>, title: String) -> Result<Session, String> {
     let id = uuid::Uuid::new_v4().to_string();
     let ts = now();
     let db = state.db.lock().unwrap();
@@ -134,7 +149,7 @@ pub async fn create_session(state: tauri::State<'_, SessionState>, title: String
 /// Rename a session (chat tab title).
 #[tauri::command]
 pub async fn rename_session(
-    state: tauri::State<'_, SessionState>,
+    state: tauri::State<'_, std::sync::Arc<SessionState>>,
     session_id: String,
     title: String,
 ) -> Result<(), String> {
@@ -150,7 +165,7 @@ pub async fn rename_session(
 /// Set (or clear, with None) the repository a session targets.
 #[tauri::command]
 pub async fn set_session_repo(
-    state: tauri::State<'_, SessionState>,
+    state: tauri::State<'_, std::sync::Arc<SessionState>>,
     session_id: String,
     repo_name: Option<String>,
     repo_path: Option<String>,
@@ -168,7 +183,7 @@ pub async fn set_session_repo(
 /// Set (or clear, with None) the AI server a session points at.
 #[tauri::command]
 pub async fn set_session_server(
-    state: tauri::State<'_, SessionState>,
+    state: tauri::State<'_, std::sync::Arc<SessionState>>,
     session_id: String,
     server: Option<String>,
 ) -> Result<(), String> {
@@ -184,7 +199,7 @@ pub async fn set_session_server(
 /// Set (or clear, with None) the flow a session routes messages through.
 #[tauri::command]
 pub async fn set_session_flow(
-    state: tauri::State<'_, SessionState>,
+    state: tauri::State<'_, std::sync::Arc<SessionState>>,
     session_id: String,
     flow_id: Option<String>,
 ) -> Result<(), String> {
@@ -201,7 +216,7 @@ pub async fn set_session_flow(
 /// switches and app restarts. An empty list clears it.
 #[tauri::command]
 pub async fn set_session_disabled_tools(
-    state: tauri::State<'_, SessionState>,
+    state: tauri::State<'_, std::sync::Arc<SessionState>>,
     session_id: String,
     disabled: Vec<String>,
 ) -> Result<(), String> {
@@ -220,7 +235,7 @@ pub async fn set_session_disabled_tools(
 /// clears it.
 #[tauri::command]
 pub async fn set_session_forced_manual_tools(
-    state: tauri::State<'_, SessionState>,
+    state: tauri::State<'_, std::sync::Arc<SessionState>>,
     session_id: String,
     forced: Vec<String>,
 ) -> Result<(), String> {
@@ -237,7 +252,7 @@ pub async fn set_session_forced_manual_tools(
 /// Read the flow a session routes messages through (None = direct AI calls).
 #[tauri::command]
 pub async fn get_session_flow(
-    state: tauri::State<'_, SessionState>,
+    state: tauri::State<'_, std::sync::Arc<SessionState>>,
     session_id: String,
 ) -> Result<Option<String>, String> {
     let db = state.db.lock().unwrap();
@@ -254,7 +269,7 @@ pub async fn get_session_flow(
 /// Close a session (tab) so it isn't restored on the next launch.
 #[tauri::command]
 pub async fn close_session(
-    state: tauri::State<'_, SessionState>,
+    state: tauri::State<'_, std::sync::Arc<SessionState>>,
     session_id: String,
 ) -> Result<(), String> {
     {
@@ -279,7 +294,7 @@ pub async fn close_session(
 }
 
 #[tauri::command]
-pub async fn list_sessions(state: tauri::State<'_, SessionState>) -> Result<Vec<Session>, String> {
+pub async fn list_sessions(state: tauri::State<'_, std::sync::Arc<SessionState>>) -> Result<Vec<Session>, String> {
     let db = state.db.lock().unwrap();
     let mut stmt = db
         .prepare(
@@ -330,7 +345,7 @@ pub async fn list_sessions(state: tauri::State<'_, SessionState>) -> Result<Vec<
 
 #[tauri::command]
 pub async fn get_session_messages(
-    state: tauri::State<'_, SessionState>,
+    state: tauri::State<'_, std::sync::Arc<SessionState>>,
     session_id: String,
 ) -> Result<Vec<StoredMessage>, String> {
     let db = state.db.lock().unwrap();
@@ -362,7 +377,7 @@ pub async fn get_session_messages(
 /// window size. Used by the chat's context ring indicator.
 #[tauri::command]
 pub async fn get_session_context_usage(
-    state: tauri::State<'_, SessionState>,
+    state: tauri::State<'_, std::sync::Arc<SessionState>>,
     session_id: String,
     server: Option<String>,
 ) -> Result<serde_json::Value, String> {
@@ -404,7 +419,7 @@ pub async fn get_session_context_usage(
 /// delete-prompt button).
 #[tauri::command]
 pub async fn delete_message(
-    state: tauri::State<'_, SessionState>,
+    state: tauri::State<'_, std::sync::Arc<SessionState>>,
     session_id: String,
     timestamp: String,
 ) -> Result<(), String> {
@@ -422,7 +437,7 @@ pub async fn delete_message(
 /// refresh the target tab.
 #[tauri::command]
 pub async fn forward_message(
-    state: tauri::State<'_, SessionState>,
+    state: tauri::State<'_, std::sync::Arc<SessionState>>,
     session_id: String,
     role: String,
     content: String,
@@ -770,7 +785,7 @@ fn estimate_tokens(text: &str) -> usize {
 #[tauri::command]
 pub async fn send_message(
     app: tauri::AppHandle,
-    state: tauri::State<'_, SessionState>,
+    state: tauri::State<'_, std::sync::Arc<SessionState>>,
     session_id: String,
     content: String,
     server: Option<String>,
@@ -885,7 +900,15 @@ pub async fn send_message(
              Current date and time: {}. \
              You have tools available: you can be given web page content or search results \
              by the user. When the user shares a URL or asks you to search, use the provided \
-             content to answer accurately. Format responses in Markdown.",
+             content to answer accurately. Format responses in Markdown. \
+             VALIDATE BEFORE FIXING: this applies ONLY when the user reports a problem, \
+             bug, or defect — not when they ask you to build or create something new. When \
+             a problem is reported, first reproduce and verify it against the actual \
+             application state — inspect the real data, run the code, or use the \
+             state-inspection tools (get_proverb_state, get_flow_graph) to observe what is \
+             really happening. Acknowledge the user's report with the concrete evidence you \
+             observed, then fix it. Never make speculative changes based on an unverified \
+             description of the problem; guessing causes fix loops.",
             now.format("%A, %B %d, %Y at %I:%M %p %Z")
         ),
     };
@@ -1032,7 +1055,7 @@ pub async fn send_message(
 
 #[tauri::command]
 pub async fn compress_session(
-    state: tauri::State<'_, SessionState>,
+    state: tauri::State<'_, std::sync::Arc<SessionState>>,
     session_id: String,
 ) -> Result<Session, String> {
     // TODO: summarize old messages with the model and replace history

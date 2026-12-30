@@ -15,7 +15,10 @@ use tauri::Manager;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let session_state = session::SessionState::new().expect("failed to init session db");
+    let session_state = std::sync::Arc::new(session::SessionState::new().expect("failed to init session db"));
+    // Register the session store process-wide so the flow runner's tool engine
+    // (search_chat_history) can read chat history without Tauri state.
+    session::init_global_session_state(std::sync::Arc::clone(&session_state));
     tauri::Builder::default()
         .manage(monitor::MonitorState::new())
         .manage(terminal::TerminalState::new())
@@ -136,6 +139,8 @@ pub fn run() {
             server::get_server_model,
             server::switch_server_model,
             server::download_server_model,
+            server::install_server,
+            server::update_server,
             server::fetch_available_models,
             server::get_server_config,
             server::save_server_config,
@@ -151,6 +156,8 @@ pub fn run() {
             server::resolve_chat_server,
             server::get_default_server,
             server::save_default_server,
+            server::get_stt_endpoint,
+            server::save_stt_endpoint,
             server::get_agent_canvas_settings,
             server::save_agent_canvas_settings,
             server::check_server_available,
@@ -179,6 +186,8 @@ pub fn run() {
             flow_runner::resolve_plan_questions,
             flow_runner::resolve_plan_feedback,
             flow_runner::resolve_plan_approval,
+            flow_runner::resolve_user_confirmation,
+            flow_runner::resolve_instruction_proposal,
             // Terminal
             terminal::spawn_terminal,
             terminal::write_terminal,
@@ -230,10 +239,20 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             // Kill servers started by Proverb when the app exits;
-            // externally-started servers are left running.
+            // externally-started servers are left running. In dev builds with
+            // dev mode enabled, the servers Proverb started are ALSO left
+            // running, so an external dev session (e.g. `npm run tauri dev`)
+            // can take over without restarting them. Dev mode is debug-only
+            // and never present in production builds.
             if matches!(event, tauri::RunEvent::Exit | tauri::RunEvent::ExitRequested { .. }) {
-                let state = app.state::<server::ServerState>();
-                state.shutdown_all();
+                #[cfg(debug_assertions)]
+                let dev_mode = server::load_settings().dev_mode;
+                #[cfg(not(debug_assertions))]
+                let dev_mode = false;
+                if !dev_mode {
+                    let state = app.state::<server::ServerState>();
+                    state.shutdown_all();
+                }
                 app.state::<terminal::TerminalState>().shutdown(app);
             }
         });

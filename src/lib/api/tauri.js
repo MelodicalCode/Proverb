@@ -18,6 +18,7 @@ export const api = {
     getSessionContextUsage: (sessionId, server = null) => invoke('get_session_context_usage', { sessionId, server }),
     sendMessage: (sessionId, content, server = null, flowId = null, toolPermission = 'manual') => invoke('send_message', { sessionId, content, server, flowId, toolPermission }),
     compressSession: (sessionId) => invoke('compress_session', { sessionId }),
+    /** @param {string} sessionId @param {string} repoName @param {string} repoPath @param {string | null} [repoBranch] */
     setSessionRepo: (sessionId, repoName, repoPath, repoBranch = null) => invoke('set_session_repo', { sessionId, repoName, repoPath, repoBranch }),
     setSessionServer: (sessionId, server = null) => invoke('set_session_server', { sessionId, server }),
     setSessionFlow: (sessionId, flowId = null) => invoke('set_session_flow', { sessionId, flowId }),
@@ -33,8 +34,10 @@ export const api = {
     getActiveModel: () => invoke('get_active_model'),
 
     // Servers
+    /** @returns {Promise<Array<{ name: string, running: boolean, installed: boolean, update_available: { current: string, latest: string, commits_behind: number | null } | null, url: string, pid: number | null, started_by: string, status_message: string }>>} */
     listServers: () => invoke('list_servers'),
     probeServerModels: (url, apiKey = null, serverId = null) => invoke('probe_server_models', { url, apiKey, serverId }),
+    /** @param {string} url @param {string | null} [apiKey] @param {string | null} [serverId] */
     listCustomServerModels: (url, apiKey = null, serverId = null) => invoke('list_custom_server_models', { url, apiKey, serverId }),
     startServer: (name) => invoke('start_server', { name }),
     stopServer: (name) => invoke('stop_server', { name }),
@@ -44,9 +47,17 @@ export const api = {
     getServerModel: (name) => invoke('get_server_model', { name }),
     switchServerModel: (name, model, configFile) => invoke('switch_server_model', { name, model, configFile }),
     downloadServerModel: (name, model) => invoke('download_server_model', { name, model }),
+    /** @param {string} name */
+    installServer: (name) => invoke('install_server', { name }),
+    /** @param {string} name */
+    updateServer: (name) => invoke('update_server', { name }),
     fetchAvailableModels: (name) => invoke('fetch_available_models', { name }),
     getServerConfig: (name) => invoke('get_server_config', { name }),
     saveServerConfig: (name, config) => invoke('save_server_config', { name, config }),
+    /** @returns {Promise<{ name: string, url: string, api_key: string | null, model: string } | null>} */
+    getSttEndpoint: () => invoke('get_stt_endpoint'),
+    /** @param {{ name: string, url: string, api_key: string | null, model: string } | null} config */
+    saveSttEndpoint: (config) => invoke('save_stt_endpoint', { config }),
     saveServerConfigAsNew: (name, config, newFilename) => invoke('save_server_config_as_new', { name, config, newFilename }),
     listBasaltConfigs: () => invoke('list_basalt_configs'),
     getBasaltConfigModels: () => invoke('get_basalt_config_models'),
@@ -105,6 +116,21 @@ export const api = {
      * @param {string | null} feedback - Optional rejection feedback.
      */
     resolvePlanApproval: (id, approved, feedback = null) => invoke('resolve_plan_approval', { id, approved, feedback }),
+    /**
+     * Answer a pending user-confirmation request raised by any node.
+     * @param {string} id - The confirmation request id.
+     * @param {boolean} approved - True to confirm; false to redirect.
+     * @param {string | null} feedback - Optional redirect feedback.
+     */
+    resolveUserConfirmation: (id, approved, feedback = null) => invoke('resolve_user_confirmation', { id, approved, feedback }),
+    /**
+     * Answer a pending instruction-append proposal raised by a node.
+     * @param {string} id - The proposal request id.
+     * @param {boolean} approved - True to append; false to reject.
+     * @param {string | null} feedback - On approval: extra text the user wants
+     *   appended alongside the proposal. On rejection: redirect feedback.
+     */
+    resolveInstructionProposal: (id, approved, feedback = null) => invoke('resolve_instruction_proposal', { id, approved, feedback }),
 
     // Terminal
     spawnTerminal: (cols, rows) => invoke('spawn_terminal', { cols, rows }),
@@ -150,6 +176,7 @@ export const api = {
     gitCurrentBranch: (repoPath) => invoke('git_current_branch', { repoPath }),
     gitCheckout: (repoPath, branch) => invoke('git_checkout', { repoPath, branch }),
     gitFetchBranches: (repoPath) => invoke('git_fetch_branches', { repoPath }),
+    /** @param {string} repoPath @param {string} branch @param {string | null} [base] */
     gitCreateBranch: (repoPath, branch, base = null) => invoke('git_create_branch', { repoPath, branch, base }),
     gitListRemoteBranches: (repoPath) => invoke('git_list_remote_branches', { repoPath }),
     listSubdirectories: (path) => invoke('list_subdirectories', { path }),

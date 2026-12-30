@@ -607,6 +607,10 @@
     let unlistenPlanApproval = null;
     /** @type {(() => void) | null} */
     let unlistenPlanFeedback = null;
+    /** @type {(() => void) | null} */
+    let unlistenUserConfirmation = null;
+    /** @type {(() => void) | null} */
+    let unlistenInstructionProposal = null;
     // Flow-mode progress: [{ node_id, node_label, node_type, status: 'pending'|'running'|'done' }]
     let flowSteps = $state([]);
     // Flow manager narration lines shown alongside the progress list.
@@ -638,6 +642,20 @@
     let planDocuments = $state([]);
     /** @type {{id: string, node_id: string, node_label?: string, document?: string, message?: string}[]} */
     let planApprovalRequests = $state([]);
+    // User-confirmation requests raised by ANY node via the
+    // request_user_confirmation tool: the flow blocks until the user
+    // confirms or redirects with feedback.
+    /** @type {{id: string, node_id: string, node_label?: string, message?: string}[]} */
+    let userConfirmationRequests = $state([]);
+    /** @type {Record<string, string>} */
+    let userConfirmationDrafts = $state({});
+    // Instruction-append proposals raised by a node via the
+    // update_node_instruction tool: the flow blocks until the user approves
+    // (optionally adding their own text) or rejects. Append-only.
+    /** @type {{id: string, node_id: string, node_label?: string, target_node_id?: string, addition?: string, reason?: string}[]} */
+    let instructionProposals = $state([]);
+    /** @type {Record<string, string>} */
+    let instructionProposalDrafts = $state({});
     /** @type {{id: string, node_id: string, node_label?: string, round?: number}[]} */
     let planFeedbackRequests = $state([]);
     let approvedPlanNodes = $state(new Set());
@@ -1457,6 +1475,24 @@
                     planFeedbackRequests = updatePendingPrompts(planFeedbackRequests, event.payload);
                     scrollToBottom();
                 });
+                unlistenUserConfirmation = await listen(`chat://user-confirmation/${s.id}`, (event) => {
+                    const p = event.payload || {};
+                    if (p.resolved) {
+                        userConfirmationRequests = userConfirmationRequests.filter(r => r.id !== p.id);
+                        return;
+                    }
+                    userConfirmationRequests = updatePendingPrompts(userConfirmationRequests, p);
+                    scrollToBottom();
+                });
+                unlistenInstructionProposal = await listen(`chat://instruction-proposal/${s.id}`, (event) => {
+                    const p = event.payload || {};
+                    if (p.resolved) {
+                        instructionProposals = instructionProposals.filter(r => r.id !== p.id);
+                        return;
+                    }
+                    instructionProposals = updatePendingPrompts(instructionProposals, p);
+                    scrollToBottom();
+                });
             }
 
             if (run.cancelled) return;
@@ -1510,11 +1546,15 @@
         if (unlistenPlanDocument) { unlistenPlanDocument(); unlistenPlanDocument = null; }
         if (unlistenPlanApproval) { unlistenPlanApproval(); unlistenPlanApproval = null; }
         if (unlistenPlanFeedback) { unlistenPlanFeedback(); unlistenPlanFeedback = null; }
+        if (unlistenUserConfirmation) { unlistenUserConfirmation(); unlistenUserConfirmation = null; }
+        if (unlistenInstructionProposal) { unlistenInstructionProposal(); unlistenInstructionProposal = null; }
         toolApprovals = [];
         toolLimitPrompts = [];
         planQuestionRequests = [];
         planApprovalRequests = [];
         planFeedbackRequests = [];
+        userConfirmationRequests = [];
+        instructionProposals = [];
     }
 
     function cleanupListeners() {
@@ -1536,7 +1576,7 @@
     }
 
     function branchNeedsInput(branch) {
-        const pending = [...toolLimitPrompts, ...toolApprovals, ...planQuestionRequests, ...planApprovalRequests, ...planFeedbackRequests];
+        const pending = [...toolLimitPrompts, ...toolApprovals, ...planQuestionRequests, ...planApprovalRequests, ...planFeedbackRequests, ...userConfirmationRequests, ...instructionProposals];
         const ids = new Set(branch.steps.map(step => step.node_id));
         let previousSize;
         do {
@@ -1666,6 +1706,38 @@
                 }
             }
         } catch (e) { console.error('Failed to resolve plan approval:', e); }
+    }
+
+    // Answer a pending user-confirmation request raised by any node. The
+    // user confirms (the node proceeds) or redirects with feedback (the node
+    // re-evaluates). Never automatic.
+    /** @param {boolean} approved @param {{id: string, node_id: string}} req */
+    async function resolveUserConfirmation(approved, req) {
+        if (!session || !req || activeDispatch?.cancelled) return;
+        const run = activeDispatch;
+        const feedback = approved ? null : (userConfirmationDrafts[req.id] || '').trim() || null;
+        try {
+            await api.resolveUserConfirmation(req.id, approved, feedback);
+            if (activeDispatch === run) {
+                userConfirmationRequests = removePendingPrompt(userConfirmationRequests, req);
+            }
+        } catch (e) { console.error('Failed to resolve user confirmation:', e); }
+    }
+
+    // Answer a pending instruction-append proposal. On approval the user's
+    // draft text (if any) is sent alongside as an ADDITION — the backend
+    // appends both to the node's instruction set; it never overwrites.
+    /** @param {boolean} approved @param {{id: string, node_id: string}} req */
+    async function resolveInstructionProposal(approved, req) {
+        if (!session || !req || activeDispatch?.cancelled) return;
+        const run = activeDispatch;
+        const feedback = (instructionProposalDrafts[req.id] || '').trim() || null;
+        try {
+            await api.resolveInstructionProposal(req.id, approved, feedback);
+            if (activeDispatch === run) {
+                instructionProposals = removePendingPrompt(instructionProposals, req);
+            }
+        } catch (e) { console.error('Failed to resolve instruction proposal:', e); }
     }
 
     // The latest design document for a flow-progress node, if any.
@@ -1883,12 +1955,12 @@
                                 {/if}
                                 <span class="flow-section-toggle">{collapsedSections[st.node_id] ? '▸' : '▾'}</span>
                             </button>
-                            {#if !collapsedSections[st.node_id] || toolLimitPrompts.some(p => p.node_id === st.node_id) || toolApprovals.some(p => p.node_id === st.node_id) || planQuestions?.node_id === st.node_id || planApprovalRequests.some(p => p.node_id === st.node_id) || planFeedbackRequests.some(p => p.node_id === st.node_id) || parallelBranches(flowSteps, st.node_id).some(branchNeedsInput)}
+                            {#if !collapsedSections[st.node_id] || toolLimitPrompts.some(p => p.node_id === st.node_id) || toolApprovals.some(p => p.node_id === st.node_id) || planQuestions?.node_id === st.node_id || planApprovalRequests.some(p => p.node_id === st.node_id) || planFeedbackRequests.some(p => p.node_id === st.node_id) || userConfirmationRequests.some(p => p.node_id === st.node_id) || instructionProposals.some(p => p.node_id === st.node_id) || parallelBranches(flowSteps, st.node_id).some(branchNeedsInput)}
                                 {#if st.response}
                                     <div class="flow-step-response markdown">{@html renderMarkdown(st.response)}</div>
                                 {/if}
                                 {#each narrationForStep as line, li}
-                                    <div class={line.kind === 'brief' ? 'flow-brief-card' : 'flow-narration'}>
+                                    <div class={line.kind === 'brief' ? 'flow-brief-card' : line.kind === 'loop-warning' ? 'flow-loop-warning' : 'flow-narration'}>
                                         {#if line.kind === 'brief'}
                                             {@html renderMarkdown(line.message.replace(/^(Worker brief|Split brief) for "[^"]*": /, ''))}
                                         {:else}
@@ -1952,9 +2024,53 @@
                                     </div>
                                 {/if}
                                 {@render planDesignPanel(st.node_id)}
+                                {@render userConfirmationPanel(st.node_id)}
+                                {@render instructionProposalPanel(st.node_id)}
                                 {@render progressBranches(st.node_id)}
                             {/if}
                         </div>
+                    {/snippet}
+                    {#snippet userConfirmationPanel(/** @type {string} */ nodeId)}
+                        {const confirmation = $derived(userConfirmationRequests.find(r => r.node_id === nodeId) || null)}
+                        {#if confirmation}
+                            <div class="plan-approval-row user-confirmation-row">
+                                <div class="plan-approval-message">🙋 {confirmation.node_label || 'Agent'} needs your confirmation: {confirmation.message || 'The agent needs you to confirm what it observed.'}</div>
+                                <textarea
+                                    class="plan-feedback-input"
+                                    placeholder="Optional correction or redirect..."
+                                    rows="2"
+                                    value={userConfirmationDrafts[confirmation.id] || ''}
+                                    oninput={(e) => { userConfirmationDrafts = { ...userConfirmationDrafts, [confirmation.id]: e.currentTarget.value }; }}
+                                ></textarea>
+                                <div class="plan-approval-buttons">
+                                    <button class="plan-submit-btn" onclick={() => resolveUserConfirmation(true, confirmation)}>Yes, that's it</button>
+                                    <button class="plan-submit-btn plan-reject-btn" onclick={() => resolveUserConfirmation(false, confirmation)}>Not quite — feedback</button>
+                                </div>
+                            </div>
+                        {/if}
+                    {/snippet}
+                    {#snippet instructionProposalPanel(/** @type {string} */ nodeId)}
+                        {const proposal = $derived(instructionProposals.find(r => r.node_id === nodeId) || null)}
+                        {#if proposal}
+                            <div class="plan-approval-row instruction-proposal-row">
+                                <div class="plan-approval-message">📌 {proposal.node_label || 'Agent'} wants to append a lesson to the instruction set{proposal.target_node_id && proposal.target_node_id !== proposal.node_id ? ` of node "${proposal.target_node_id}"` : ''}:</div>
+                                <div class="instruction-proposal-addition">{proposal.addition || '(no text)'}</div>
+                                {#if proposal.reason}
+                                    <div class="instruction-proposal-reason">Why: {proposal.reason}</div>
+                                {/if}
+                                <textarea
+                                    class="plan-feedback-input"
+                                    placeholder="Optional: add your own text to append alongside this..."
+                                    rows="2"
+                                    value={instructionProposalDrafts[proposal.id] || ''}
+                                    oninput={(e) => { instructionProposalDrafts = { ...instructionProposalDrafts, [proposal.id]: e.currentTarget.value }; }}
+                                ></textarea>
+                                <div class="plan-approval-buttons">
+                                    <button class="plan-submit-btn" onclick={() => resolveInstructionProposal(true, proposal)}>Approve — append it</button>
+                                    <button class="plan-submit-btn plan-reject-btn" onclick={() => resolveInstructionProposal(false, proposal)}>Reject</button>
+                                </div>
+                            </div>
+                        {/if}
                     {/snippet}
                     {#snippet planDesignPanel(/** @type {string} */ nodeId)}
                         {const doc = $derived(planDocumentFor(nodeId))}
@@ -2076,7 +2192,7 @@
                             </div>
                         </div>
                     {/if}
-                    {#if planApprovalRequests.some(r => !flowSteps.some(st => st.node_id === r.node_id)) || planFeedbackRequests.some(r => !flowSteps.some(st => st.node_id === r.node_id)) || planDocuments.some(d => !flowSteps.some(st => st.node_id === d.node_id)) || [...planRevisingNodes].some(id => !flowSteps.some(st => st.node_id === id))}
+                    {#if planApprovalRequests.some(r => !flowSteps.some(st => st.node_id === r.node_id)) || planFeedbackRequests.some(r => !flowSteps.some(st => st.node_id === r.node_id)) || planDocuments.some(d => !flowSteps.some(st => st.node_id === d.node_id)) || [...planRevisingNodes].some(id => !flowSteps.some(st => st.node_id === id)) || userConfirmationRequests.some(r => !flowSteps.some(st => st.node_id === r.node_id)) || instructionProposals.some(r => !flowSteps.some(st => st.node_id === r.node_id))}
                         {#each planDocuments.filter(d => !flowSteps.some(st => st.node_id === d.node_id)) as doc (doc.node_id)}
                             {@render planDesignPanel(doc.node_id)}
                         {/each}
@@ -2088,6 +2204,12 @@
                         {/each}
                         {#each planFeedbackRequests.filter(r => !flowSteps.some(st => st.node_id === r.node_id)) as feedback (feedback.id)}
                             {@render planDesignPanel(feedback.node_id)}
+                        {/each}
+                        {#each userConfirmationRequests.filter(r => !flowSteps.some(st => st.node_id === r.node_id)) as confirmation (confirmation.id)}
+                            {@render userConfirmationPanel(confirmation.node_id)}
+                        {/each}
+                        {#each instructionProposals.filter(r => !flowSteps.some(st => st.node_id === r.node_id)) as proposal (proposal.id)}
+                            {@render instructionProposalPanel(proposal.node_id)}
                         {/each}
                     {/if}
                     {#if toolApproval && !flowSteps.some(st => st.node_id === toolApproval.node_id)}
@@ -2103,7 +2225,7 @@
                     {/if}
                     {const orphanNarration = $derived(flowNarration.filter(l => !l.node_id || !flowSteps.some(st => st.node_id === l.node_id)))}
                     {#each orphanNarration as line, li}
-                        <div class={line.kind === 'brief' ? 'flow-brief-card' : 'flow-narration'}>
+                        <div class={line.kind === 'brief' ? 'flow-brief-card' : line.kind === 'loop-warning' ? 'flow-loop-warning' : 'flow-narration'}>
                             {#if line.kind === 'brief'}
                                 {@html renderMarkdown(line.message.replace(/^(Worker brief|Split brief) for "[^"]*": /, ''))}
                             {:else}
@@ -3357,6 +3479,36 @@
         padding-top: 6px;
     }
 
+    /* User-confirmation requests bubble up with the node's own hue accent. */
+    .user-confirmation-row {
+        border-left: 2px solid #5e8ccb;
+        padding-left: 8px;
+    }
+
+    /* Instruction-append proposals: the agent wants to grow a node's
+       instruction set. Append-only, so the card shows the exact text. */
+    .instruction-proposal-row {
+        border-left: 2px solid #e0af68;
+        padding-left: 8px;
+    }
+
+    .instruction-proposal-addition {
+        margin: 4px 0;
+        padding: 6px 8px;
+        background: var(--bg-tertiary);
+        border-radius: 4px;
+        font-family: var(--font-mono, monospace);
+        font-size: 12px;
+        white-space: pre-wrap;
+        word-break: break-word;
+    }
+
+    .instruction-proposal-reason {
+        font-size: 11px;
+        color: var(--text-muted);
+        margin-bottom: 4px;
+    }
+
     .plan-revising-status {
         font-size: 11px;
         color: var(--text-muted);
@@ -3544,6 +3696,17 @@
         border-left: 2px solid var(--border);
         margin: 2px 0 2px 2px;
         padding-left: 8px;
+    }
+    /* Loop-prevention interruption line: warning color so the user sees
+       the agent was stopped for repeating itself. */
+    .flow-loop-warning {
+        padding: 4px 8px;
+        color: var(--warning);
+        border-left: 2px solid var(--warning);
+        background: color-mix(in srgb, var(--warning) 8%, transparent);
+        border-radius: 0 4px 4px 0;
+        margin: 4px 0 4px 2px;
+        font-size: 12px;
     }
     /* Animated ellipsis appended to the latest narration line while its
        step is still running, so it is clear work is in progress. */

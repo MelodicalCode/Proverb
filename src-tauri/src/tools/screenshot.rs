@@ -105,7 +105,10 @@ pub async fn capture_screen(session_id: Option<&str>) -> Result<Screenshot, Stri
         };
     }
     Err(
-        "No screen capture tool found. Install grim (Wayland) or scrot/import (X11).".to_string(),
+        "No screen capture tool found. Install one of:\n\
+         • Wayland: sudo apt install grim\n\
+         • X11: sudo apt install scrot or imagemagick\n\
+         • KDE: sudo apt install spectacle".to_string(),
     )
 }
 

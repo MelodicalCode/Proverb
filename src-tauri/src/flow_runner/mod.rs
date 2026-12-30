@@ -70,6 +70,34 @@ struct ImageContext {
 #[derive(Debug, PartialEq)]
 enum ReviewVerdict { Pass, Fail, Blocked }
 
+/// Outcome of a Diagnose node's run, derived from its final response. The
+/// node's prompt requires the final answer to start with REPRODUCED (the
+/// problem was reproduced and the user confirmed it) or NOT_REPRODUCED (the
+/// reported problem could not be observed). A missing marker is treated as
+/// REPRODUCED only when the response contains a confirmed bug document;
+/// otherwise the run stops unverified — an unconfirmed diagnosis must never
+/// silently proceed to the fix.
+#[derive(Debug, PartialEq)]
+enum DiagnoseOutcome { Reproduced, NotReproduced, Unverified }
+
+fn diagnose_outcome(response: &str) -> DiagnoseOutcome {
+    let head = response
+        .trim_start()
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '#' | '_' | '`'))
+        .to_ascii_uppercase();
+    if head.starts_with("NOT_REPRODUCED") || head.starts_with("NOT REPRODUCED") {
+        DiagnoseOutcome::NotReproduced
+    } else if head.starts_with("REPRODUCED") {
+        DiagnoseOutcome::Reproduced
+    } else if response.contains("## Root cause") || response.contains("## Root Cause") {
+        // A full bug document without the marker: trust the document shape
+        // only when it also carries the confirmed sections.
+        DiagnoseOutcome::Unverified
+    } else {
+        DiagnoseOutcome::Unverified
+    }
+}
+
 fn review_verdict(response: &str) -> ReviewVerdict {
     let mut verdict = None;
     let mut fenced = false;
@@ -130,6 +158,63 @@ fn review_action(node: &CanvasNode, response: &str, previous: Option<&str>, retr
 
 #[derive(Default)]
 struct ReviewRetries { counts: HashMap<String, usize> }
+
+/// Hard cap on test→review→dev→review→test retry cycles per test node.
+const TEST_RETRY_LIMIT: usize = 3;
+
+/// Outcome of a test node's run, derived from its final response.
+#[derive(Debug, PartialEq)]
+enum TestOutcome {
+    /// Existing tests already met the delta threshold (or coverage was
+    /// topped up): continue along the normal outgoing edge.
+    Continue,
+    /// An obvious defect was reported: follow the fallback edge when one
+    /// exists, otherwise the run fails.
+    Defect,
+}
+
+/// Parse a test node's final response. The prompt requires the answer to
+/// start with the outcome marker; a missing marker is treated as Continue
+/// (the review node downstream triages uncertainty).
+fn test_outcome(response: &str) -> TestOutcome {
+    let head = response
+        .trim_start()
+        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '#' | '_' | '`'))
+        .to_ascii_uppercase();
+    if head.starts_with("DEFECT") {
+        TestOutcome::Defect
+    } else {
+        TestOutcome::Continue
+    }
+}
+
+/// The fallback edge of a test node, if the graph has one.
+fn test_fallback_edge<'a>(flow: &'a Flow, node_id: &str) -> Option<&'a CanvasEdge> {
+    flow.edges
+        .iter()
+        .find(|e| e.from == node_id && crate::canvas::edge_is_fallback(e))
+}
+
+/// Retry bookkeeping for test nodes: at most TEST_RETRY_LIMIT defect
+/// fallback cycles per test node, then the run fails.
+#[derive(Default)]
+struct TestRetries { counts: HashMap<String, usize> }
+
+impl TestRetries {
+    /// Record one defect fallback for `test` and return the target to
+    /// re-run, or an error once the bound is exhausted.
+    fn retry(&mut self, test: &str, target: &str) -> Result<String, String> {
+        let count = self.counts.entry(test.to_string()).or_default();
+        if *count >= TEST_RETRY_LIMIT {
+            return Err(format!(
+                "Test node \"{test}\" reported a defect {TEST_RETRY_LIMIT} times and the \
+                 fallback retries are exhausted — the flow cannot recover automatically."
+            ));
+        }
+        *count += 1;
+        Ok(target.to_string())
+    }
+}
 
 impl ReviewRetries {
     fn retry(&mut self, review: &str, previous: Option<&str>, visited: &mut HashSet<String>) -> Result<String, String> {
@@ -203,7 +288,7 @@ fn resolve_tool_limit(flow_id: &str, request_id: Option<&str>, node_id: Option<&
     true
 }
 
-enum PromptKind { ToolLimit, Approval, Questions, PlanFeedback, PlanApproval }
+enum PromptKind { ToolLimit, Approval, Questions, PlanFeedback, PlanApproval, UserConfirmation, InstructionProposal }
 struct PendingPrompt { id: String, kind: PromptKind }
 impl Drop for PendingPrompt {
     fn drop(&mut self) {
@@ -213,6 +298,8 @@ impl Drop for PendingPrompt {
             PromptKind::Questions => clear_plan_questions(&self.id),
             PromptKind::PlanFeedback => clear_plan_feedback(&self.id),
             PromptKind::PlanApproval => clear_plan_approvals(&self.id),
+            PromptKind::UserConfirmation => clear_user_confirmations(&self.id),
+            PromptKind::InstructionProposal => clear_instruction_proposals(&self.id),
         }
     }
 }
@@ -323,6 +410,140 @@ static PLAN_APPROVALS: Mutex<Option<HashMap<String, Arc<PlanApprovalState>>>> = 
 struct PlanApprovalState {
     notify: tokio::sync::Notify,
     verdict: Mutex<Option<(bool, Option<String>)>>,
+}
+
+/// Pending user-confirmation requests raised by ANY node via the
+/// `request_user_confirmation` tool, keyed by request id. The user's verdict
+/// (confirm/reject + optional feedback) fills the slot and notifies.
+static USER_CONFIRMATIONS: Mutex<Option<HashMap<String, Arc<PlanApprovalState>>>> = Mutex::new(None);
+
+fn set_user_confirmation(id: &str) -> Arc<PlanApprovalState> {
+    let state = Arc::new(PlanApprovalState {
+        notify: tokio::sync::Notify::new(),
+        verdict: Mutex::new(None),
+    });
+    {
+        let mut map = lock_plan_map(&USER_CONFIRMATIONS);
+        map.get_or_insert_with(HashMap::new)
+            .insert(id.to_string(), state.clone());
+    }
+    state
+}
+
+pub(crate) fn clear_user_confirmations(id: &str) {
+    let mut map = lock_plan_map(&USER_CONFIRMATIONS);
+    if let Some(m) = map.as_mut() {
+        m.remove(id);
+    }
+}
+
+/// Resolve a pending user-confirmation request: the user confirms (the node
+/// proceeds with what it proposed) or rejects with optional feedback (the
+/// node re-evaluates with the correction). Never automatic — the agent can
+/// only propose.
+#[tauri::command]
+pub async fn resolve_user_confirmation(id: String, approved: bool, feedback: Option<String>) -> Result<(), String> {
+    let state = {
+        let map = lock_plan_map(&USER_CONFIRMATIONS);
+        let Some(m) = map.as_ref() else { return Err("No pending confirmations".to_string()) };
+        match m.get(&id) {
+            Some(s) => s.clone(),
+            None => return Err(format!("No pending confirmation: {id}")),
+        }
+    };
+    if let Ok(mut slot) = state.verdict.lock() {
+        *slot = Some((approved, feedback.filter(|f| !f.trim().is_empty())));
+    }
+    state.notify.notify_one();
+    Ok(())
+}
+
+/// Pending instruction-append proposals raised by a node via the
+/// `update_node_instruction` tool, keyed by request id. The user's verdict
+/// (approve / refine-with-addition / reject) fills the slot and notifies.
+/// Appends are the ONLY mutation this tool can make: an instruction set can
+/// grow, never be overwritten or removed.
+static INSTRUCTION_PROPOSALS: Mutex<Option<HashMap<String, Arc<PlanApprovalState>>>> = Mutex::new(None);
+
+fn set_instruction_proposal(id: &str) -> Arc<PlanApprovalState> {
+    let state = Arc::new(PlanApprovalState {
+        notify: tokio::sync::Notify::new(),
+        verdict: Mutex::new(None),
+    });
+    {
+        let mut map = lock_plan_map(&INSTRUCTION_PROPOSALS);
+        map.get_or_insert_with(HashMap::new)
+            .insert(id.to_string(), state.clone());
+    }
+    state
+}
+
+pub(crate) fn clear_instruction_proposals(id: &str) {
+    let mut map = lock_plan_map(&INSTRUCTION_PROPOSALS);
+    if let Some(m) = map.as_mut() {
+        m.remove(id);
+    }
+}
+
+/// Resolve a pending instruction-append proposal. `approved` = the user
+/// accepts the proposed text as-is (or accepts it plus their `feedback`
+/// addition); `false` = rejected. The `feedback` text on approval is treated
+/// as an ADDITION the user wants appended alongside the proposal — never a
+/// replacement.
+#[tauri::command]
+pub async fn resolve_instruction_proposal(id: String, approved: bool, feedback: Option<String>) -> Result<(), String> {
+    let state = {
+        let map = lock_plan_map(&INSTRUCTION_PROPOSALS);
+        let Some(m) = map.as_ref() else { return Err("No pending instruction proposals".to_string()) };
+        match m.get(&id) {
+            Some(s) => s.clone(),
+            None => return Err(format!("No pending instruction proposal: {id}")),
+        }
+    };
+    if let Ok(mut slot) = state.verdict.lock() {
+        *slot = Some((approved, feedback.filter(|f| !f.trim().is_empty())));
+    }
+    state.notify.notify_one();
+    Ok(())
+}
+
+/// Append `addition` to a node's instruction set in the persisted flow store.
+/// APPEND-ONLY: the existing instruction text is never modified, replaced, or
+/// removed — the addition is joined with a blank line. If the node has no
+/// instruction yet, the addition becomes it. Returns the node's new
+/// instruction text. Holds the store lock so concurrent canvas saves can't
+/// interleave.
+pub(crate) fn append_node_instruction(flow_id: &str, node_id: &str, addition: &str) -> Result<String, String> {
+    let addition = addition.trim();
+    if addition.is_empty() {
+        return Err("Nothing to append".to_string());
+    }
+    crate::canvas::with_store(|| {
+        let mut store = crate::canvas::load_store()?;
+        let flow = store.flows.iter_mut()
+            .find(|f| f.id == flow_id)
+            .ok_or_else(|| format!("Flow not found: {flow_id}"))?;
+        let node = flow.nodes.iter_mut()
+            .find(|n| n.id == node_id)
+            .ok_or_else(|| format!("Node not found: {node_id}"))?;
+        let new_text = append_instruction_text(node.instruction.as_deref(), addition);
+        node.instruction = Some(new_text.clone());
+        crate::canvas::save_store(&store)?;
+        Ok(new_text)
+    })
+}
+
+/// Pure append logic: join the existing instruction (if any) with the
+/// addition. The existing text is NEVER modified — only joined with a blank
+/// line. Extracted from append_node_instruction so it can be unit-tested
+/// without touching the persisted store.
+fn append_instruction_text(existing: Option<&str>, addition: &str) -> String {
+    match existing {
+        Some(existing) if !existing.trim().is_empty() => {
+            format!("{}\n\n{}", existing.trim_end(), addition.trim())
+        }
+        _ => addition.trim().to_string(),
+    }
 }
 
 
@@ -768,6 +989,12 @@ fn system_prompt(node: &CanvasNode, agent: &str, prev: Option<&CanvasNode>, next
             .unwrap_or(default);
         format!("\n\nUser's instructions are as follows:\n{text}")
     };
+    // Diagnose nodes have their own dedicated prompt builder
+    // (diagnose_system_prompt) used by run_diagnose_step; this fallback keeps
+    // system_prompt total if a diagnose node ever reaches it.
+    if node.node_type == "diagnose" {
+        return diagnose_system_prompt(node, prev, next);
+    }
     // Plan nodes: the shared orientation is always applied; the per-state
     // envelope (plan_state_prompt) is appended by the plan loop, which knows
     // which phase of the iterative design phase the node is in.
@@ -778,6 +1005,7 @@ fn system_prompt(node: &CanvasNode, agent: &str, prev: Option<&CanvasNode>, next
              probe it, draft a design document, and refine it with the user until they \
              explicitly approve it. The approved document becomes the authoritative shared \
              understanding for every downstream node in the flow.\
+             {INSTRUCTION_LEARNING_NOTE}\
              {}",
             instructions_section(
                 "Probe the request, draft the design document, and refine it with the user \
@@ -794,6 +1022,7 @@ fn system_prompt(node: &CanvasNode, agent: &str, prev: Option<&CanvasNode>, next
              exactly one word: \"yes\" or \"no\". Do not explain, do not elaborate, do not \
              provide any other text. Your response will be used to route the flow along \
              the matching edge. If the instructions are ambiguous, default to \"no\".\
+             {INSTRUCTION_LEARNING_NOTE}\
              {}",
             instructions_section(
                 "Evaluate the context from previous steps and decide whether to continue \
@@ -817,6 +1046,7 @@ fn system_prompt(node: &CanvasNode, agent: &str, prev: Option<&CanvasNode>, next
              definition (nodes, edges, and instructions) is stored as JSON at: \
              {flows_path} — consult it when you need to understand the overall flow \
              structure.\
+             {INSTRUCTION_LEARNING_NOTE}\
              {}",
             instructions_section(
                 "Follow the flow's outgoing edge from the Start node to determine \
@@ -849,11 +1079,40 @@ fn system_prompt(node: &CanvasNode, agent: &str, prev: Option<&CanvasNode>, next
         return format!(
             "{position}You are a review node in an automated flow. Your job is to evaluate \
              the work from previous steps against the user's instructions below, then give \
-             a clear verdict: {verdict}{screenshot_note}\
+             a clear verdict: {verdict}{screenshot_note} \
+             {VALIDATE_THEN_FIX_DOCTRINE}\
+             {INSTRUCTION_LEARNING_NOTE}\
              {}",
             instructions_section(
                 "Evaluate the output from the previous step against the flow's goal. \
                  Report whether it passes review."
+            )
+        );
+    }
+    // Test nodes get the coverage envelope: the stateful test loop appends
+    // the per-state instructions (run existing tests → measure delta →
+    // skip or top up → report outcome) on top of this base orientation.
+    if node.node_type == "test" {
+        let threshold = node.coverage_threshold.unwrap_or(DEFAULT_COVERAGE_THRESHOLD);
+        let playwright_note = if node.playwright == Some(true) {
+            " Playwright UI tests are ENABLED for this node: also write regression-style \
+             integration tests that drive the app in Chromium via Playwright (see the \
+             Playwright rules in your task instructions)."
+        } else {
+            " Playwright UI tests are disabled for this node; do not install or write \
+             Playwright tests."
+        };
+        return format!(
+            "{position}You are a test coverage node in an automated flow. You do NOT verify \
+             that the feature works — that is the review node's job. Your job is to build and \
+             bolster test coverage for the work the development steps produced, improving the \
+             codebase's resiliency. The user's delta-coverage threshold is {threshold}%.\
+             {playwright_note}\
+             {INSTRUCTION_LEARNING_NOTE}\
+             {}",
+            instructions_section(
+                "Run the existing test suite, measure delta coverage of the lines the feature \
+                 changed, and top the suite up to the threshold. Test files only."
             )
         );
     }
@@ -864,6 +1123,7 @@ fn system_prompt(node: &CanvasNode, agent: &str, prev: Option<&CanvasNode>, next
             "{position}You are the finish node of an automated flow. The flow has reached \
              its end. An AI call is made here to turn the accumulated context from every \
              step into the final answer for the user.\
+             {INSTRUCTION_LEARNING_NOTE}\
              {}",
             instructions_section(
                 "Respond to the user's original prompt using the work done in the flow. \
@@ -898,14 +1158,91 @@ fn system_prompt(node: &CanvasNode, agent: &str, prev: Option<&CanvasNode>, next
         "You are the primary agent executing a step of an automated flow. \
          Complete the task thoroughly."
     };
+    // Step nodes with screenshot verification ON get the self-verify note:
+    // check the UI visually before reporting the work done.
+    let screenshot_note = if node.node_type == "step" && node.screenshot == Some(true) {
+        SCREENSHOT_VERIFY_NOTE
+    } else {
+        ""
+    };
     format!(
         "{position}{role} Flow node: \"{}\".\
+         {VALIDATE_THEN_FIX_DOCTRINE}\
+         {INSTRUCTION_LEARNING_NOTE}\
+         {screenshot_note}\
          {}",
         node.label,
         instructions_section(
             "Continue the flow. Summarize the current state briefly."
         )
     )
+}
+
+/// Note appended to step-node prompts when the node has screenshot
+/// verification enabled (Phase 5): the step verifies its own UI work
+/// visually before reporting done, catching defects at the source instead
+/// of bouncing them through a review FAIL loop.
+const SCREENSHOT_VERIFY_NOTE: &str = "\
+SCREENSHOT SELF-VERIFICATION is enabled for this node: after making changes \
+that affect the UI (windows, dialogs, layouts, rendered output), use the \
+screenshot tool to capture the result and verify it visually before reporting \
+the work done. You receive a vision description, not raw pixels; use \
+query_screenshot for follow-up questions about the SAME image without \
+capturing again. Verify what the task actually changed — not that the app \
+merely launched. IMPORTANT: not every model can see images. If a screenshot \
+call comes back BLOCKED because the vision backend cannot process images, \
+do NOT retry it and do NOT guess the image contents — report that visual \
+verification was unavailable and why, and fall back to whatever non-visual \
+evidence you can gather (logs, test output, process state).";
+
+/// Note appended to EVERY node-type prompt: when a run discovers a lesson
+/// worth keeping, the agent can propose appending it to a node's instruction
+/// set (user approval required, append-only). This is how fixes and learned
+/// preferences become permanent. Applies to all node types — a review node
+/// that learns "use Playwright for this UI", a test node that learns "this
+/// project's tests live in tests/unit", a plan node that learns "the user
+/// always wants these clarifying questions" — each can propose the lesson.
+const INSTRUCTION_LEARNING_NOTE: &str = "\
+INSTRUCTION LEARNING: if this run uncovers a lesson worth keeping for future \
+runs — a pitfall, a constraint, a tool that worked better, a user preference \
+you noticed — you may call update_node_instruction to propose appending it to \
+a node's instruction set (yours or another node's). The user must approve the \
+proposal (they can add their own text alongside yours). Proposals are \
+APPEND-ONLY: never propose overwriting or removing an existing instruction. \
+Only propose when the lesson is genuinely reusable across future runs, not \
+for one-off details — keep instruction sets lean.";
+
+/// The validate-then-fix doctrine, hardcoded into every step-node prompt:
+/// problems must be reproduced and verified against real state before any
+/// change is attempted. Speculative fixes cause loops; evidence ends them.
+const VALIDATE_THEN_FIX_DOCTRINE: &str = "\
+VALIDATE BEFORE FIXING: this applies ONLY when the context describes a problem, \
+bug, or defect — not when the task is to build or create something new. When a \
+problem is reported, first reproduce and verify it against the actual state — \
+inspect the real data, run the code or tests, or use the state-inspection tools \
+(get_proverb_state, get_flow_graph) to observe what is really happening. State \
+the concrete evidence you observed before changing anything. Never make \
+speculative changes based on an unverified description; guessing causes fix \
+loops.";
+
+/// Append the downstream-test-node hint to a step node's system prompt.
+/// The caller decides whether a test node is downstream; this only wires
+/// the hint into the prompt text.
+fn with_test_hint(prompt: String, has_downstream_test: bool) -> String {
+    if has_downstream_test {
+        format!("{prompt}\n\n{TEST_NODE_DOWNSTREAM_HINT}")
+    } else {
+        prompt
+    }
+}
+
+/// True when the flow graph contains a test node reachable from `node`
+/// (following all outgoing edges, excluding the node itself). Used to hint
+/// step nodes that test creation is handled downstream.
+fn has_test_node_downstream(flow: &Flow, node: &CanvasNode) -> bool {
+    reachable_from(&flow.edges, &node.id)
+        .into_iter()
+        .any(|id| id != node.id && flow.nodes.iter().any(|n| n.id == id && n.node_type == "test"))
 }
 
 /// The per-state envelope appended to a plan node's system prompt. Each
@@ -1029,8 +1366,168 @@ fn tool_call_summary(name: &str, args: &serde_json::Value) -> String {
             }
             _ => "re-query the last screenshot".to_string(),
         },
+        "get_proverb_state" => "inspect Proverb's app state (flows, running flows, servers)".to_string(),
+        "search_chat_history" => match args["query"].as_str() {
+            Some(q) if !q.trim().is_empty() => match args["chat"].as_str() {
+                Some(c) if !c.trim().is_empty() => format!("search chat history for \"{q}\" in \"{c}\""),
+                _ => format!("search chat history for \"{q}\""),
+            },
+            _ => "search chat history".to_string(),
+        },
+        "request_user_confirmation" => {
+            let msg = args["message"].as_str().unwrap_or("");
+            format!("ask the user to confirm: {msg}")
+        }
+        "update_node_instruction" => {
+            let addition = args["addition"].as_str().unwrap_or("");
+            let target = args["node_id"].as_str().unwrap_or("the current node");
+            format!("propose appending to {target}'s instruction set: {addition}")
+        }
+        "get_flow_graph" => match args["flow"].as_str() {
+            Some(f) if !f.trim().is_empty() => format!("inspect the flow graph of \"{f}\""),
+            _ => "inspect the active flow's graph".to_string(),
+        },
         other => format!("run {other}"),
     }
+}
+
+/// Loop prevention: a per-node monitor that watches every tool call an agent
+/// makes and interrupts it when the same call pattern repeats. Each running
+/// node gets its own `LoopGuard` — the history is never shared between nodes
+/// or flows, so one node's legitimate repetition can never trip another's.
+///
+/// Detection: every executed call is fingerprinted (tool name + arguments).
+/// When the same fingerprint appears for the third time, the guard reports a
+/// loop. The runner then interrupts the node, tells the user, and restarts
+/// the node with a notice describing exactly where it was looping so it can
+/// continue without repeating the cycle.
+struct LoopGuard {
+    /// Fingerprint of each executed call, in order.
+    history: Vec<String>,
+    /// How many times the current fingerprint has occurred in a row.
+    current_run: usize,
+    /// Fingerprint of the current run.
+    current: String,
+    /// Consecutive loop interruptions for this node; the second one stops
+    /// the node for good instead of restarting it again.
+    interruptions: usize,
+}
+
+/// A tool call repeats this many times before the guard fires.
+const LOOP_REPEAT_LIMIT: usize = 3;
+/// Maximum loop interruptions per node before the run stops unverified.
+const LOOP_MAX_INTERRUPTIONS: usize = 2;
+/// Shortest and longest cycle lengths the cycle detector considers.
+const LOOP_CYCLE_MIN: usize = 2;
+const LOOP_CYCLE_MAX: usize = 5;
+
+impl LoopGuard {
+    fn new() -> Self {
+        LoopGuard { history: Vec::new(), current_run: 0, current: String::new(), interruptions: 0 }
+    }
+
+    /// Record one executed tool call. Returns `Some((fingerprint, occurrence))`
+    /// when this call is the LOOP_REPEAT_LIMIT-th repetition of the same
+    /// fingerprint — the point where the runner must interrupt.
+    fn observe(&mut self, name: &str, args: &serde_json::Value) -> Option<(String, usize)> {
+        let fingerprint = loop_fingerprint(name, args);
+        if fingerprint == self.current && !self.current.is_empty() {
+            self.current_run += 1;
+        } else {
+            self.current = fingerprint;
+            self.current_run = 1;
+        }
+        self.history.push(self.current.clone());
+        if self.current_run >= LOOP_REPEAT_LIMIT {
+            Some((self.current.clone(), self.current_run))
+        } else {
+            None
+        }
+    }
+
+    /// Cycle detection: check whether the history ends with a repeating
+    /// pattern of length LOOP_CYCLE_MIN..=LOOP_CYCLE_MAX that has completed
+    /// LOOP_REPEAT_LIMIT full cycles. Returns `Some(pattern)` when the agent
+    /// is cycling through different calls (e.g. A→B→C→A→B→C) even though no
+    /// single call repeats consecutively.
+    fn detect_cycle(&self) -> Option<Vec<String>> {
+        let n = self.history.len();
+        if n < LOOP_CYCLE_MIN * LOOP_REPEAT_LIMIT {
+            return None;
+        }
+        // Try each cycle length from shortest to longest.
+        for cycle_len in LOOP_CYCLE_MIN..=LOOP_CYCLE_MAX {
+            if n < cycle_len * LOOP_REPEAT_LIMIT {
+                continue;
+            }
+            // Extract the last cycle_len * LOOP_REPEAT_LIMIT fingerprints.
+            let tail = &self.history[n - cycle_len * LOOP_REPEAT_LIMIT..];
+            // Check if the tail is LOOP_REPEAT_LIMIT repetitions of the first cycle_len.
+            let pattern = &tail[..cycle_len];
+            let mut is_cycle = true;
+            for rep in 1..LOOP_REPEAT_LIMIT {
+                let segment = &tail[rep * cycle_len..(rep + 1) * cycle_len];
+                if segment != pattern {
+                    is_cycle = false;
+                    break;
+                }
+            }
+            if is_cycle {
+                return Some(pattern.to_vec());
+            }
+        }
+        None
+    }
+
+    /// Called after an interruption: the next identical call must not fire
+    /// again immediately, so the run counter resets.
+    fn after_interruption(&mut self) {
+        self.interruptions += 1;
+        self.current_run = 0;
+    }
+}
+
+/// Canonical fingerprint of a tool call: name plus its arguments serialized
+/// with sorted keys, so semantically identical calls match regardless of key
+/// order.
+fn loop_fingerprint(name: &str, args: &serde_json::Value) -> String {
+    format!("{name}:{}", serde_json::to_string(args).unwrap_or_default())
+}
+
+/// The notice injected when a node restarts after a loop interruption.
+fn loop_restart_notice(fingerprint: &str, occurrence: usize, interruptions: usize) -> String {
+    let (tool, args) = fingerprint.split_once(':').unwrap_or((fingerprint, "{}"));
+    let summary = tool_call_summary(tool, &serde_json::from_str(args).unwrap_or_default());
+    format!(
+        "LOOP PREVENTION: you were interrupted because you called the same \
+         tool with the same arguments {occurrence} times in a row ({summary}). \
+         Repeating it will not change the result. This is interruption \
+         {interruptions} of {LOOP_MAX_INTERRUPTIONS} — one more identical loop \
+         stops this node unverified. Continue from where you were with a \
+         different approach: change the arguments, use a different tool, or \
+         conclude with what you already know. Do not repeat the interrupted call."
+    )
+}
+
+/// The notice injected when a node restarts after a cycle interruption.
+fn loop_cycle_notice(pattern: &[String], interruptions: usize) -> String {
+    let summaries: Vec<String> = pattern
+        .iter()
+        .map(|fp| {
+            let (tool, args) = fp.split_once(':').unwrap_or((fp.as_str(), "{}"));
+            tool_call_summary(tool, &serde_json::from_str(args).unwrap_or_default())
+        })
+        .collect();
+    format!(
+        "LOOP PREVENTION: you were interrupted because you are cycling through \
+         the same sequence of tool calls repeatedly: {} → {} → ... (repeating \
+         {} times). This pattern will not converge. This is interruption \
+         {interruptions} of {LOOP_MAX_INTERRUPTIONS} — one more identical cycle \
+         stops this node unverified. Break the cycle: try a completely \
+         different approach, use a different tool, or conclude with what you \
+         already know. Do not repeat the same sequence."
+        , summaries.join(" → "), summaries.len(), LOOP_REPEAT_LIMIT
+    )
 }
 
 /// Short human description of a node type, used in flow-position notices.
@@ -1039,12 +1536,72 @@ fn node_type_description(node_type: &str) -> &'static str {
         "input" => "start node",
         "step" => "work step",
         "plan" => "planning node — runs the iterative design phase and produces the approved design document",
+        "diagnose" => "diagnose node — reproduces and verifies the reported problem and produces the confirmed bug design document",
         "decision" => "yes/no decision point",
         "review" => "pass/fail review gate",
+        "test" => "test coverage node — tops up delta coverage of the changed lines \
+                   (test files only; it never verifies the feature works)",
         "output" => "finish node — it delivers the final answer to the user, \
                       so format your response accordingly for final submission",
         _ => "node",
     }
+}
+
+/// Optional hint appended to a step node's system prompt when a test node
+/// sits downstream in the flow graph.
+const TEST_NODE_DOWNSTREAM_HINT: &str = "If this work is development or code generation, \
+    there is a test node downstream in this flow that handles test creation — do not create \
+    tests yourself; the test node will top up coverage.";
+
+/// The test node's system prompt: the base orientation plus the stateful
+/// test-loop instructions (run existing tests → measure delta → skip or top
+/// up → report outcome).
+fn test_node_prompt(node: &CanvasNode, prev: Option<&CanvasNode>, next: Option<&CanvasNode>) -> String {
+    let base = system_prompt(node, node.agent.as_deref().unwrap_or("main"), prev, next);
+    let playwright = if node.playwright == Some(true) {
+        "Playwright UI tests are ENABLED for this node. Also write regression-style \
+         integration tests that drive the app in Chromium via Playwright. Check whether \
+         Playwright is already installed in the project (node_modules/@playwright or a \
+         playwright config) and reuse it; if it is not installed, you may install it with \
+         `npm install -D @playwright/test` followed by `npx playwright install chromium`."
+    } else {
+        "Playwright UI tests are disabled for this node; do not install or write Playwright tests."
+    };
+    format!(
+        "{base}\n\n\
+         TEST LOOP — follow these phases in order:\n\
+         1. Run the project's EXISTING test suite first. Discover how tests are run from the \
+         project itself (package.json scripts, pytest, cargo test, etc.) and run them via the \
+         terminal tool.\n\
+         2. Measure DELTA coverage: coverage of only the lines the feature just changed. Use \
+         git diff against the flow's base (or the changed files listed in the context) to \
+         identify the changed lines, and a real coverage engine for the ecosystem — nyc / \
+         Istanbul for JS/TS, coverage.py for Python, cargo llvm-cov or -C instrument-coverage \
+         for Rust — run via the terminal tool. Detect the ecosystem from the project files.\n\
+         3. If the existing tests already cover the changed lines at or above the threshold, \
+         report that you SKIPPED yourself (start your final answer with \"SKIPPED\") and stop — \
+         do not write any tests.\n\
+         4. Otherwise, write or add tests to top delta coverage up to the threshold, then \
+         re-run the suite and the coverage measurement to confirm.\n\
+         5. Report the outcome: start your final answer with \"TESTS ADDED\" (you topped up \
+         coverage), \"SKIPPED\" (existing tests already met the threshold), or \"DEFECT\" \
+         (see routing below), followed by a short summary with the measured numbers.\n\n\
+         TEST-ONLY PATH GUARD (strictly enforced by the runtime): you may ONLY create or \
+         modify test files — never production code. Test paths are DISCOVERED from the \
+         project (existing test directories/files, framework config), not assumed; if no test \
+         infrastructure exists, you may create a conventional one. Write/edit calls targeting \
+         non-test paths are rejected.\n\n\
+         NON-DESTRUCTIVE OWNERSHIP: prefer TOPPING UP the existing suite — the development \
+         agent may have context you lack. You may rewrite a test you judge wrong, but do not \
+         wholesale rewrite the suite.\n\n\
+         ROUTING: if the app crashes or fails to start (an obvious defect in the production \
+         code itself), start your final answer with \"DEFECT\" and describe it — the flow \
+         routes back to the development step. When uncertain whether something is a defect, \
+         do NOT report DEFECT; finish your coverage work and let the review node triage. A \
+         test that is itself wrong is YOUR responsibility: fix your own tests — that is never \
+         a DEFECT.\n\n\
+         PLAYWRIGHT: {playwright}"
+    )
 }
 
 /// Build the user prompt for a node: its instruction plus the accumulated
@@ -1114,7 +1671,7 @@ fn build_prompt(node: &CanvasNode, context: &str, brief: Option<&str>) -> String
 struct ToolDef {
     name: &'static str,
     description: &'static str,
-    category: &'static str, // "web" | "terminal" | "filesystem"
+    category: &'static str, // "web" | "terminal" | "filesystem" | "desktop" | "app"
     dangerous: bool,
     schema: serde_json::Value,
     /// Tools only offered when the flow graph qualifies (e.g. query_screenshot
@@ -1277,6 +1834,107 @@ fn tool_registry() -> Vec<ToolDef> {
             }),
             conditional: true,
         },
+        ToolDef {
+            name: "browser_check",
+            description: "Drive a headless browser (Playwright) against a web page: navigate to a URL, interact with the page (click, type, wait), extract DOM state, capture console errors, and take a screenshot of the rendered page. PREFER THIS TOOL over the desktop screenshot tool for anything running in a browser — it gives precise DOM state, console logs, and clean page screenshots instead of coarse desktop captures. Returns the page state plus a screenshot path; the screenshot is analyzed by the vision model when one is available.",
+            category: "desktop",
+            dangerous: false,
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "The URL to navigate to (e.g. http://localhost:3000). Required on the first call; omit on follow-up calls to act on the current page." },
+                    "actions": {
+                        "type": "array",
+                        "description": "Optional ordered actions to perform after navigation, before capturing state.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "type": { "type": "string", "enum": ["click", "type", "wait", "press"], "description": "Action type" },
+                                "selector": { "type": "string", "description": "CSS selector to act on (for click/type/press)" },
+                                "text": { "type": "string", "description": "Text to type (for type) or key to press (for press, e.g. 'Enter')" },
+                                "ms": { "type": "integer", "description": "Milliseconds to wait (for wait)" }
+                            },
+                            "required": ["type"]
+                        }
+                    },
+                    "question": { "type": "string", "description": "Optional: what to look for in the page (e.g. 'is the login form visible?'). Used to focus the visual analysis of the screenshot." },
+                    "full_page": { "type": "boolean", "description": "Capture the full scrollable page instead of just the viewport (default false)." }
+                },
+                "required": []
+            }),
+            conditional: false,
+        },
+        ToolDef {
+            name: "get_proverb_state",
+            description: "Inspect Proverb's OWN runtime state — the IDE itself, not the project you are working on: the saved flows (names, node counts, active flow), configured model servers, which flows are currently running, and each server's live vision capability (which model is running and whether it can process images). Read-only. Use this to verify what the user is describing about Proverb (flows, canvas, running flows) against the app's actual state before proposing any change — never speculate about Proverb state you have not inspected. CHECK the vision capability report before routing any screenshot verification: never send images to a model that cannot process them. For the project/repository you are working on, use read_file, list_directory, search_files, and run_command instead.",
+            category: "app",
+            dangerous: false,
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+            conditional: false,
+        },
+        ToolDef {
+            name: "request_user_confirmation",
+            description: "Bubble uncertainty up to the user and BLOCK until they respond. Use this whenever you are not certain: you reproduced a problem and need the user to confirm it is the one they reported, you found a root cause and want confirmation before fixing, or an instruction is ambiguous and only the user can clarify. Provide a clear message describing what you observed and what you need confirmed. The user can confirm (proceed) or reject with feedback (re-evaluate). Never guess when you could ask — uncertainty goes to the human, never to improvisation.",
+            category: "app",
+            dangerous: false,
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "message": { "type": "string", "description": "What you observed and what the user needs to confirm" }
+                },
+                "required": ["message"]
+            }),
+            conditional: false,
+        },
+        ToolDef {
+            name: "update_node_instruction",
+            description: "Propose appending a learned lesson to a node's instruction set so future runs of this flow benefit from it. Use this when you discovered something valuable during this run — a pitfall, a constraint, a fix that worked — that the node's instructions should carry forward. You construct the exact text to ADD; the user must approve it (they can also add their own text alongside yours). APPEND-ONLY: the existing instruction is never modified or removed, and the proposal BLOCKS until the user decides. Never propose overwriting an instruction set — only additions.",
+            category: "app",
+            dangerous: false,
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "node_id": { "type": "string", "description": "The id of the node whose instruction set should grow (defaults to the current node)" },
+                    "addition": { "type": "string", "description": "The exact text to append to the node's instruction set" },
+                    "reason": { "type": "string", "description": "Why this lesson is worth carrying forward" }
+                },
+                "required": ["addition"]
+            }),
+            conditional: false,
+        },
+        ToolDef {
+            name: "search_chat_history",
+            description: "Search the conversation history across chats. Searches the CURRENT chat first, then all other chats. Use this to recall what was discussed or decided earlier — e.g. when the user references work done in another chat (\"I built that feature in the other chat, look it up\"), or to find past decisions, bug reports, or design discussions. Pass a query (case-insensitive substring); optionally a chat title or id to search only that chat. Read-only.",
+            category: "app",
+            dangerous: false,
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Case-insensitive substring to search for in message content" },
+                    "chat": { "type": "string", "description": "Optional chat title or id to restrict the search to one chat (default: search current chat first, then all others)" }
+                },
+                "required": ["query"]
+            }),
+            conditional: false,
+        },
+        ToolDef {
+            name: "get_flow_graph",
+            description: "Get the structured graph of a flow: every node (id, type, label, position, instruction, and type-specific options) and every edge (from, to, label, parallel/fallback flags). Pass a flow name or id to inspect a specific flow; omit it for the active flow. Read-only. Use this to verify the flow's actual structure (positions, connections, flags) instead of guessing — e.g. when the user reports a problem with node alignment, connections, or routing.",
+            category: "app",
+            dangerous: false,
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "flow": { "type": "string", "description": "Flow name or id to inspect (default: the active flow)" }
+                },
+                "required": []
+            }),
+            conditional: false,
+        },
     ]
 }
 
@@ -1305,27 +1963,23 @@ fn enabled_tool_names(
     chat_disabled: Option<&[String]>,
     has_screenshot: bool,
 ) -> Vec<String> {
-    let disabled = crate::server::load_settings().disabled_tools;
-    filter_tool_names(node, chat_disabled, has_screenshot, &disabled)
+    // Global tool filtering removed — tool permissions are now chat-based only.
+    filter_tool_names(node, chat_disabled, has_screenshot)
 }
 
-fn filter_tool_names(node: Option<&CanvasNode>, chat_disabled: Option<&[String]>, has_screenshot: bool, disabled: &[String]) -> Vec<String> {
+fn filter_tool_names(node: Option<&CanvasNode>, chat_disabled: Option<&[String]>, has_screenshot: bool) -> Vec<String> {
     let registry: Vec<String> = tool_registry()
         .into_iter()
         .filter(|t| !t.conditional || has_screenshot)
         .map(|t| t.name.to_string())
         .collect();
-    let global: Vec<String> = registry
-        .into_iter()
-        .filter(|name| !disabled.iter().any(|d| d == name))
-        .collect();
-    // Per-chat filter (the chat toolbar's tool selector) narrows further.
+    // Per-chat filter (the chat toolbar's tool selector) narrows the registry.
     let global: Vec<String> = match chat_disabled {
-        Some(cd) => global
+        Some(cd) => registry
             .into_iter()
             .filter(|name| !cd.iter().any(|d| d == name))
             .collect(),
-        None => global,
+        None => registry,
     };
     let enabled: Vec<String> = match node.and_then(|n| n.tools.as_ref()) {
         Some(selected) => global
@@ -1371,6 +2025,17 @@ fn tool_schemas(enabled: &[String]) -> serde_json::Value {
 }
 
 /// Emit a tool-activity narration line on the run's channels.
+/// Notify the frontend that a node's instruction set was appended to (the
+/// user approved an update_node_instruction proposal). The canvas listens on
+/// this channel and reloads the flow's content so the instruction editor
+/// shows the new persisted text instead of a stale in-memory copy.
+fn emit_instruction_appended(app: &tauri::AppHandle, flow_id: &str, node_id: &str) {
+    let _ = app.emit(
+        "flow://instruction-appended",
+        serde_json::json!({ "flow_id": flow_id, "node_id": node_id }),
+    );
+}
+
 fn emit_tool_activity(
     app: &tauri::AppHandle,
     flow_id: &str,
@@ -1614,6 +2279,50 @@ async fn execute_tool(
                 }
             }
         }
+        "browser_check" => {
+            let url = args["url"].as_str().unwrap_or("").to_string();
+            let question = args["question"].as_str().unwrap_or("").to_string();
+            let full_page = args["full_page"].as_bool().unwrap_or(false);
+            let actions: Vec<serde_json::Value> = args["actions"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            match crate::tools::browser::browser_check(
+                session_id,
+                &url,
+                &actions,
+                full_page,
+            ).await {
+                Ok(state) => {
+                    // Route the page screenshot through the same vision
+                    // analysis as the desktop screenshot tool.
+                    let mut record = CaptureRecord { path: state.screenshot_path, route: None };
+                    let shot_path = record.path.clone();
+                    let result = describe_screenshot(&mut record, &question, vision_server, images.preferred_server.as_deref()).await;
+                    images.captures.push(record);
+                    let mut out = format!(
+                        "Page: {}\nTitle: {}\n\nDOM state:\n{}\n",
+                        state.url, state.title, state.dom
+                    );
+                    if !state.console_errors.is_empty() {
+                        out.push_str(&format!("\nConsole errors:\n{}\n", state.console_errors.join("\n")));
+                    }
+                    match result {
+                        Ok(description) => {
+                            images.verified_this_step = true;
+                            images.error = None;
+                            out.push_str(&format!("\nScreenshot at {}. Visual analysis:\n{description}", shot_path));
+                        }
+                        Err(e) => {
+                            images.error = Some(e.clone());
+                            out.push_str(&format!("\nScreenshot at {} could not be analyzed: {e}. Do not guess its contents.", shot_path));
+                        }
+                    }
+                    out
+                }
+                Err(e) => format!("BLOCKED: browser_check failed: {e}"),
+            }
+        }
         "query_screenshot" => {
             let question = args["question"].as_str().unwrap_or("");
             if question.trim().is_empty() {
@@ -1635,8 +2344,320 @@ async fn execute_tool(
                 }
             }
         }
+        "get_proverb_state" => get_proverb_state_summary().await,
+        "search_chat_history" => {
+            let query = args["query"].as_str().unwrap_or("").to_string();
+            let chat = args["chat"].as_str().map(str::to_string);
+            search_chat_history_summary(session_id, &query, chat.as_deref())
+        }
+        "get_flow_graph" => {
+            let flow = args["flow"].as_str().map(str::to_string);
+            get_flow_graph_summary(flow.as_deref())
+        }
         other => format!("Unknown tool: {other}"),
     }
+}
+
+/// Read-only snapshot of Proverb's runtime state: saved flows, the active
+/// flow, running flows, and configured model servers — including each
+/// server's live model and whether it can process images, so agents never
+/// route screenshot verification to a model that cannot see. Sessions live
+/// in the SQLite store behind Tauri state, which the tool engine cannot
+/// reach, so this covers the flow/canvas and server side of the app state.
+async fn get_proverb_state_summary() -> String {
+    let mut out = String::from("Proverb app state (read-only):\n");
+    match crate::canvas::load_store() {
+        Ok(store) => {
+            let active = store.active_flow_id.as_deref();
+            out.push_str(&format!("Active flow: {}\n", active.unwrap_or("(none)")));
+            out.push_str(&format!("Saved flows ({}):\n", store.flows.len()));
+            for flow in &store.flows {
+                let marker = if Some(flow.id.as_str()) == active { " (active)" } else { "" };
+                out.push_str(&format!(
+                    "  - {} [id {}]: {} nodes, {} edges{}\n",
+                    flow.name, flow.id, flow.nodes.len(), flow.edges.len(), marker
+                ));
+            }
+        }
+        Err(e) => out.push_str(&format!("Could not load flows store: {e}\n")),
+    }
+    let running: Vec<String> = RUNNING_FLOWS
+        .lock()
+        .ok()
+        .and_then(|m| m.as_ref().map(|map| {
+            map.values()
+                .map(|run| format!("{} (session {})", run.flow_id, run.session_id.as_deref().unwrap_or("-")))
+                .collect()
+        }))
+        .unwrap_or_default();
+    if running.is_empty() {
+        out.push_str("Running flows: none\n");
+    } else {
+        out.push_str(&format!("Running flows: {}\n", running.join(", ")));
+    }
+    out.push_str(&format!("Model servers configured: {}\n", crate::server::known_server_names().join(", ")));
+    out.push_str(&server_vision_report().await);
+    out
+}
+
+/// Per-server vision capability report appended to the app-state summary:
+/// which server is running, which model it serves, and whether that model
+/// can process images. Agents read this BEFORE choosing a screenshot
+/// verification route, so a text-only model is never asked to "look" at a
+/// screenshot — the failure mode where the model hallucinates a description
+/// or errors out mid-flow.
+async fn server_vision_report() -> String {
+    let mut out = String::from("Server vision capabilities (live probe):\n");
+    for name in crate::server::known_server_names() {
+        // Whisper is speech-to-text only; skip it — it never does vision.
+        if name == "Whisper" { continue; }
+        match crate::server::resolve_chat_server(name.clone()).await {
+            Ok(resolved) => {
+                let base_url = resolved["base_url"].as_str().unwrap_or_default();
+                let model_id = resolved["model_id"].as_str().unwrap_or_default();
+                let api_key = resolved["api_key"].as_str().filter(|s| !s.is_empty());
+                let route = VisionRoute {
+                    server: name.clone(),
+                    base_url: base_url.to_string(),
+                    model: model_id.to_string(),
+                    api_key: api_key.map(str::to_string),
+                };
+                // Metadata first; name heuristics only as a last resort.
+                let capable = vision_capability(&route).await
+                    .or_else(|| known_vision_model(model_id).then_some(true));
+                match capable {
+                    Some(true) => out.push_str(&format!("  - {name}: running, model \"{model_id}\" — CAN process images (vision OK)\n")),
+                    Some(false) => out.push_str(&format!("  - {name}: running, model \"{model_id}\" — CANNOT process images (text-only; do NOT route screenshot verification here)\n")),
+                    None => out.push_str(&format!("  - {name}: running, model \"{model_id}\" — image support UNKNOWN (server did not report modalities; verify before relying on it for vision)\n")),
+                }
+            }
+            Err(e) => out.push_str(&format!("  - {name}: not available ({e})\n")),
+        }
+    }
+    out
+}
+
+/// Structured view of one flow's graph: every node and edge with the fields
+/// that matter for verifying structure (positions, connections, flags).
+/// `flow` is a flow name or id; None selects the active flow.
+/// Search the conversation history across chats. The CURRENT chat (if the
+/// tool was called from a flow/chat run) is searched first and its matches
+/// listed first; then every other open chat. Optionally restricted to a
+/// single chat by title or id. Read-only; opens the sessions DB directly.
+fn search_chat_history_summary(current_session: Option<&str>, query: &str, chat: Option<&str>) -> String {
+    let query = query.trim();
+    if query.is_empty() {
+        return "search_chat_history requires a non-empty query.".to_string();
+    }
+    let state = match crate::session::global_session_state() {
+        Some(s) => s,
+        None => return "Chat history is unavailable (session store not initialized).".to_string(),
+    };
+    let db = match state.db.lock() {
+        Ok(g) => g,
+        Err(_) => return "Chat history is temporarily unavailable (session store busy).".to_string(),
+    };
+
+    // Resolve an optional chat filter (title or id) to a session id.
+    let filter_id: Option<String> = match chat {
+        Some(c) => {
+            let c = c.trim();
+            let row: Option<String> = db
+                .query_row(
+                    "SELECT id FROM sessions WHERE open = 1 AND (id = ?1 OR title = ?1) LIMIT 1",
+                    rusqlite::params![c],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok();
+            match row {
+                Some(id) => Some(id),
+                None => return format!("No open chat matches \"{c}\". Use list_sessions or get_proverb_state to see chat titles."),
+            }
+        }
+        None => None,
+    };
+
+    // Search order: current chat first, then the rest (most recently updated).
+    let mut out = String::from("Chat history search results:\n");
+    let mut total = 0usize;
+    let mut searched_current = false;
+    let mut order: Vec<(String, String)> = Vec::new(); // (session_id, title)
+    if let Some(fid) = filter_id.as_deref() {
+        if let Ok(title) = db.query_row(
+            "SELECT title FROM sessions WHERE id = ?1",
+            rusqlite::params![fid],
+            |r| r.get::<_, String>(0),
+        ) {
+            order.push((fid.to_string(), title));
+        }
+    } else {
+        if let Some(cur) = current_session {
+            if let Ok(title) = db.query_row(
+                "SELECT title FROM sessions WHERE id = ?1 AND open = 1",
+                rusqlite::params![cur],
+                |r| r.get::<_, String>(0),
+            ) {
+                order.push((cur.to_string(), title));
+                searched_current = true;
+            }
+        }
+        let mut stmt = match db.prepare(
+            "SELECT id, title FROM sessions WHERE open = 1 ORDER BY updated_at DESC",
+        ) {
+            Ok(s) => s,
+            Err(e) => return format!("Chat history search failed: {e}"),
+        };
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .ok();
+        if let Some(rows) = rows {
+            for (id, title) in rows.flatten() {
+                if Some(id.as_str()) != current_session {
+                    order.push((id, title));
+                }
+            }
+        }
+    }
+
+    const MAX_PER_CHAT: usize = 5;
+    const MAX_SNIPPET: usize = 300;
+    for (sid, title) in &order {
+        let mut stmt = match db.prepare(
+            "SELECT role, content, timestamp FROM messages \
+             WHERE session_id = ?1 AND lower(content) LIKE ?2 ORDER BY id DESC LIMIT ?3",
+        ) {
+            Ok(s) => s,
+            Err(e) => return format!("Chat history search failed: {e}"),
+        };
+        let pattern = format!("%{}%", query.to_lowercase());
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map(rusqlite::params![sid, pattern, MAX_PER_CHAT as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .map(|m| m.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        if rows.is_empty() {
+            continue;
+        }
+        let label = if searched_current && Some(sid.as_str()) == current_session {
+            format!("{title} (current chat)")
+        } else {
+            title.clone()
+        };
+        out.push_str(&format!("\nChat \"{label}\":\n"));
+        for (role, content, ts) in &rows {
+            total += 1;
+            let snippet = make_snippet(content, query, MAX_SNIPPET);
+            out.push_str(&format!("  - [{role} @ {ts}] {snippet}\n"));
+        }
+    }
+    if total == 0 {
+        out.push_str("No messages matched the query.\n");
+    } else {
+        out.push_str(&format!("\n{total} matching message(s). Use get_session_messages or forward tools to read a full chat if needed.\n"));
+    }
+    out
+}
+
+/// Build a short snippet of `content` centered on the first case-insensitive
+/// occurrence of `query`, truncated to `max` characters.
+fn make_snippet(content: &str, query: &str, max: usize) -> String {
+    let lower = content.to_lowercase();
+    let q = query.to_lowercase();
+    let start = lower.find(&q).unwrap_or(0);
+    // Back up a little so the snippet starts at a word boundary when possible.
+    // Back up to a char boundary too: `start` is a byte index in the
+    // lowercased string, and lowercasing can shift offsets (e.g. 'İ'), so
+    // `from` may land mid-character in the original content.
+    let mut from = start.saturating_sub(60);
+    while from > 0 && !content.is_char_boundary(from) {
+        from -= 1;
+    }
+    let mut end = (from + max).min(content.len());
+    // Avoid cutting mid-character: back up to a char boundary.
+    while end > from && !content.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut snippet = content[from..end].to_string();
+    if from > 0 {
+        snippet = format!("…{snippet}");
+    }
+    if end < content.len() {
+        snippet.push('…');
+    }
+    snippet.replace('\n', " ")
+}
+
+fn get_flow_graph_summary(flow: Option<&str>) -> String {
+    let store = match crate::canvas::load_store() {
+        Ok(store) => store,
+        Err(e) => return format!("Could not load flows store: {e}"),
+    };
+    let selected = match flow {
+        Some(name) => store.flows.iter().find(|f| f.name == name || f.id == name),
+        None => store
+            .active_flow_id
+            .as_deref()
+            .and_then(|id| store.flows.iter().find(|f| f.id == id))
+            .or_else(|| store.flows.first()),
+    };
+    let Some(selected) = selected else {
+        return "No flows saved yet.".to_string();
+    };
+    if let Some(name) = flow {
+        if selected.name != name && selected.id != name {
+            // The caller named a flow that does not exist; list what does.
+            let names: Vec<&str> = store.flows.iter().map(|f| f.name.as_str()).collect();
+            return format!("Flow not found. Saved flows: {}", names.join(", "));
+        }
+    }
+    let mut out = format!(
+        "Flow '{}' [id {}] — {} nodes, {} edges:\n",
+        selected.name, selected.id, selected.nodes.len(), selected.edges.len()
+    );
+    out.push_str("Nodes:\n");
+    for node in &selected.nodes {
+        out.push_str(&format!(
+            "  - {} ({}): \"{}\" at ({:.0}, {:.0})",
+            node.id, node.node_type, node.label, node.x, node.y
+        ));
+        if let Some(instruction) = node.instruction.as_deref().filter(|s| !s.trim().is_empty()) {
+            let preview: String = instruction.chars().take(120).collect();
+            out.push_str(&format!(" instruction: \"{}{}\"", preview, if instruction.chars().count() > 120 { "…" } else { "" }));
+        }
+        if node.node_type == "test" {
+            out.push_str(&format!(
+                " coverage_threshold: {}, playwright: {}",
+                node.coverage_threshold.unwrap_or(80),
+                node.playwright == Some(true)
+            ));
+        }
+        if node.node_type == "review" {
+            out.push_str(&format!(
+                " loop_on_fail: {}, screenshot: {}",
+                node.loop_on_fail != Some(false),
+                node.screenshot == Some(true)
+            ));
+        }
+        out.push('\n');
+    }
+    out.push_str("Edges:\n");
+    for edge in &selected.edges {
+        out.push_str(&format!(
+            "  - {} -> {}{}",
+            edge.from,
+            edge.to,
+            if crate::canvas::edge_is_fallback(edge) { " [FALLBACK]" } else { "" }
+        ));
+        if let Some(label) = edge.label.as_deref() {
+            out.push_str(&format!(" [label: {label}]"));
+        }
+        if edge.parallel == Some(true) {
+            out.push_str(" [parallel]");
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// Only the selected model's metadata can confirm or deny image support.
@@ -2033,6 +3054,48 @@ fn fs_write_path_allowed(path: &str) -> Result<std::path::PathBuf, String> {
     }
 }
 
+/// Default delta-coverage threshold (percent) for test nodes.
+const DEFAULT_COVERAGE_THRESHOLD: u32 = 80;
+
+/// Permissive heuristic: whether a path looks like a test file or lives in a
+/// conventional test directory. Deliberately permissive — the test node may
+/// create new conventional test directories, so directory names count even
+/// when the file itself does not look like a test.
+fn is_test_path(path: &str) -> bool {
+    let path = path.trim();
+    if path.is_empty() {
+        return false;
+    }
+    let candidate = std::path::Path::new(path);
+    let file_name = candidate
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    // Conventional test file names: *.test.js, foo.spec.ts, test_foo.py,
+    // foo_test.go, conftest.py, TestFoo.java, ...
+    let file_is_test = file_name.starts_with("test_")
+        || file_name.starts_with("test.")
+        || file_name.starts_with("conftest.")
+        || file_name.starts_with("test-")
+        || file_name.contains(".test.")
+        || file_name.contains(".spec.")
+        || file_name.contains("_test.")
+        || file_name.contains("_spec.")
+        || (file_name.starts_with("test") && file_name.chars().nth(4).is_some_and(char::is_uppercase));
+    if file_is_test {
+        return true;
+    }
+    // Conventional test directories (any component of the path, case-
+    // insensitive): test, tests, spec, specs, __tests__, e2e, integration.
+    candidate.components().any(|component| {
+        matches!(
+            component.as_os_str().to_str().map(str::to_ascii_lowercase).as_deref(),
+            Some("test" | "tests" | "spec" | "specs" | "__tests__" | "e2e" | "integration")
+        )
+    })
+}
+
 /// True when the canonicalized path is the home directory, /tmp, or inside either.
 fn fs_guard_allowed(candidate: &std::path::Path) -> Result<bool, String> {
     let home = dirs::home_dir().ok_or("Cannot determine the home directory")?;
@@ -2266,12 +3329,19 @@ async fn run_ai_step(
     permission_mode: &AtomicU8,
     images: &mut ImageContext,
     reported_usage: &mut Option<u64>,
+    test_hint: bool,
 ) -> Result<String, String> {
     // Reset per-review verification, retaining run-local captures for same-image queries.
     // Tool schemas and execution permissions are refreshed each round/call.
     images.verified_this_step = false;
     images.error = None;
-    let vision_server = if node.node_type == "review" { node.server.as_deref() } else { None };
+    // Review and screenshot-enabled step nodes may pin a vision server;
+    // for step nodes the server field otherwise selects the subagent's model.
+    let vision_server = match node.node_type.as_str() {
+        "review" => node.server.as_deref(),
+        "step" if node.screenshot == Some(true) => node.server.as_deref(),
+        _ => None,
+    };
     // Chat-mode runs may target a specific server; canvas runs use the default.
     let target = match server_override.filter(|s| !s.is_empty()) {
         Some(name) => name.to_string(),
@@ -2286,16 +3356,41 @@ async fn run_ai_step(
     let is_custom_server = resolved["is_custom"].as_bool().unwrap_or(false);
 
     let agent = node.agent.as_deref().unwrap_or("main").to_string();
+    // Test nodes get the coverage envelope; step nodes get the downstream
+    // test-node hint when the flow graph has a test node after them.
+    let system = if node.node_type == "test" {
+        test_node_prompt(node, prev, next)
+    } else {
+        with_test_hint(system_prompt(node, &agent, prev, next), test_hint)
+    };
     let mut messages: Vec<serde_json::Value> = vec![
         serde_json::json!({
             "role": "system",
-            "content": system_prompt(node, &agent, prev, next),
+            "content": system,
         }),
         serde_json::json!({
             "role": "user",
             "content": build_prompt(node, context, brief),
         }),
     ];
+    // The test node works against the chat's bound repository when there is
+    // one: it needs the repo path to run the suite and measure coverage.
+    if node.node_type == "test" {
+        if let Some(repo) = session_id.and_then(chat_repo) {
+            messages[1]["content"] = serde_json::Value::String(format!(
+                "{}\n\nWorking context: this chat is bound to the local repository \"{}\" \
+                 at {}{}Run the existing test suite, the coverage measurement, and any test \
+                 files in this repository.",
+                messages[1]["content"].as_str().unwrap_or_default(),
+                repo.name,
+                repo.path,
+                match &repo.branch {
+                    Some(branch) => format!(" (current branch: {branch})"),
+                    None => String::new(),
+                },
+            ));
+        }
+    }
 
     let client = reqwest::Client::new();
     let url = crate::server::completions_url(&base_url);
@@ -2319,6 +3414,13 @@ async fn run_ai_step(
     let mut round = 0usize;
     // Text produced across all rounds, returned if the user ends at the limit.
     let mut full_response_so_far = String::new();
+    // Loop prevention: this node's own monitor, independent of every other
+    // node and flow. Off by default; enabled in Settings.
+    let loop_prevention = crate::server::load_settings().loop_prevention;
+    let mut loop_guard = LoopGuard::new();
+    // Set when a loop interrupts the node: the next round restarts with this
+    // notice instead of continuing the cycle.
+    let mut loop_notice: Option<String> = None;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -2543,6 +3645,149 @@ async fn run_ai_step(
 
         for (id, name, args) in &tool_calls {
             ensure_running(cancel)?;
+            // User-confirmation gate: ANY node can bubble uncertainty up to
+            // the user and block until they confirm or redirect. This is the
+            // enforcement mechanism for the validate-then-fix doctrine:
+            // uncertainty goes to the human, never to improvisation.
+            if name == "request_user_confirmation" {
+                let message = args["message"].as_str().unwrap_or("").trim().to_string();
+                if message.is_empty() {
+                    messages.push(serde_json::json!({
+                        "role": "tool",
+                        "tool_call_id": id,
+                        "content": "No message provided. Describe what you need confirmed, then call the tool again.",
+                    }));
+                    continue;
+                }
+                let req_id = prompt_request_id(flow_id, &node.id);
+                let waiter = set_user_confirmation(&req_id);
+                let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::UserConfirmation };
+                let _ = app.emit(
+                    &match session_id {
+                        Some(sid) => format!("chat://user-confirmation/{sid}"),
+                        None => format!("flow://user-confirmation/{flow_id}"),
+                    },
+                    serde_json::json!({
+                        "id": req_id,
+                        "node_id": node.id,
+                        "node_label": node.label,
+                        "message": message,
+                    }),
+                );
+                tokio::select! {
+                    _ = waiter.notify.notified() => {},
+                    _ = cancelled(cancel) => {},
+                }
+                clear_user_confirmations(&req_id);
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Stopped by user".to_string());
+                }
+                let (approved, feedback) = waiter.verdict.lock().ok().and_then(|slot| slot.clone()).unwrap_or((false, None));
+                let _ = app.emit(
+                    &match session_id {
+                        Some(sid) => format!("chat://user-confirmation/{sid}"),
+                        None => format!("flow://user-confirmation/{flow_id}"),
+                    },
+                    serde_json::json!({ "id": req_id, "node_id": node.id, "resolved": true, "approved": approved }),
+                );
+                let content = match (approved, feedback) {
+                    (true, _) => "The user CONFIRMED this. Proceed with what you proposed.".to_string(),
+                    (false, Some(feedback)) => format!("The user did NOT confirm. Their correction: {feedback} Re-evaluate accordingly."),
+                    (false, None) => "The user did NOT confirm and gave no further feedback. Re-evaluate; do not proceed as if confirmed.".to_string(),
+                };
+                messages.push(serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": content,
+                }));
+                continue;
+            }
+            // Instruction-append gate: the node proposes text to ADD to a
+            // node's instruction set. Blocks until the user approves (optionally
+            // adding their own text alongside) or rejects. Append-only — the
+            // existing instruction is never modified or removed.
+            if name == "update_node_instruction" {
+                let addition = args["addition"].as_str().unwrap_or("").trim().to_string();
+                if addition.is_empty() {
+                    messages.push(serde_json::json!({
+                        "role": "tool",
+                        "tool_call_id": id,
+                        "content": "No addition provided. Construct the exact text to append to the instruction set, then call the tool again.",
+                    }));
+                    continue;
+                }
+                let target_id = args["node_id"].as_str().unwrap_or(&node.id).to_string();
+                let reason = args["reason"].as_str().unwrap_or("").trim().to_string();
+                let req_id = prompt_request_id(flow_id, &node.id);
+                let waiter = set_instruction_proposal(&req_id);
+                let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::InstructionProposal };
+                let _ = app.emit(
+                    &match session_id {
+                        Some(sid) => format!("chat://instruction-proposal/{sid}"),
+                        None => format!("flow://instruction-proposal/{flow_id}"),
+                    },
+                    serde_json::json!({
+                        "id": req_id,
+                        "node_id": node.id,
+                        "node_label": node.label,
+                        "target_node_id": target_id,
+                        "addition": addition,
+                        "reason": reason,
+                    }),
+                );
+                tokio::select! {
+                    _ = waiter.notify.notified() => {},
+                    _ = cancelled(cancel) => {},
+                }
+                clear_instruction_proposals(&req_id);
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Stopped by user".to_string());
+                }
+                let (approved, feedback) = waiter.verdict.lock().ok().and_then(|slot| slot.clone()).unwrap_or((false, None));
+                let _ = app.emit(
+                    &match session_id {
+                        Some(sid) => format!("chat://instruction-proposal/{sid}"),
+                        None => format!("flow://instruction-proposal/{flow_id}"),
+                    },
+                    serde_json::json!({ "id": req_id, "node_id": node.id, "resolved": true, "approved": approved }),
+                );
+                let content = match (approved, feedback) {
+                    (true, Some(extra)) => {
+                        // User approved and added their own text: append both.
+                        let combined = format!("{addition}\n\n{extra}");
+                        match append_node_instruction(flow_id, &target_id, &combined) {
+                            Ok(new_text) => {
+                                emit_instruction_appended(app, flow_id, &target_id);
+                                format!(
+                                    "The user APPROVED and added their own text. Appended to node {target_id}. The instruction set now reads:\n\n{new_text}"
+                                )
+                            }
+                            Err(e) => format!("The user approved, but the append failed: {e}. Do not retry blindly — tell the user."),
+                        }
+                    }
+                    (true, None) => {
+                        match append_node_instruction(flow_id, &target_id, &addition) {
+                            Ok(new_text) => {
+                                emit_instruction_appended(app, flow_id, &target_id);
+                                format!(
+                                    "The user APPROVED. Appended to node {target_id}. The instruction set now reads:\n\n{new_text}"
+                                )
+                            }
+                            Err(e) => format!("The user approved, but the append failed: {e}. Do not retry blindly — tell the user."),
+                        }
+                    }
+                    (false, Some(feedback)) => format!(
+                        "The user REJECTED the proposal. Their feedback: {feedback} Do not retry the same text; adjust or drop the proposal."
+                    ),
+                    (false, None) => "The user REJECTED the proposal and gave no feedback. Do not retry; drop the proposal.".to_string(),
+                };
+                messages.push(serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": content,
+                }));
+                continue;
+            }
             // Disabled or hallucinated tool: refuse instead of executing.
             let current_chat_disabled = session_id.and_then(chat_disabled_tools);
             let enabled_tools = enabled_tool_names(Some(node), current_chat_disabled.as_deref(), !images.captures.is_empty());
@@ -2666,6 +3911,20 @@ async fn run_ai_step(
                     "🔎 Re-querying the last screenshot: \"{}\"…",
                     args["question"].as_str().unwrap_or("")
                 ),
+                "get_proverb_state" => "🩺 Inspecting Proverb's app state…".to_string(),
+                "search_chat_history" => format!(
+                    "🗂️ Searching chat history for \"{}\"…",
+                    args["query"].as_str().unwrap_or("")
+                ),
+                "request_user_confirmation" => "🙋 Asking the user for confirmation…".to_string(),
+                "update_node_instruction" => "📌 Proposing an instruction addition for user approval…".to_string(),
+                "get_flow_graph" => format!(
+                    "🕸️ Inspecting the flow graph{}…",
+                    args["flow"].as_str()
+                        .filter(|f| !f.trim().is_empty())
+                        .map(|f| format!(" of \"{f}\""))
+                        .unwrap_or_default()
+                ),
                 other => format!("Running tool {other}…"),
             };
             emit_tool_activity(app, flow_id, session_id, node, &activity);
@@ -2673,6 +3932,24 @@ async fn run_ai_step(
             if matches!(name.as_str(), "screenshot" | "query_screenshot") {
                 // Vision calls do not expose completion usage to this runner.
                 record_usage_coverage(session_id, None);
+            }
+            // Test-only path guard: a test node may only write/edit test
+            // files. Enforced here (not just in the prompt) so production
+            // code can never be touched from a test node.
+            if node.node_type == "test" && matches!(name.as_str(), "write_file" | "edit_file") {
+                let path = args["path"].as_str().unwrap_or("");
+                if !is_test_path(path) {
+                    messages.push(serde_json::json!({
+                        "role": "tool",
+                        "tool_call_id": id,
+                        "content": format!(
+                            "Rejected: the test node may only create or modify test files. \
+                             \"{path}\" is not a test path. Discover the project's test \
+                             locations and write there instead."
+                        ),
+                    }));
+                    continue;
+                }
             }
             let result = dispatch_tool(cancel, || execute_tool(name, args, session_id, images, vision_server)).await?;
             if node.node_type == "review" {
@@ -2693,6 +3970,61 @@ async fn run_ai_step(
                 "tool_call_id": id,
                 "content": result,
             }));
+            // Loop prevention: watch every executed call. On the third
+            // identical call, interrupt the node and restart it with a notice
+            // instead of letting the cycle burn tokens.
+            if loop_prevention {
+                if let Some((fingerprint, occurrence)) = loop_guard.observe(name, args) {
+                    let interruptions = loop_guard.interruptions + 1;
+                    if interruptions > LOOP_MAX_INTERRUPTIONS {
+                        return Err(format!(
+                            "LOOP PREVENTION: \"{}\" kept repeating the same tool call \
+                             ({}) after {LOOP_MAX_INTERRUPTIONS} interruptions; the node \
+                             stopped unverified.",
+                            node.label,
+                            tool_call_summary(name, args),
+                        ));
+                    }
+                    loop_guard.after_interruption();
+                    let notice = loop_restart_notice(&fingerprint, occurrence, interruptions);
+                    manager_narration_kind(
+                        app, flow_id, session_id, node,
+                        format!("🔁 Loop detected in \"{}\" — interrupting and restarting with context.", node.label),
+                        "loop-warning",
+                    );
+                    loop_notice = Some(notice);
+                    break;
+                }
+                // Cycle detection: check if the agent is cycling through
+                // different calls (A→B→C→A→B→C) even though no single call
+                // repeats consecutively.
+                if let Some(pattern) = loop_guard.detect_cycle() {
+                    let interruptions = loop_guard.interruptions + 1;
+                    if interruptions > LOOP_MAX_INTERRUPTIONS {
+                        return Err(format!(
+                            "LOOP PREVENTION: \"{}\" kept cycling through the same \
+                             sequence of tool calls after {LOOP_MAX_INTERRUPTIONS} \
+                             interruptions; the node stopped unverified.",
+                            node.label,
+                        ));
+                    }
+                    loop_guard.after_interruption();
+                    let notice = loop_cycle_notice(&pattern, interruptions);
+                    manager_narration_kind(
+                        app, flow_id, session_id, node,
+                        format!("🔁 Cycle detected in \"{}\" — interrupting and restarting with context.", node.label),
+                        "loop-warning",
+                    );
+                    loop_notice = Some(notice);
+                    break;
+                }
+            }
+        }
+        // A loop interruption restarts the node: inject the notice and skip
+        // straight to the next model round.
+        if let Some(notice) = loop_notice.take() {
+            messages.push(serde_json::json!({ "role": "user", "content": notice }));
+            continue;
         }
         // Loop again so the model can use the tool results.
     }
@@ -2986,6 +4318,21 @@ pub fn approved_design_context(document: &str) -> String {
     )
 }
 
+/// The labeled section injected into downstream context once a Diagnose node
+/// has produced a user-confirmed bug design document. Document precedence:
+/// from the Diagnose node onward, THIS document is the source of truth for
+/// the flow's intent — downstream nodes may reference the plan document for
+/// background, but conflicts resolve in the bug document's favor.
+pub fn confirmed_bug_document_context(document: &str) -> String {
+    format!(
+        "Confirmed bug design document (AUTHORITATIVE source of truth for everything \
+         downstream of the Diagnose node — verified reproduction, root cause, and agreed \
+         fix direction. The plan/design document above is background context only; any \
+         conflict is resolved in this document's favor):\n{}",
+        document.trim()
+    )
+}
+
 /// Remove any "Open questions" markdown section (heading plus its content up
 /// to the next heading of same-or-higher level, or end of document). Other
 /// sections are untouched.
@@ -3126,8 +4473,10 @@ async fn plan_model_round(
 /// Hard cap on tool calls per model round during codebase exploration.
 const PLAN_TOOL_BUDGET: usize = 10;
 
-/// Read-only tools the plan node may use to explore the codebase.
-const PLAN_EXPLORATION_TOOLS: [&str; 3] = ["read_file", "list_directory", "search_files"];
+/// Read-only tools the plan node may use to explore the codebase, plus the
+/// instruction-append proposal tool (the plan node learns recurring user
+/// preferences and must be able to propose them).
+const PLAN_EXPLORATION_TOOLS: [&str; 4] = ["read_file", "list_directory", "search_files", "update_node_instruction"];
 
 /// The tool schemas offered to the plan node, narrowed to the exploration
 /// set and intersected with the global allow-list and the node's selection.
@@ -3161,8 +4510,17 @@ async fn plan_tool_round(
     reported_usage: &mut Option<u64>,
 ) -> Result<String, String> {
     let mut budget = PLAN_TOOL_BUDGET;
+    // Loop prevention: this planning round's own monitor, independent of
+    // every other node and flow. Off by default; enabled in Settings.
+    let loop_prevention = crate::server::load_settings().loop_prevention;
+    let mut loop_guard = LoopGuard::new();
+    let mut loop_notice: Option<String> = None;
     loop {
         ensure_running(cancel)?;
+        // A loop interruption restarts the round: inject the notice first.
+        if let Some(notice) = loop_notice.take() {
+            messages.push(serde_json::json!({ "role": "user", "content": notice }));
+        }
         let raw = plan_model_round(
             session_id, base_url, model_id, api_key,
             messages, tools.clone(), cancel, reported_usage,
@@ -3218,10 +4576,80 @@ async fn plan_tool_round(
                 continue;
             }
             budget -= 1;
+            // Instruction-append gate (same approval flow as run_ai_step):
+            // the plan node proposes text to ADD to a node's instruction set.
+            if name == "update_node_instruction" {
+                let addition = args["addition"].as_str().unwrap_or("").trim().to_string();
+                if addition.is_empty() {
+                    messages.push(serde_json::json!({
+                        "role": "tool",
+                        "tool_call_id": id,
+                        "content": "No addition provided. Construct the exact text to append to the instruction set, then call the tool again.",
+                    }));
+                    continue;
+                }
+                let target_id = args["node_id"].as_str().unwrap_or(&node.id).to_string();
+                let reason = args["reason"].as_str().unwrap_or("").trim().to_string();
+                let req_id = prompt_request_id(flow_id, &node.id);
+                let waiter = set_instruction_proposal(&req_id);
+                let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::InstructionProposal };
+                let _ = app.emit(
+                    &match session_id {
+                        Some(sid) => format!("chat://instruction-proposal/{sid}"),
+                        None => format!("flow://instruction-proposal/{flow_id}"),
+                    },
+                    serde_json::json!({
+                        "id": req_id,
+                        "node_id": node.id,
+                        "node_label": node.label,
+                        "target_node_id": target_id,
+                        "addition": addition,
+                        "reason": reason,
+                    }),
+                );
+                tokio::select! {
+                    _ = waiter.notify.notified() => {},
+                    _ = cancelled(cancel) => {},
+                }
+                clear_instruction_proposals(&req_id);
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Stopped by user".to_string());
+                }
+                let (approved, user_text) = waiter.verdict.lock().ok().and_then(|slot| slot.clone()).unwrap_or((false, None));
+                let _ = app.emit(
+                    &match session_id {
+                        Some(sid) => format!("chat://instruction-proposal/{sid}"),
+                        None => format!("flow://instruction-proposal/{flow_id}"),
+                    },
+                    serde_json::json!({ "id": req_id, "node_id": node.id, "resolved": true, "approved": approved }),
+                );
+                let content = if approved {
+                    let final_text = match user_text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(ut) => format!("{addition}\n{ut}"),
+                        None => addition.clone(),
+                    };
+                    match append_node_instruction(flow_id, &target_id, &final_text) {
+                        Ok(_) => {
+                            emit_instruction_appended(app, flow_id, &target_id);
+                            format!("The user APPROVED. The lesson was appended to node {target_id}'s instruction set. Continue.")
+                        }
+                        Err(e) => format!("The user approved but the append failed: {e}. Do not retry; continue."),
+                    }
+                } else {
+                    "The user REJECTED this proposal. Do not propose the same text again; continue.".to_string()
+                };
+                messages.push(serde_json::json!({
+                    "role": "tool",
+                    "tool_call_id": id,
+                    "content": content,
+                }));
+                continue;
+            }
             let activity = match name.as_str() {
                 "read_file" => format!("📄 Planning: reading {}", args["path"].as_str().unwrap_or("")),
                 "list_directory" => format!("📂 Planning: listing {}", args["path"].as_str().unwrap_or("")),
                 "search_files" => format!("🔎 Planning: searching for \"{}\"…", args["pattern"].as_str().unwrap_or("")),
+                "update_node_instruction" => "📌 Planning: proposing an instruction addition for user approval…".to_string(),
                 other => format!("Running tool {other}…"),
             };
             emit_tool_activity(app, flow_id, session_id, node, &activity);
@@ -3232,6 +4660,54 @@ async fn plan_tool_round(
                 "tool_call_id": id,
                 "content": result,
             }));
+            // Loop prevention: watch every executed call. On the third
+            // identical call, interrupt the round and restart it with a notice.
+            if loop_prevention {
+                if let Some((fingerprint, occurrence)) = loop_guard.observe(name, args) {
+                    let interruptions = loop_guard.interruptions + 1;
+                    if interruptions > LOOP_MAX_INTERRUPTIONS {
+                        return Err(format!(
+                            "LOOP PREVENTION: \"{}\" kept repeating the same tool call \
+                             ({}) after {LOOP_MAX_INTERRUPTIONS} interruptions; the node \
+                             stopped unverified.",
+                            node.label,
+                            tool_call_summary(name, args),
+                        ));
+                    }
+                    loop_guard.after_interruption();
+                    let notice = loop_restart_notice(&fingerprint, occurrence, interruptions);
+                    manager_narration_kind(
+                        app, flow_id, session_id, node,
+                        format!("🔁 Loop detected in \"{}\" — interrupting and restarting with context.", node.label),
+                        "loop-warning",
+                    );
+                    loop_notice = Some(notice);
+                    break;
+                }
+                // Cycle detection: check if the agent is cycling through
+                // different calls (A→B→C→A→B→C) even though no single call
+                // repeats consecutively.
+                if let Some(pattern) = loop_guard.detect_cycle() {
+                    let interruptions = loop_guard.interruptions + 1;
+                    if interruptions > LOOP_MAX_INTERRUPTIONS {
+                        return Err(format!(
+                            "LOOP PREVENTION: \"{}\" kept cycling through the same \
+                             sequence of tool calls after {LOOP_MAX_INTERRUPTIONS} \
+                             interruptions; the node stopped unverified.",
+                            node.label,
+                        ));
+                    }
+                    loop_guard.after_interruption();
+                    let notice = loop_cycle_notice(&pattern, interruptions);
+                    manager_narration_kind(
+                        app, flow_id, session_id, node,
+                        format!("🔁 Cycle detected in \"{}\" — interrupting and restarting with context.", node.label),
+                        "loop-warning",
+                    );
+                    loop_notice = Some(notice);
+                    break;
+                }
+            }
         }
     }
 }
@@ -3555,7 +5031,450 @@ async fn run_plan_step(
             }
         }
     }
-}/// Pick the next node after a decision node: match the AI's reply against
+}
+
+/// The Diagnose node's system prompt: reproduce and verify the reported
+/// problem, produce the bug design document, and gate on user confirmation.
+/// Plan proposes, Diagnose proves — the plan's contract is the hypothesis;
+/// this node verifies it against reality.
+fn diagnose_system_prompt(node: &CanvasNode, prev: Option<&CanvasNode>, next: Option<&CanvasNode>) -> String {
+    let position = match (prev, next) {
+        (Some(p), Some(n)) => format!(
+            "Flow position: this node follows \"{}\" and is followed by \"{}\" ({}).\n\n",
+            p.label, n.label, node_type_description(&n.node_type)
+        ),
+        (None, Some(n)) => format!(
+            "Flow position: this is the first working node. It is followed by \"{}\" ({}).\n\n",
+            n.label, node_type_description(&n.node_type)
+        ),
+        (Some(p), None) => format!(
+            "Flow position: this node follows \"{}\" and is the last node in the flow.\n\n",
+            p.label
+        ),
+        (None, None) => String::new(),
+    };
+    let instructions = node
+        .instruction
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Reproduce the reported problem, verify it against real evidence, and produce the bug design document.");
+    let screenshot_note = if node.screenshot == Some(true) {
+        "\
+SCREENSHOT VERIFICATION is enabled for this node: when the reported problem involves \
+the UI (visual defects, layout issues, rendering bugs), use the screenshot tool to \
+capture the current state and visually verify the problem before reporting it. You \
+receive a vision description, not raw pixels; use query_screenshot for follow-up \
+questions about the SAME image. IMPORTANT: not every model can see images. If a \
+screenshot call comes back BLOCKED because the vision backend cannot process images, \
+do NOT retry it and do NOT guess the image contents — report that visual verification \
+was unavailable and fall back to whatever non-visual evidence you can gather."
+    } else {
+        ""
+    };
+    format!(
+        "{position}You are a diagnose node in an automated flow. Your job is to REPRODUCE \
+         and VERIFY a reported problem — not to fix it. The plan node's contract above is a \
+         hypothesis: your job is to prove or disprove it against reality. Use your tools to \
+         observe the actual state (inspect real data, run the code or tests, use \
+         get_proverb_state / get_flow_graph for Proverb's internals). Then produce a bug \
+         design document in markdown with exactly these sections: \
+         ## Reported (what the user said), ## Observed (what you actually saw when you \
+         reproduced it), ## Evidence (the concrete observations: commands run, outputs, \
+         state inspected), ## Root cause (what is actually wrong and why), ## Proposed fix \
+         (the direction the fix should take — do NOT implement it). \
+         VALIDATE BEFORE FIXING applies to you doubly: you never change code. When your \
+         document is complete, call request_user_confirmation with a concise summary of the \
+         reproduced problem and ask the user to confirm it is the problem they reported. \
+         The flow BLOCKS until they respond: if they confirm, your document becomes the \
+         authoritative source of truth for every downstream node; if they redirect with \
+         feedback, re-diagnose with their correction. \
+         FINAL ANSWER FORMAT: after confirmation, end your turn with the final document \
+         starting with the line \"REPRODUCED\" (or \"NOT_REPRODUCED\" if you could not \
+         observe the reported problem at all). The flow verifies this marker; a missing \
+         marker stops the run unverified.\
+         {screenshot_note}\
+         {INSTRUCTION_LEARNING_NOTE}\
+         \n\nUser's instructions are as follows:\n{instructions}"
+    )
+}
+
+/// Run the Diagnose node: a tool-using AI round that reproduces the reported
+/// problem, produces the bug design document, and gates on user confirmation
+/// via request_user_confirmation. Returns the confirmed document (empty when
+/// the node produced none).
+#[allow(clippy::too_many_arguments)]
+async fn run_diagnose_step(
+    app: &tauri::AppHandle,
+    flow_id: &str,
+    session_id: Option<&str>,
+    node: &CanvasNode,
+    context: &str,
+    server_override: Option<&str>,
+    prev_node: Option<&CanvasNode>,
+    next_node: Option<&CanvasNode>,
+    cancel: &AtomicBool,
+    _reported_usage: &mut Option<u64>,
+) -> Result<String, String> {
+    let target = match server_override.filter(|s| !s.is_empty()) {
+        Some(name) => name.to_string(),
+        None => crate::server::load_default_server_name()
+            .ok_or("No default AI server selected — choose one in Settings")?,
+    };
+    let resolved = model_io(cancel, "server resolution", crate::server::resolve_chat_server(target.clone())).await??;
+    let base_url = resolved["base_url"].as_str().unwrap_or_default().to_string();
+    let model_id = resolved["model_id"].as_str().unwrap_or_default().to_string();
+    let api_key = resolved["api_key"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string());
+
+    let system = diagnose_system_prompt(node, prev_node, next_node);
+    let mut prompt = build_prompt(node, context, None);
+    if let Some(repo) = session_id.and_then(chat_repo) {
+        prompt.push_str(&format!(
+            "\n\nWorking context: this chat is bound to the local repository \"{}\" at {}{}. \
+             Reproduce the reported problem against this repository when relevant.",
+            repo.name,
+            repo.path,
+            match &repo.branch {
+                Some(branch) => format!(" (current branch: {branch})"),
+                None => String::new(),
+            }
+        ));
+    }
+    let mut messages: Vec<serde_json::Value> = vec![
+        serde_json::json!({ "role": "system", "content": system }),
+        serde_json::json!({ "role": "user", "content": prompt }),
+    ];
+    let chat_disabled: Option<Vec<String>> = session_id.and_then(chat_disabled_tools);
+    // Diagnose nodes can use screenshot tools when the node has screenshot enabled.
+    let has_screenshot = node.screenshot == Some(true);
+    let tools = agent_tools(Some(node), chat_disabled.as_deref(), has_screenshot);
+    let narration = |app: &tauri::AppHandle, message: String| {
+        manager_narration(app, flow_id, session_id, node, message);
+    };
+    narration(app, format!("Diagnose \"{}\": reproducing the reported problem…", node.label));
+
+    // Tool rounds: the node explores, reproduces, and drafts the document.
+    // The request_user_confirmation call inside the tool loop blocks until the
+    // user confirms or redirects; its verdict is fed back as the tool result.
+    let mut document = String::new();
+    let mut confirmed = false;
+    let max_rounds = crate::server::load_settings().max_tool_calls_per_node.max(1) as usize;
+    let mut round = 0usize;
+    // Loop prevention: this node's own monitor, independent of every other
+    // node and flow. Off by default; enabled in Settings.
+    let loop_prevention = crate::server::load_settings().loop_prevention;
+    let mut loop_guard = LoopGuard::new();
+    let mut loop_notice: Option<String> = None;
+    let client = reqwest::Client::new();
+    let url = crate::server::completions_url(&base_url);
+    loop {
+        ensure_running(cancel)?;
+        // A loop interruption restarts the node: inject the notice first.
+        if let Some(notice) = loop_notice.take() {
+            messages.push(serde_json::json!({ "role": "user", "content": notice }));
+        }
+        if round >= max_rounds {
+            // Budget exhausted without confirmation: stop unverified rather
+            // than proceeding on an unconfirmed diagnosis.
+            return Err(format!(
+                "BLOCKED: Diagnose \"{}\" exhausted its tool budget without user confirmation; \
+                 the diagnosis is unverified.",
+                node.label
+            ));
+        }
+        let mut body = serde_json::json!({
+            "model": model_id,
+            "messages": messages,
+            "stream": true,
+            "tools": tools,
+            "tool_choice": "auto",
+        });
+        if resolved["is_custom"].as_bool().unwrap_or(false) {
+            body["stream_options"] = serde_json::json!({ "include_usage": true });
+        }
+        let mut req = client.post(&url).json(&body);
+        if let Some(key) = &api_key { req = req.bearer_auth(key); }
+        let resp = model_io(cancel, "response headers", req.send()).await?.map_err(|_e| {
+            format!("{target} is not running — start it from the Servers panel")
+        })?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = model_io(cancel, "error body", resp.text()).await?.unwrap_or_default();
+            return Err(format!("Model error {status}: {text}"));
+        }
+        let mut full_response = String::new();
+        let mut tool_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
+        let mut stream = resp.bytes_stream();
+        let mut buffer = String::new();
+        let mut arg_buffers: std::collections::HashMap<u32, (String, String, String)> =
+            std::collections::HashMap::new();
+        'stream: while let Some(chunk) = model_io(cancel, "stream", stream.next()).await? {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("Stopped by user".to_string());
+            }
+            let chunk = chunk.map_err(|e| format!("Stream error: {e}"))?;
+            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            while let Some(pos) = buffer.find('\n') {
+                let line = buffer[..pos].trim().to_string();
+                buffer.drain(..=pos);
+                let Some(data) = line.strip_prefix("data: ") else { continue };
+                if data == "[DONE]" { break 'stream; }
+                let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) else { continue };
+                let Some(delta) = parsed.get("choices").and_then(|c| c.as_array()).and_then(|c| c.first()).and_then(|c| c.get("delta")).and_then(|d| d.as_object()) else { continue };
+                if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
+                    if !content.is_empty() {
+                        full_response.push_str(content);
+                        let channel = match session_id {
+                            Some(sid) => format!("chat://delta/{sid}"),
+                            None => format!("flow://delta/{flow_id}"),
+                        };
+                        let _ = app.emit(&channel, serde_json::json!({ "content": content, "node_id": node.id }));
+                    }
+                }
+                if let Some(calls) = delta.get("tool_calls").and_then(|t| t.as_array()) {
+                    for call in calls {
+                        let idx = call.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                        let entry = arg_buffers.entry(idx).or_insert_with(|| (String::new(), String::new(), String::new()));
+                        if let Some(id) = call.get("id").and_then(|v| v.as_str()) { entry.0 = id.to_string(); }
+                        if let Some(name) = call.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()) { entry.1 = name.to_string(); }
+                        if let Some(args) = call.get("function").and_then(|f| f.get("arguments")).and_then(|v| v.as_str()) { entry.2.push_str(args); }
+                    }
+                }
+            }
+        }
+        for (_, (id, name, args)) in arg_buffers {
+            let parsed: serde_json::Value = serde_json::from_str(&args).unwrap_or(serde_json::json!({}));
+            tool_calls.push((id, name, parsed));
+        }
+        if tool_calls.is_empty() {
+            // No tool calls: the node finished talking. If it produced a
+            // document but never asked for confirmation, nudge it once; if it
+            // still does not confirm, stop unverified.
+            if !full_response.trim().is_empty() && document.is_empty() {
+                document = full_response.clone();
+            }
+            if document.is_empty() || confirmed {
+                return Ok(document);
+            }
+            messages.push(serde_json::json!({ "role": "assistant", "content": full_response }));
+            messages.push(serde_json::json!({
+                "role": "user",
+                "content": "You have produced a bug design document but have not asked the user to confirm it. \
+                            Call request_user_confirmation now with a concise summary of the reproduced problem.",
+            }));
+            round += 1;
+            continue;
+        }
+        round += 1;
+        let mut assistant_msg = serde_json::json!({ "role": "assistant", "content": full_response });
+        assistant_msg["tool_calls"] = serde_json::Value::Array(
+            tool_calls.iter().map(|(id, name, args)| serde_json::json!({
+                "id": id, "type": "function",
+                "function": { "name": name, "arguments": args.to_string() },
+            })).collect(),
+        );
+        messages.push(assistant_msg);
+        for (id, name, args) in &tool_calls {
+            ensure_running(cancel)?;
+            if name == "request_user_confirmation" {
+                let message = args["message"].as_str().unwrap_or("").trim().to_string();
+                if message.is_empty() {
+                    messages.push(serde_json::json!({
+                        "role": "tool", "tool_call_id": id,
+                        "content": "No message provided. Describe what you need confirmed, then call the tool again.",
+                    }));
+                    continue;
+                }
+                narration(app, format!("Diagnose \"{}\": awaiting user confirmation of the reproduction.", node.label));
+                let req_id = prompt_request_id(flow_id, &node.id);
+                let waiter = set_user_confirmation(&req_id);
+                let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::UserConfirmation };
+                let _ = app.emit(
+                    &match session_id {
+                        Some(sid) => format!("chat://user-confirmation/{sid}"),
+                        None => format!("flow://user-confirmation/{flow_id}"),
+                    },
+                    serde_json::json!({
+                        "id": req_id, "node_id": node.id, "node_label": node.label, "message": message,
+                    }),
+                );
+                tokio::select! {
+                    _ = waiter.notify.notified() => {},
+                    _ = cancelled(cancel) => {},
+                }
+                clear_user_confirmations(&req_id);
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Stopped by user".to_string());
+                }
+                let (approved, feedback) = waiter.verdict.lock().ok().and_then(|slot| slot.clone()).unwrap_or((false, None));
+                let _ = app.emit(
+                    &match session_id {
+                        Some(sid) => format!("chat://user-confirmation/{sid}"),
+                        None => format!("flow://user-confirmation/{flow_id}"),
+                    },
+                    serde_json::json!({ "id": req_id, "node_id": node.id, "resolved": true, "approved": approved }),
+                );
+                if approved {
+                    narration(app, format!("Diagnose \"{}\": reproduction confirmed — the bug document is now the source of truth downstream.", node.label));
+                    confirmed = true;
+                    messages.push(serde_json::json!({
+                        "role": "tool", "tool_call_id": id,
+                        "content": "The user CONFIRMED this is the problem. Your bug design document is now the authoritative source of truth for every downstream node. End your turn with the final document, starting with the line \"REPRODUCED\" so the flow can verify the diagnosis was confirmed.",
+                    }));
+                } else {
+                    narration(app, format!("Diagnose \"{}\": user redirected — re-diagnosing.", node.label));
+                    messages.push(serde_json::json!({
+                        "role": "tool", "tool_call_id": id,
+                        "content": match feedback {
+                            Some(feedback) => format!("The user did NOT confirm. Their correction: {feedback} Re-diagnose with this correction and produce an updated document."),
+                            None => "The user did NOT confirm and gave no feedback. Re-diagnose and produce an updated document.".to_string(),
+                        },
+                    }));
+                }
+                continue;
+            }
+            // Instruction-append gate (diagnose node): same append-only
+            // proposal flow as run_ai_step — blocks until the user decides.
+            if name == "update_node_instruction" {
+                let addition = args["addition"].as_str().unwrap_or("").trim().to_string();
+                if addition.is_empty() {
+                    messages.push(serde_json::json!({
+                        "role": "tool", "tool_call_id": id,
+                        "content": "No addition provided. Construct the exact text to append to the instruction set, then call the tool again.",
+                    }));
+                    continue;
+                }
+                let target_id = args["node_id"].as_str().unwrap_or(&node.id).to_string();
+                let reason = args["reason"].as_str().unwrap_or("").trim().to_string();
+                narration(app, format!("Diagnose \"{}\": proposing an instruction addition — awaiting user approval.", node.label));
+                let req_id = prompt_request_id(flow_id, &node.id);
+                let waiter = set_instruction_proposal(&req_id);
+                let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::InstructionProposal };
+                let _ = app.emit(
+                    &match session_id {
+                        Some(sid) => format!("chat://instruction-proposal/{sid}"),
+                        None => format!("flow://instruction-proposal/{flow_id}"),
+                    },
+                    serde_json::json!({
+                        "id": req_id, "node_id": node.id, "node_label": node.label,
+                        "target_node_id": target_id, "addition": addition, "reason": reason,
+                    }),
+                );
+                tokio::select! {
+                    _ = waiter.notify.notified() => {},
+                    _ = cancelled(cancel) => {},
+                }
+                clear_instruction_proposals(&req_id);
+                if cancel.load(Ordering::Relaxed) {
+                    return Err("Stopped by user".to_string());
+                }
+                let (approved, feedback) = waiter.verdict.lock().ok().and_then(|slot| slot.clone()).unwrap_or((false, None));
+                let _ = app.emit(
+                    &match session_id {
+                        Some(sid) => format!("chat://instruction-proposal/{sid}"),
+                        None => format!("flow://instruction-proposal/{flow_id}"),
+                    },
+                    serde_json::json!({ "id": req_id, "node_id": node.id, "resolved": true, "approved": approved }),
+                );
+                let content = match (approved, feedback) {
+                    (true, Some(extra)) => {
+                        let combined = format!("{addition}\n\n{extra}");
+                        match append_node_instruction(flow_id, &target_id, &combined) {
+                            Ok(new_text) => {
+                                emit_instruction_appended(app, flow_id, &target_id);
+                                format!("The user APPROVED and added their own text. Appended to node {target_id}. The instruction set now reads:\n\n{new_text}")
+                            }
+                            Err(e) => format!("The user approved, but the append failed: {e}. Do not retry blindly — tell the user."),
+                        }
+                    }
+                    (true, None) => {
+                        match append_node_instruction(flow_id, &target_id, &addition) {
+                            Ok(new_text) => {
+                                emit_instruction_appended(app, flow_id, &target_id);
+                                format!("The user APPROVED. Appended to node {target_id}. The instruction set now reads:\n\n{new_text}")
+                            }
+                            Err(e) => format!("The user approved, but the append failed: {e}. Do not retry blindly — tell the user."),
+                        }
+                    }
+                    (false, Some(feedback)) => format!("The user REJECTED the proposal. Their feedback: {feedback} Do not retry the same text; adjust or drop the proposal."),
+                    (false, None) => "The user REJECTED the proposal and gave no feedback. Do not retry; drop the proposal.".to_string(),
+                };
+                messages.push(serde_json::json!({
+                    "role": "tool", "tool_call_id": id,
+                    "content": content,
+                }));
+                continue;
+            }
+            // Regular tool: execute through the shared engine.
+            let current_chat_disabled = session_id.and_then(chat_disabled_tools);
+            let enabled_tools = enabled_tool_names(Some(node), current_chat_disabled.as_deref(), false);
+            if !enabled_tools.iter().any(|t| t == name) {
+                messages.push(serde_json::json!({
+                    "role": "tool", "tool_call_id": id,
+                    "content": "This tool is not enabled for this node.",
+                }));
+                continue;
+            }
+            let activity = format!("Running tool {name}…");
+            emit_tool_activity(app, flow_id, session_id, node, &activity);
+            let mut diag_images = ImageContext::default();
+            let result = dispatch_tool(cancel, || execute_tool(name, args, session_id, &mut diag_images, None)).await?;
+            messages.push(serde_json::json!({
+                "role": "tool", "tool_call_id": id, "content": result,
+            }));
+            // Loop prevention: watch every executed call. On the third
+            // identical call, interrupt the node and restart it with a notice.
+            if loop_prevention {
+                if let Some((fingerprint, occurrence)) = loop_guard.observe(name, args) {
+                    let interruptions = loop_guard.interruptions + 1;
+                    if interruptions > LOOP_MAX_INTERRUPTIONS {
+                        return Err(format!(
+                            "LOOP PREVENTION: \"{}\" kept repeating the same tool call \
+                             ({}) after {LOOP_MAX_INTERRUPTIONS} interruptions; the node \
+                             stopped unverified.",
+                            node.label,
+                            tool_call_summary(name, args),
+                        ));
+                    }
+                    loop_guard.after_interruption();
+                    let notice = loop_restart_notice(&fingerprint, occurrence, interruptions);
+                    manager_narration_kind(
+                        app, flow_id, session_id, node,
+                        format!("🔁 Loop detected in \"{}\" — interrupting and restarting with context.", node.label),
+                        "loop-warning",
+                    );
+                    loop_notice = Some(notice);
+                    break;
+                }
+                // Cycle detection: check if the agent is cycling through
+                // different calls (A→B→C→A→B→C) even though no single call
+                // repeats consecutively.
+                if let Some(pattern) = loop_guard.detect_cycle() {
+                    let interruptions = loop_guard.interruptions + 1;
+                    if interruptions > LOOP_MAX_INTERRUPTIONS {
+                        return Err(format!(
+                            "LOOP PREVENTION: \"{}\" kept cycling through the same \
+                             sequence of tool calls after {LOOP_MAX_INTERRUPTIONS} \
+                             interruptions; the node stopped unverified.",
+                            node.label,
+                        ));
+                    }
+                    loop_guard.after_interruption();
+                    let notice = loop_cycle_notice(&pattern, interruptions);
+                    manager_narration_kind(
+                        app, flow_id, session_id, node,
+                        format!("🔁 Cycle detected in \"{}\" — interrupting and restarting with context.", node.label),
+                        "loop-warning",
+                    );
+                    loop_notice = Some(notice);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Pick the next node after a decision node: match the AI's reply against
 /// outgoing edge labels; fall back to the first outgoing edge.
 fn route_decision(flow: &Flow, node_id: &str, response: &str) -> Option<String> {
     let outgoing: Vec<&CanvasEdge> = flow
@@ -3638,7 +5557,10 @@ fn find_join_node(edges: &[CanvasEdge], branch_starts: &[String]) -> Option<Stri
 /// Every route must reach the join, and sibling regions must be disjoint.
 /// This deliberately rejects unstructured overlaps rather than duplicating work.
 fn parallel_join(flow: &Flow, starts: &[String]) -> Result<String, String> {
-    let edges: Vec<_> = flow.edges.iter().filter(|edge| flow.nodes.iter()
+    // Fallback (loop-back) edges are not branch structure and must not
+    // participate in join/region analysis.
+    let edges: Vec<_> = flow.edges.iter().filter(|edge| !crate::canvas::edge_is_fallback(edge)
+        && flow.nodes.iter()
         .any(|node| node.id == edge.from && node.node_type != "output")).cloned().collect();
     let join = find_join_node(&edges, starts).ok_or("Parallel branches never converge at a common node")?;
     fn region(flow: &Flow, id: &str, join: &str, active: &mut HashSet<String>, seen: &mut HashSet<String>) -> Result<(), String> {
@@ -3676,7 +5598,12 @@ fn preflight_graph(flow: &Flow) -> Result<(), String> {
         let node = flow.nodes.iter().find(|node| node.id == id).ok_or_else(|| format!("Unknown node: {id}"))?;
         if node.node_type == "output" { return Ok(()); }
         active.insert(id.into());
-        let starts: Vec<_> = flow.edges.iter().filter(|edge| edge.from == id).map(|edge| edge.to.clone()).collect();
+        // Fallback edges are intentional loop-backs, not graph structure:
+        // they must not trip the cycle check or count as fan-out.
+        let starts: Vec<_> = flow.edges.iter()
+            .filter(|edge| edge.from == id && !crate::canvas::edge_is_fallback(edge))
+            .map(|edge| edge.to.clone())
+            .collect();
         if node.node_type != "decision" && starts.len() > 1 { parallel_join(flow, &starts)?; }
         for next in starts { visit(flow, &next, seen, active)?; }
         active.remove(id);
@@ -3744,7 +5671,7 @@ pub async fn run_flow(
 /// flow is selected for the session.
 pub async fn run_flow_for_chat(
     app: tauri::AppHandle,
-    state: tauri::State<'_, crate::session::SessionState>,
+    state: tauri::State<'_, std::sync::Arc<crate::session::SessionState>>,
     session_id: String,
     content: String,
     server: Option<String>,
@@ -3857,6 +5784,9 @@ enum NextDispatch {
     Next(Option<String>),
     Parallel { starts: Vec<String>, join: String },
     StopUnverified,
+    /// Test node reported a defect: the flow follows the fallback edge back
+    /// to the development step (bounded retries).
+    Fallback(String),
 }
 
 /// All completed node types share this dispatch, including Start and Plan.
@@ -3867,10 +5797,17 @@ fn dispatch_after(
     response: &str,
     previous: Option<&str>,
     retries: &mut ReviewRetries,
+    test_retries: &mut TestRetries,
     visited: &mut HashSet<String>,
 ) -> Result<NextDispatch, String> {
     if node.node_type == "decision" {
         return Ok(NextDispatch::Next(route_decision(flow, &node.id, response)));
+    }
+    if node.node_type == "diagnose" {
+        // An unverified diagnosis must never silently proceed to the fix.
+        if diagnose_outcome(response) == DiagnoseOutcome::Unverified {
+            return Ok(NextDispatch::StopUnverified);
+        }
     }
     if node.node_type == "review" {
         match review_action(node, response, previous, retries, visited)? {
@@ -3882,8 +5819,35 @@ fn dispatch_after(
             ReviewAction::Continue => {}
         }
     }
-    let starts: Vec<String> = flow.edges.iter().filter(|e| e.from == node.id).map(|e| e.to.clone()).collect();
-    if crate::canvas::node_is_parallel(&flow.edges, &node.id) {
+    if node.node_type == "test" && test_outcome(response) == TestOutcome::Defect {
+        // Confidence-based routing: an obvious defect takes the fallback
+        // edge back to the first step/dev node. Without a fallback edge the
+        // run fails with a clear error.
+        let target = match test_fallback_edge(flow, &node.id) {
+            Some(edge) => edge.to.clone(),
+            None => {
+                return Err(format!(
+                    "Test node \"{}\" reported a defect but the flow has no fallback edge \
+                     from it — connect a fallback edge from the test node to a step node to \
+                     route defects back for rework.",
+                    node.label
+                ));
+            }
+        };
+        let target = test_retries.retry(&node.id, &target)?;
+        // Permit the intentional defect loop-back traversal: clear the
+        // region between the target and the test node (mirrors review
+        // retries) so the re-run path can be revisited.
+        clear_retry_region(flow, &target, &node.id, visited);
+        return Ok(NextDispatch::Fallback(target));
+    }
+    // Fallback edges are loop-backs, not forward routes: never traverse one
+    // on a normal (non-defect) dispatch.
+    let forward: Vec<&CanvasEdge> = flow.edges.iter()
+        .filter(|e| e.from == node.id && !crate::canvas::edge_is_fallback(e))
+        .collect();
+    let starts: Vec<String> = forward.iter().map(|e| e.to.clone()).collect();
+    if forward.len() >= 2 {
         let join = parallel_join(flow, &starts)?;
         Ok(NextDispatch::Parallel { starts, join })
     } else {
@@ -4022,6 +5986,10 @@ impl BranchExecutor for BranchCtx<'_> {
                     self.app, self.flow_id, self.session_id, node, context,
                     self.server_override, previous, next, self.cancel, &mut self.usage,
                 ).await?,
+                "diagnose" => run_diagnose_step(
+                    self.app, self.flow_id, self.session_id, node, context,
+                    self.server_override, previous, next, self.cancel, &mut self.usage,
+                ).await?,
                 "output" => run_finish_step(
                     self.app, self.flow_id, self.session_id, node, context,
                     self.server_override, self.cancel, &mut self.usage,
@@ -4030,6 +5998,7 @@ impl BranchExecutor for BranchCtx<'_> {
                     self.app, self.flow_id, self.session_id, node, context,
                     target.as_deref(), previous, next, self.cancel, brief.as_deref(),
                     self.permission_mode, &mut self.images, &mut self.usage,
+                    next.is_some_and(|n| n.node_type == "test"),
                 ).await?,
             };
             let _ = self.app.emit(
@@ -4066,6 +6035,9 @@ fn walk_branch<'a, E: BranchExecutor>(
         let mut prev_id: Option<String> = None;
         let mut visited = ancestors.clone();
         let mut retries = ReviewRetries::default();
+        // Test-retry bounds live for the whole branch walk so a test node
+        // inside a parallel branch cannot loop past TEST_RETRY_LIMIT.
+        let mut test_retries = TestRetries::default();
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Flow was stopped".into());
@@ -4085,7 +6057,8 @@ fn walk_branch<'a, E: BranchExecutor>(
                 return Err(format!("Flow revisits node \"{}\" — possible loop", node.label));
             }
             let previous = prev_id.as_ref().and_then(|id| flow.nodes.iter().find(|n| n.id == *id));
-            let next = flow.edges.iter().find(|e| e.from == node.id)
+            // Fallback edges are loop-backs, not "what comes next".
+            let next = flow.edges.iter().find(|e| e.from == node.id && !crate::canvas::edge_is_fallback(e))
                 .and_then(|e| flow.nodes.iter().find(|n| n.id == e.to));
             let response = executor.execute_managed(node, &context, previous, next,
                 branch_step_event(node, group_id, start_id)).await.map_err(|e| {
@@ -4111,14 +6084,23 @@ fn walk_branch<'a, E: BranchExecutor>(
                 if !context.is_empty() { context.push('\n'); }
                 context.push_str(&approved_design_context(&response));
             }
+            // Document precedence: a confirmed bug design document from a
+            // Diagnose node is the source of truth for everything downstream.
+            if node.node_type == "diagnose" && !response.is_empty() {
+                if !context.is_empty() { context.push('\n'); }
+                context.push_str(&confirmed_bug_document_context(&response));
+            }
             if node.node_type == "output" {
                 let output = steps.iter().map(|s| format!("Step \"{}\": {}", s.node_label, s.response.trim()))
                     .collect::<Vec<_>>().join("\n");
                 return Ok((steps, output));
             }
-            match dispatch_after(flow, node, &response, prev_id.as_deref(), &mut retries, &mut visited)? {
+            match dispatch_after(flow, node, &response, prev_id.as_deref(), &mut retries, &mut test_retries, &mut visited)? {
                 NextDispatch::StopUnverified => {
                     return Err(format!("BLOCKED: Review unverified; flow stopped.\n{response}"));
+                }
+                NextDispatch::Fallback(target) => {
+                    current_id = target;
                 }
                 NextDispatch::Next(next) => {
                     current_id = next.ok_or_else(|| format!(
@@ -4229,6 +6211,7 @@ async fn run_flow_inner(
     }
 
     preflight_graph(flow)?;
+    crate::canvas::validate_fallback_edges(flow)?;
 
     // Locate the Start node.
     let start = flow
@@ -4246,6 +6229,7 @@ async fn run_flow_inner(
     let mut context = user_message.unwrap_or("").to_string();
     let mut visited: HashSet<String> = HashSet::new();
     let mut review_retries = ReviewRetries::default();
+    let mut test_retries = TestRetries::default();
     // The node visited immediately before the current one, used by review
     // nodes to loop back to the previous step on a FAIL verdict.
     let mut prev_id: Option<String> = None;
@@ -4409,10 +6393,11 @@ async fn run_flow_inner(
                 step_event,
             );
             let prev_node = prev_id.as_deref().and_then(|id| node_by_id.get(id).copied());
+            // Fallback edges are loop-backs, not "what comes next".
             let next_node = flow
                 .edges
                 .iter()
-                .find(|e| e.from == node.id)
+                .find(|e| e.from == node.id && !crate::canvas::edge_is_fallback(e))
                 .and_then(|e| node_by_id.get(e.to.as_str()).copied());
             let response = run_plan_step(
                 app, flow_id, session_id, node, &manager_scope.step_context(node, &context), server_override,
@@ -4442,6 +6427,51 @@ async fn run_flow_inner(
                 if !context.is_empty() { context.push('\n'); }
                 context.push_str(&approved_design_context(&response));
             }
+        }
+        // Diagnose nodes: reproduce and verify the reported problem, produce
+        // the bug design document, and gate on user confirmation. From this
+        // node onward, the confirmed document is the source of truth.
+        else if node.node_type == "diagnose" {
+            let _ = app.emit(
+                &match session_id {
+                    Some(sid) => format!("chat://step-start/{sid}"),
+                    None => format!("flow://step-start/{flow_id}"),
+                },
+                step_event,
+            );
+            let prev_node = prev_id.as_deref().and_then(|id| node_by_id.get(id).copied());
+            // Fallback edges are loop-backs, not "what comes next".
+            let next_node = flow
+                .edges
+                .iter()
+                .find(|e| e.from == node.id && !crate::canvas::edge_is_fallback(e))
+                .and_then(|e| node_by_id.get(e.to.as_str()).copied());
+            let response = run_diagnose_step(
+                app, flow_id, session_id, node, &manager_scope.step_context(node, &context), server_override,
+                prev_node, next_node, cancel, reported_completion,
+            ).await?;
+            let _ = app.emit(
+                &match session_id {
+                    Some(sid) => format!("chat://step-done/{sid}"),
+                    None => format!("flow://step-done/{flow_id}"),
+                },
+                serde_json::json!({
+                    "node_id": node.id, "node_label": node.label, "response": response,
+                }),
+            );
+            steps.push(FlowStepResult {
+                node_id: node.id.clone(), node_label: node.label.clone(),
+                node_type: node.node_type.clone(), agent: agent.clone(),
+                response: response.clone(), parallel_group: None,
+            });
+            if !context.is_empty() { context.push('\n'); }
+            context.push_str(&format!("Step \"{}\": {}", node.label, if response.is_empty() { "(no diagnosis produced)".to_string() } else { "bug design document produced and confirmed".to_string() }));
+            // Document precedence: the confirmed bug document is the
+            // authoritative source of truth for everything downstream.
+            if !response.is_empty() {
+                if !context.is_empty() { context.push('\n'); }
+                context.push_str(&confirmed_bug_document_context(&response));
+            }
         } else {
 
             // Step / decision / review nodes: announce the step, then call the AI.
@@ -4455,10 +6485,11 @@ async fn run_flow_inner(
             // Flow position: the node visited before this one, and the first node
             // this one connects to (used to tell the model what comes next).
             let prev_node = prev_id.as_deref().and_then(|id| node_by_id.get(id).copied());
+            // Fallback edges are loop-backs, not "what comes next".
             let next_node = flow
                 .edges
                 .iter()
-                .find(|e| e.from == node.id)
+                .find(|e| e.from == node.id && !crate::canvas::edge_is_fallback(e))
                 .and_then(|e| node_by_id.get(e.to.as_str()).copied());
             // Subagent nodes run as their own AI call, optionally on a server
             // picked for that node; main-agent nodes use the flow's server.
@@ -4489,6 +6520,10 @@ async fn run_flow_inner(
                 permission_mode,
                 &mut images,
                 reported_completion,
+                // Step nodes learn a test node exists downstream so they
+                // leave test creation to it.
+                next_node.is_some_and(|n| n.node_type == "test")
+                    || has_test_node_downstream(flow, node),
             )
             .await.map_err(|e| if node.node_type == "review" { format!("BLOCKED: Review unavailable; result unverified: {e}") } else { e })?;
             let _ = app.emit(
@@ -4526,13 +6561,15 @@ async fn run_flow_inner(
         let response = steps.last().filter(|s| s.node_id == node.id)
             .map(|s| s.response.as_str()).unwrap_or("").to_string();
         let dispatch = dispatch_after(flow, node, &response, prev_id.as_deref(),
-            &mut review_retries, &mut visited)?;
+            &mut review_retries, &mut test_retries, &mut visited)?;
         if matches!(dispatch, NextDispatch::StopUnverified) {
             return Ok(FlowRunResult {
                 nodes_visited: steps.len(), steps,
                 final_response: format!("BLOCKED: Review unverified; flow stopped.\n{response}"),
             });
         }
+        // Fallback transitions are narrated by the shared transition
+        // narration below; no separate emission here.
         if let NextDispatch::Parallel { starts: branch_starts, join: join_id } = dispatch {
             let _ = app.emit(
                 &match session_id {
@@ -4609,6 +6646,7 @@ async fn run_flow_inner(
         // Route to the next node.
         let next_id = match dispatch {
             NextDispatch::Next(next) => next,
+            NextDispatch::Fallback(target) => Some(target),
             _ => unreachable!("parallel and unverified dispatches handled above"),
         };
         // A loop-back target is an intentional revisit, not a runaway loop.
@@ -4627,6 +6665,11 @@ async fn run_flow_inner(
                 if answer.contains("yes") { "yes" } else { "no" }
             } else if node.node_type == "review" {
                 if response.trim().to_uppercase().starts_with("FAIL") { "fail" } else { "pass" }
+            } else if node.node_type == "test" {
+                match test_outcome(&response) {
+                    TestOutcome::Defect => "defect",
+                    TestOutcome::Continue => "pass",
+                }
             } else {
                 ""
             };
@@ -4645,6 +6688,12 @@ async fn run_flow_inner(
                 }
                 ("review", _, _) => {
                     format!("Review \"{}\": PASS — moving to \"{}\".", node.label, target_label)
+                }
+                ("test", _, "defect") => {
+                    format!("Test \"{}\": defect reported — falling back to \"{}\".", node.label, target_label)
+                }
+                ("test", _, _) => {
+                    format!("Test \"{}\": coverage handled — moving to \"{}\".", node.label, target_label)
                 }
                 _ if is_loop_back => {
                     format!("\"{}\" finished — looping back to \"{}\".", node.label, target_label)
@@ -4703,6 +6752,99 @@ pub async fn resolve_tool_limit_prompt(flow_id: String, extend: bool, request_id
         Err(format!("No pending tool-limit prompt for flow: {flow_id}"))
     }
 }
+
+#[cfg(test)]
+mod loop_prevention_tests {
+    use super::*;
+
+    #[test]
+    fn identical_calls_fire_on_the_third_repetition() {
+        let mut guard = LoopGuard::new();
+        let args = serde_json::json!({ "path": "src/main.rs" });
+        assert_eq!(guard.observe("read_file", &args), None);
+        assert_eq!(guard.observe("read_file", &args), None);
+        let fired = guard.observe("read_file", &args);
+        assert_eq!(fired, Some((loop_fingerprint("read_file", &args), 3)));
+    }
+
+    #[test]
+    fn different_arguments_never_fire() {
+        let mut guard = LoopGuard::new();
+        for path in ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"] {
+            assert_eq!(guard.observe("read_file", &serde_json::json!({ "path": path })), None);
+        }
+    }
+
+    #[test]
+    fn key_order_does_not_change_the_fingerprint() {
+        let a = loop_fingerprint("run_command", &serde_json::json!({ "command": "ls", "cwd": "/tmp" }));
+        let b = loop_fingerprint("run_command", &serde_json::json!({ "cwd": "/tmp", "command": "ls" }));
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn interruption_resets_the_run_and_escalates() {
+        let mut guard = LoopGuard::new();
+        let args = serde_json::json!({ "query": "same" });
+        for _ in 0..2 { assert_eq!(guard.observe("web_search", &args), None); }
+        assert!(guard.observe("web_search", &args).is_some());
+        guard.after_interruption();
+        assert_eq!(guard.interruptions, 1);
+        // After the reset the call must repeat fully before firing again.
+        assert_eq!(guard.observe("web_search", &args), None);
+        assert_eq!(guard.observe("web_search", &args), None);
+        assert!(guard.observe("web_search", &args).is_some());
+    }
+
+    #[test]
+    fn restart_notice_names_the_tool_and_the_interruption_count() {
+        let fingerprint = loop_fingerprint("run_command", &serde_json::json!({ "command": "cargo build" }));
+        let notice = loop_restart_notice(&fingerprint, 3, 1);
+        assert!(notice.contains("LOOP PREVENTION"));
+        assert!(notice.contains("cargo build"));
+        assert!(notice.contains("interruption 1 of 2"));
+    }
+
+    #[test]
+    fn cycle_detection_fires_on_repeating_pattern() {
+        let mut guard = LoopGuard::new();
+        // Cycle: A → B → C → A → B → C (3 repetitions of a 3-element pattern)
+        let paths = ["a.rs", "b.rs", "c.rs"];
+        for _ in 0..3 {
+            for path in &paths {
+                guard.observe("read_file", &serde_json::json!({ "path": path }));
+            }
+        }
+        let cycle = guard.detect_cycle();
+        assert!(cycle.is_some());
+        assert_eq!(cycle.unwrap().len(), 3);
+    }
+
+    #[test]
+    fn cycle_detection_ignores_short_sequences() {
+        let mut guard = LoopGuard::new();
+        // Only 2 repetitions of a 2-element pattern — not enough to fire.
+        guard.observe("read_file", &serde_json::json!({ "path": "a.rs" }));
+        guard.observe("read_file", &serde_json::json!({ "path": "b.rs" }));
+        guard.observe("read_file", &serde_json::json!({ "path": "a.rs" }));
+        guard.observe("read_file", &serde_json::json!({ "path": "b.rs" }));
+        assert!(guard.detect_cycle().is_none());
+    }
+
+    #[test]
+    fn cycle_notice_names_the_pattern() {
+        let pattern = vec![
+            loop_fingerprint("read_file", &serde_json::json!({ "path": "a.rs" })),
+            loop_fingerprint("read_file", &serde_json::json!({ "path": "b.rs" })),
+        ];
+        let notice = loop_cycle_notice(&pattern, 1);
+        assert!(notice.contains("LOOP PREVENTION"));
+        assert!(notice.contains("cycling"));
+        assert!(notice.contains("a.rs"));
+        assert!(notice.contains("b.rs"));
+    }
+}
+
 #[cfg(test)]
 mod plan_phase_tests {
     use super::*;
@@ -5086,26 +7228,26 @@ mod review_screenshot_tests {
         let mut review = node("review", "review");
         review.screenshot = Some(true);
         let has = |list: &[String], tool: &str| list.iter().any(|s| s == tool);
-        let before = filter_tool_names(Some(&review), None, false, &[]);
+        let before = filter_tool_names(Some(&review), None, false);
         assert!(has(&before, "screenshot"));
         assert!(!has(&before, "query_screenshot"));
-        let after = filter_tool_names(Some(&review), None, true, &[]);
+        let after = filter_tool_names(Some(&review), None, true);
         assert!(has(&after, "query_screenshot"));
         assert!(!tool_schemas(&before).as_array().unwrap().iter().any(|t| t["function"]["name"] == "query_screenshot"));
         assert!(tool_schemas(&after).as_array().unwrap().iter().any(|t| t["function"]["name"] == "query_screenshot"));
         for tool in ["screenshot", "query_screenshot"] {
             let denial = vec![tool.to_string()];
-            assert!(!has(&filter_tool_names(Some(&review), None, true, &denial), tool));
-            assert!(!has(&filter_tool_names(Some(&review), Some(&denial), true, &[]), tool));
+            // Global disable list removed — only chat-level denial filters now.
+            assert!(!has(&filter_tool_names(Some(&review), Some(&denial), true), tool));
         }
         review.tools = Some(vec!["read_file".into()]);
-        assert!(!has(&filter_tool_names(Some(&review), None, true, &[]), "screenshot"));
+        assert!(!has(&filter_tool_names(Some(&review), None, true), "screenshot"));
         review.tools = None;
         review.screenshot = None;
-        let off = filter_tool_names(Some(&review), None, true, &[]);
+        let off = filter_tool_names(Some(&review), None, true);
         assert!(!has(&off, "screenshot"));
         assert!(!has(&off, "query_screenshot"));
-        assert!(has(&filter_tool_names(Some(&node("work", "step")), None, false, &[]), "screenshot"));
+        assert!(has(&filter_tool_names(Some(&node("work", "step")), None, false), "screenshot"));
     }
 
     #[test]
@@ -5117,11 +7259,9 @@ mod review_screenshot_tests {
             assert!(tool.dangerous, "{name} must require approval attention");
         }
         let has = |list: &[String], tool: &str| list.iter().any(|s| s == tool);
-        let enabled = filter_tool_names(Some(&node("work", "step")), None, false, &[]);
+        let enabled = filter_tool_names(Some(&node("work", "step")), None, false);
         assert!(has(&enabled, "write_file") && has(&enabled, "edit_file"));
-        let denied = vec!["write_file".to_string(), "edit_file".to_string()];
-        let filtered = filter_tool_names(Some(&node("work", "step")), None, false, &denied);
-        assert!(!has(&filtered, "write_file") && !has(&filtered, "edit_file"));
+        // Global disable list removed — tools are now filtered by chat or node settings only.
         assert!(tool_call_summary("write_file", &json!({"path": "/home/u/a.txt"})).contains("/home/u/a.txt"));
         assert!(tool_call_summary("edit_file", &json!({"path": "/home/u/a.txt"})).contains("/home/u/a.txt"));
     }
@@ -5240,6 +7380,29 @@ mod review_screenshot_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn run_command_tool_captures_output_and_enforces_limits() {
+        let mut images = ImageContext::default();
+        async fn run(cmd: &str, images: &mut ImageContext) -> String {
+            execute_tool("run_command", &json!({"command": cmd}), None, images, None).await
+        }
+        // Empty command is rejected without spawning a shell.
+        assert_eq!(run("   ", &mut images).await, "No command provided.");
+        // stdout and stderr are both captured, with the exit code appended.
+        let mixed = run("echo out; echo err >&2; exit 3", &mut images).await;
+        assert!(mixed.contains("out"), "{mixed}");
+        assert!(mixed.contains("err"), "{mixed}");
+        assert!(mixed.contains("[exit code 3]"), "{mixed}");
+        // A command with no output at all still reports its exit code.
+        let silent = run("true", &mut images).await;
+        assert!(silent.contains("(no output)"), "{silent}");
+        assert!(silent.contains("[exit code 0]"), "{silent}");
+        // Long output is truncated at 8000 characters.
+        let long = run("printf 'a%.0s' $(seq 1 20000)", &mut images).await;
+        assert!(long.contains("… [output truncated]"), "{long}");
+        assert!(long.chars().count() < 8100, "{} chars", long.chars().count());
+    }
+
     #[test]
     fn metadata_matches_selected_model_and_auto_stays_in_scope() {
         let data = json!({"data": [
@@ -5343,7 +7506,7 @@ mod parallel_tests {
     use crate::canvas::node_is_parallel;
 
     fn edge(id: &str, from: &str, to: &str) -> CanvasEdge {
-        CanvasEdge { id: id.into(), from: from.into(), to: to.into(), label: None, parallel: None }
+        CanvasEdge { id: id.into(), from: from.into(), to: to.into(), label: None, parallel: None, fallback: None }
     }
 
     fn graph(fan_kind: &str) -> Flow {
@@ -5436,7 +7599,7 @@ mod parallel_tests {
             }
             if node.node_type == "output" { return Ok(main); }
             let response = if node.node_type == "plan" { plan_response } else { "" };
-            match dispatch_after(flow, node, response, previous.as_deref(), &mut retries, &mut visited)? {
+            match dispatch_after(flow, node, response, previous.as_deref(), &mut retries, &mut TestRetries::default(), &mut visited)? {
                 NextDispatch::Parallel { starts, join } => {
                     let mut executor = MockExecutor { state: state.clone(), barrier: Some(barrier.clone()), first: true };
                     let results = run_parallel_branches(flow, &cancel, &starts, &join, &context, &node.id, &visited,
@@ -5451,6 +7614,7 @@ mod parallel_tests {
                 NextDispatch::Next(Some(next)) => current = next,
                 NextDispatch::Next(None) => return Err("did not reach Finish".into()),
                 NextDispatch::StopUnverified => return Err("BLOCKED".into()),
+                NextDispatch::Fallback(target) => current = target,
             }
             previous = Some(node.id.clone());
         }
@@ -5542,11 +7706,11 @@ mod parallel_tests {
         let review = &flow.nodes[1];
         let mut retries = ReviewRetries::default();
         let mut visited = HashSet::from(["work".into(), "fan".into()]);
-        let blocked = dispatch_after(&flow, review, "BLOCKED: no evidence", Some("work"), &mut retries, &mut visited).unwrap();
+        let blocked = dispatch_after(&flow, review, "BLOCKED: no evidence", Some("work"), &mut retries, &mut TestRetries::default(), &mut visited).unwrap();
         assert!(matches!(blocked, NextDispatch::StopUnverified));
-        let retry = dispatch_after(&flow, review, "FAIL: defect", Some("work"), &mut retries, &mut visited).unwrap();
+        let retry = dispatch_after(&flow, review, "FAIL: defect", Some("work"), &mut retries, &mut TestRetries::default(), &mut visited).unwrap();
         assert!(matches!(retry, NextDispatch::Next(Some(target)) if target == "work"));
-        let approved = dispatch_after(&flow, review, "PASS: verified", Some("work"), &mut retries, &mut visited).unwrap();
+        let approved = dispatch_after(&flow, review, "PASS: verified", Some("work"), &mut retries, &mut TestRetries::default(), &mut visited).unwrap();
         assert!(matches!(approved, NextDispatch::Parallel { join, .. } if join == "join"));
     }
 
@@ -5566,7 +7730,7 @@ mod parallel_tests {
         flow.edges.iter_mut().find(|e| e.from == "fan" && e.to == "b").unwrap().label = Some("no".into());
         for (answer, expected) in [("yes", "a"), ("no", "b")] {
             let dispatch = dispatch_after(&flow, &flow.nodes[1], answer, Some("start"),
-                &mut ReviewRetries::default(), &mut HashSet::new()).unwrap();
+                &mut ReviewRetries::default(), &mut TestRetries::default(), &mut HashSet::new()).unwrap();
             assert!(matches!(dispatch, NextDispatch::Next(Some(next)) if next == expected));
         }
         // Mock decision response has no label: existing first-edge fallback.
@@ -6069,7 +8233,7 @@ mod parallel_tests {
                 visited.insert("join".into());
                 let node = flow.nodes.iter().find(|n| n.id == "join").unwrap();
                 assert!(matches!(dispatch_after(&flow, node, "FAIL: retry all work", Some("fan"),
-                    &mut ReviewRetries::default(), &mut visited).unwrap(), NextDispatch::Next(Some(ref id)) if id == "fan"));
+                    &mut ReviewRetries::default(), &mut TestRetries::default(), &mut visited).unwrap(), NextDispatch::Next(Some(ref id)) if id == "fan"));
                 assert_eq!(visited, HashSet::from(["start".into()]));
                 visited.insert("fan".into());
             }
@@ -6154,7 +8318,7 @@ mod parallel_tests {
         .unwrap();
         assert_eq!(old.parallel, None);
         // Round-trip with the field set.
-        let marked = CanvasEdge { id: "e1".into(), from: "a".into(), to: "b".into(), label: None, parallel: Some(true) };
+        let marked = CanvasEdge { id: "e1".into(), from: "a".into(), to: "b".into(), label: None, parallel: Some(true), fallback: None };
         let json = serde_json::to_value(&marked).unwrap();
         assert_eq!(json["parallel"], serde_json::json!(true));
         let back: CanvasEdge = serde_json::from_value(json).unwrap();
@@ -6162,5 +8326,491 @@ mod parallel_tests {
         // None is skipped on serialization.
         let json = serde_json::to_value(&old).unwrap();
         assert!(json.get("parallel").is_none());
+    }
+}
+
+#[cfg(test)]
+mod test_node_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn node(id: &str, kind: &str) -> CanvasNode {
+        serde_json::from_value(json!({"id": id, "type": kind, "label": id, "x": 0, "y": 0})).unwrap()
+    }
+
+    fn edge(id: &str, from: &str, to: &str) -> CanvasEdge {
+        CanvasEdge { id: id.into(), from: from.into(), to: to.into(), label: None, parallel: None, fallback: None }
+    }
+
+    fn graph() -> Flow {
+        let mut flow: Flow = serde_json::from_value(json!({
+            "id": "test", "name": "test", "nodes": [], "edges": []
+        })).unwrap();
+        flow.nodes = [("start", "input"), ("dev", "step"), ("test", "test"),
+            ("review", "review"), ("finish", "output")]
+            .into_iter().map(|(id, kind)| node(id, kind)).collect();
+        flow.edges = [("0", "start", "dev"), ("1", "dev", "test"),
+            ("2", "test", "review"), ("3", "review", "finish")]
+            .into_iter().map(|(id, from, to)| edge(id, from, to)).collect();
+        flow
+    }
+
+    #[test]
+    fn test_path_guard_accepts_conventional_test_files_and_dirs() {
+        for path in [
+            "src/foo.test.js", "src/foo.spec.ts", "tests/unit/foo.rs", "test/foo.py",
+            "src/__tests__/widget.test.tsx", "spec/models/user_spec.rb", "pkg/foo_test.go",
+            "tests/conftest.py", "src/test/java/TestFoo.java", "e2e/login.test.js",
+            "integration/api_test.py", "tests/fixtures/data.json",
+        ] {
+            assert!(is_test_path(path), "{path} should be a test path");
+        }
+    }
+
+    #[test]
+    fn test_path_guard_rejects_production_paths() {
+        for path in [
+            "src/main.rs", "src/lib/foo.js", "package.json", "src/contest.js",
+            "src/latest.ts", "src/testimony.py", "README.md", "",
+            "src/BestPractices.java",
+        ] {
+            assert!(!is_test_path(path), "{path} should not be a test path");
+        }
+        // Case-insensitive directory matching.
+        assert!(is_test_path("SRC/Tests/Unit/Foo.cs"));
+    }
+
+    #[test]
+    fn preflight_ignores_fallback_edges_for_cycles_and_fan_out() {
+        let mut flow = graph();
+        // A test -> dev fallback edge closes a cycle (dev -> test -> dev)
+        // and adds a second outgoing edge on the test node. Preflight must
+        // accept it: fallback edges are intentional loop-backs, not graph
+        // structure.
+        flow.edges.push(CanvasEdge {
+            id: "fb".into(), from: "test".into(), to: "dev".into(),
+            label: Some("fallback".into()), parallel: None, fallback: Some(true),
+        });
+        preflight_graph(&flow).unwrap();
+        // A non-fallback edge creating the same cycle is still rejected.
+        let mut cyclic = graph();
+        cyclic.edges.push(edge("loop", "test", "dev"));
+        assert!(preflight_graph(&cyclic).is_err());
+    }
+
+    #[test]
+    fn fallback_edges_must_run_from_test_nodes_to_step_nodes() {
+        let mut flow = graph();
+        // A fallback edge from a test node to a step node is valid.
+        flow.edges.push(CanvasEdge {
+            id: "fb".into(), from: "test".into(), to: "dev".into(),
+            label: Some("fallback".into()), parallel: None, fallback: Some(true),
+        });
+        assert!(crate::canvas::validate_fallback_edges(&flow).is_ok());
+        // The same edge targeting a non-step node is rejected.
+        let mut bad = flow.clone();
+        bad.edges.iter_mut().find(|e| e.id == "fb").unwrap().to = "review".into();
+        assert!(crate::canvas::validate_fallback_edges(&bad).is_err());
+        // A fallback edge from a non-test node is rejected.
+        let mut bad = flow.clone();
+        bad.edges.iter_mut().find(|e| e.id == "fb").unwrap().from = "dev".into();
+        assert!(crate::canvas::validate_fallback_edges(&bad).is_err());
+        // Unmarked edges are never validated.
+        let plain = graph();
+        assert!(crate::canvas::validate_fallback_edges(&plain).is_ok());
+    }
+
+    #[test]
+    fn test_outcome_markers_route_defects_and_continue_otherwise() {
+        assert_eq!(test_outcome("DEFECT: the app crashes on startup"), TestOutcome::Defect);
+        assert_eq!(test_outcome("  **defect** found"), TestOutcome::Defect);
+        assert_eq!(test_outcome("TESTS ADDED: coverage 84%"), TestOutcome::Continue);
+        assert_eq!(test_outcome("SKIPPED: existing tests already cover the changes"), TestOutcome::Continue);
+        // Uncertain output is not a defect: the review node triages.
+        assert_eq!(test_outcome("Probably fine"), TestOutcome::Continue);
+        assert_eq!(test_outcome(""), TestOutcome::Continue);
+    }
+
+    #[test]
+    fn defect_fallback_follows_the_edge_and_fails_without_one_bounded() {
+        let mut flow = graph();
+        let test = flow.nodes.iter().find(|n| n.id == "test").unwrap().clone();
+        // No fallback edge: a defect report fails with a clear error.
+        let mut retries = TestRetries::default();
+        let mut visited = HashSet::from(["start".into(), "dev".into(), "test".into()]);
+        let error = match dispatch_after(&flow, &test, "DEFECT: crash", Some("dev"),
+            &mut ReviewRetries::default(), &mut retries, &mut visited) {
+            Ok(_) => panic!("expected an error"),
+            Err(error) => error,
+        };
+        assert!(error.contains("no fallback edge"), "{error}");
+        // With a fallback edge, the defect routes back to the step node and
+        // the loop is bounded at TEST_RETRY_LIMIT per test node.
+        flow.edges.push(CanvasEdge {
+            id: "fb".into(), from: "test".into(), to: "dev".into(),
+            label: Some("fallback".into()), parallel: None, fallback: Some(true),
+        });
+        let mut retries = TestRetries::default();
+        let mut visited = HashSet::from(["start".into(), "dev".into(), "test".into()]);
+        for cycle in 1..=TEST_RETRY_LIMIT {
+            let dispatch = dispatch_after(&flow, &test, "DEFECT: crash", Some("dev"),
+                &mut ReviewRetries::default(), &mut retries, &mut visited).unwrap();
+            assert!(matches!(dispatch, NextDispatch::Fallback(target) if target == "dev"), "cycle {cycle}");
+            // The loop-back region was cleared, so the re-run path is free.
+            assert!(!visited.contains("dev"), "cycle {cycle}");
+            // The runner re-walks the loop-back path; the test node itself
+            // stays visited until its own next defect dispatch clears it.
+            assert!(visited.insert("dev".into()));
+            assert!(visited.contains("test"));
+        }
+        let error = match dispatch_after(&flow, &test, "DEFECT: crash", Some("dev"),
+            &mut ReviewRetries::default(), &mut retries, &mut visited) {
+            Ok(_) => panic!("expected an error"),
+            Err(error) => error,
+        };
+        assert!(error.contains("exhausted"), "{error}");
+        // Non-defect outcomes never consume the retry budget.
+        visited.insert("dev".into());
+        let dispatch = dispatch_after(&flow, &test, "TESTS ADDED: 84%", Some("dev"),
+            &mut ReviewRetries::default(), &mut retries, &mut visited).unwrap();
+        assert!(matches!(dispatch, NextDispatch::Next(Some(next)) if next == "review"));
+    }
+
+    #[test]
+    fn step_prompts_hint_only_when_a_test_node_is_downstream() {
+        let mut flow = graph();
+        let dev = flow.nodes.iter().find(|n| n.id == "dev").unwrap().clone();
+        assert!(has_test_node_downstream(&flow, &dev));
+        let prompt = with_test_hint(system_prompt(&dev, "main", None, None), true);
+        assert!(prompt.contains(TEST_NODE_DOWNSTREAM_HINT));
+        assert!(!with_test_hint(system_prompt(&dev, "main", None, None), false).contains(TEST_NODE_DOWNSTREAM_HINT));
+        // Removing the test node from the graph removes the hint.
+        flow.nodes.retain(|n| n.node_type != "test");
+        flow.edges.retain(|e| e.from != "test" && e.to != "test");
+        assert!(!has_test_node_downstream(&flow, &dev));
+        // The test node itself never gets the hint (it has its own envelope).
+        let flow = graph();
+        let test = flow.nodes.iter().find(|n| n.id == "test").unwrap().clone();
+        assert!(!has_test_node_downstream(&flow, &test));
+    }
+
+    #[test]
+    fn test_node_prompt_carries_threshold_playwright_and_guard_rules() {
+        let mut test = node("test", "test");
+        let prompt = test_node_prompt(&test, None, None);
+        assert!(prompt.contains(&format!("{DEFAULT_COVERAGE_THRESHOLD}%")), "default threshold");
+        assert!(prompt.contains("Playwright UI tests are disabled"));
+        assert!(prompt.contains("TEST-ONLY PATH GUARD"));
+        assert!(prompt.contains("SKIPPED"));
+        assert!(prompt.contains("DEFECT"));
+        assert!(prompt.contains("nyc"));
+        assert!(prompt.contains("coverage.py"));
+        assert!(prompt.contains("cargo llvm-cov"));
+        test.coverage_threshold = Some(92);
+        test.playwright = Some(true);
+        let prompt = test_node_prompt(&test, None, None);
+        assert!(prompt.contains("92%"));
+        assert!(prompt.contains("Playwright UI tests are ENABLED"));
+        assert!(prompt.contains("npm install -D @playwright/test"));
+        assert!(prompt.contains("npx playwright install chromium"));
+        // The base orientation still applies.
+        assert!(prompt.contains("test coverage node"));
+    }
+
+    #[test]
+    fn test_node_fields_default_and_round_trip() {
+        let bare: CanvasNode = serde_json::from_value(json!({
+            "id": "t", "type": "test", "label": "Test", "x": 0, "y": 0
+        })).unwrap();
+        assert_eq!(bare.coverage_threshold, None);
+        assert_eq!(bare.playwright, None);
+        let mut configured = bare.clone();
+        configured.coverage_threshold = Some(80);
+        configured.playwright = Some(true);
+        let json = serde_json::to_value(&configured).unwrap();
+        assert_eq!(json["coverage_threshold"], json!(80));
+        assert_eq!(json["playwright"], json!(true));
+        // Unset fields are skipped on serialization.
+        let json = serde_json::to_value(&bare).unwrap();
+        assert!(json.get("coverage_threshold").is_none());
+        assert!(json.get("playwright").is_none());
+    }
+}
+
+#[cfg(test)]
+mod app_state_tool_tests {
+    use super::*;
+
+    #[test]
+    fn state_tools_are_registered_as_safe_app_tools() {
+        let registry = tool_registry();
+        for name in ["get_proverb_state", "get_flow_graph", "search_chat_history", "update_node_instruction"] {
+            let tool = registry.iter().find(|t| t.name == name).unwrap_or_else(|| panic!("{name} registered"));
+            assert_eq!(tool.category, "app");
+            assert!(!tool.dangerous);
+            assert!(!tool.conditional);
+        }
+    }
+
+    #[test]
+    fn instruction_tool_is_enabled_by_default() {
+        let enabled = filter_tool_names(None, None, false);
+        assert!(enabled.contains(&"update_node_instruction".to_string()));
+    }
+
+    #[test]
+    fn instruction_tool_summary_describes_the_append() {
+        let args = serde_json::json!({
+            "addition": "Always check the log first.",
+            "node_id": "fix1",
+        });
+        let summary = tool_call_summary("update_node_instruction", &args);
+        assert!(summary.contains("fix1"));
+        assert!(summary.contains("Always check the log first."));
+    }
+
+    #[test]
+    fn append_instruction_text_never_overwrites() {
+        // Existing instruction is preserved verbatim; the addition is joined.
+        let result = append_instruction_text(Some("Original instruction."), "New lesson.");
+        assert_eq!(result, "Original instruction.\n\nNew lesson.");
+        assert!(result.starts_with("Original instruction."));
+        // Empty/None existing: the addition becomes the instruction.
+        assert_eq!(append_instruction_text(None, "First lesson."), "First lesson.");
+        assert_eq!(append_instruction_text(Some("   "), "First lesson."), "First lesson.");
+        // Trailing whitespace on the existing text is trimmed, content kept.
+        assert_eq!(append_instruction_text(Some("Line one.\n\n"), "Added."), "Line one.\n\nAdded.");
+    }
+
+    #[test]
+    fn state_tools_are_enabled_by_default_for_nodes_without_selection() {
+        let enabled = filter_tool_names(None, None, false);
+        assert!(enabled.contains(&"get_proverb_state".to_string()));
+        assert!(enabled.contains(&"get_flow_graph".to_string()));
+        assert!(enabled.contains(&"search_chat_history".to_string()));
+    }
+
+    #[test]
+    fn search_chat_history_requires_a_query() {
+        let out = search_chat_history_summary(None, "", None);
+        assert!(out.contains("requires a non-empty query"));
+        let out2 = search_chat_history_summary(None, "   ", None);
+        assert!(out2.contains("requires a non-empty query"));
+    }
+
+    #[test]
+    fn search_chat_history_handles_unavailable_store_gracefully() {
+        // In unit tests the global session store is not initialized; the tool
+        // must report unavailability instead of panicking.
+        let out = search_chat_history_summary(None, "anything", None);
+        assert!(out.contains("unavailable") || out.contains("results"));
+    }
+
+    #[test]
+    fn search_chat_history_reports_unknown_chat_filter() {
+        // With the store initialized this would name the missing chat; without
+        // it, the unavailable-store message is acceptable — never a panic.
+        let out = search_chat_history_summary(None, "x", Some("no-such-chat-xyz"));
+        assert!(!out.is_empty());
+    }
+
+    #[test]
+    fn make_snippet_centers_on_query_and_truncates() {
+        let long = "a".repeat(500);
+        let content = format!("{long}NEEDLE{long}");
+        let s = make_snippet(&content, "needle", 100);
+        assert!(s.contains("NEEDLE"));
+        assert!(s.starts_with('…') || s.len() <= 101);
+        // Short content is returned as-is (with newlines flattened).
+        assert_eq!(make_snippet("hello world", "world", 300), "hello world");
+        // Newlines are flattened for single-line output.
+        assert_eq!(make_snippet("line1\nline2 needle", "needle", 300), "line1 line2 needle");
+        // Multibyte content before the match must not panic: lowercasing
+        // shifts byte offsets, so the 60-byte back-up can land mid-character.
+        let multibyte = format!("{}NEEDLE", "aéï€".repeat(40));
+        let s = make_snippet(&multibyte, "needle", 100);
+        assert!(s.contains("NEEDLE"));
+    }
+
+    #[test]
+    fn state_tools_are_enabled_by_default() {
+        let enabled = filter_tool_names(None, None, false);
+        assert!(enabled.contains(&"get_proverb_state".to_string()));
+        assert!(enabled.contains(&"get_flow_graph".to_string()));
+    }
+
+    #[tokio::test]
+    async fn app_state_summary_reports_flows_and_running_state() {
+        // Reads the real store; must never panic and must always name the
+        // sections the agent needs to verify app state.
+        let summary = get_proverb_state_summary().await;
+        assert!(summary.contains("Proverb app state"));
+        assert!(summary.contains("Active flow:"));
+        assert!(summary.contains("Running flows:"));
+        // The vision report section is always present so agents can check
+        // which server can actually see before routing screenshot work.
+        assert!(summary.contains("Server vision capabilities"));
+    }
+
+    #[test]
+    fn flow_graph_summary_handles_missing_flow_gracefully() {
+        let summary = get_flow_graph_summary(Some("no-such-flow-xyz"));
+        // Either the store is empty (no flows saved) or the named flow is
+        // absent — both must produce a readable message, never a panic.
+        assert!(summary.contains("No flows saved yet.") || summary.contains("not found") || !summary.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod validate_then_fix_tests {
+    use super::*;
+
+    fn node(kind: &str) -> CanvasNode {
+        serde_json::from_value(serde_json::json!({
+            "id": "n1", "type": kind, "label": kind, "x": 0, "y": 0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn step_prompts_carry_the_validate_then_fix_doctrine() {
+        for agent in ["main", "subagent"] {
+            let prompt = system_prompt(&node("step"), agent, None, None);
+            assert!(prompt.contains("VALIDATE BEFORE FIXING"), "{agent} step prompt");
+            assert!(prompt.contains("get_proverb_state"), "{agent} step prompt names the tools");
+        }
+    }
+
+    #[test]
+    fn review_prompts_carry_the_doctrine() {
+        let prompt = system_prompt(&node("review"), "main", None, None);
+        assert!(prompt.contains("VALIDATE BEFORE FIXING"));
+    }
+
+    #[test]
+    fn routing_and_formatting_nodes_do_not_carry_the_doctrine() {
+        // Decision nodes must answer with exactly one word; finish nodes
+        // format the final answer. Neither should carry fix doctrine.
+        for kind in ["decision", "output", "input"] {
+            let prompt = system_prompt(&node(kind), "main", None, None);
+            assert!(!prompt.contains("VALIDATE BEFORE FIXING"), "{kind} prompt");
+        }
+    }
+
+    #[test]
+    fn step_screenshot_note_is_gated_on_the_node_toggle() {
+        let mut on = node("step");
+        on.screenshot = Some(true);
+        let prompt = system_prompt(&on, "main", None, None);
+        assert!(prompt.contains("SCREENSHOT SELF-VERIFICATION"), "toggle ON adds the note");
+        assert!(prompt.contains("query_screenshot"), "note names the follow-up tool");
+
+        let mut off = node("step");
+        off.screenshot = Some(false);
+        assert!(!system_prompt(&off, "main", None, None).contains("SCREENSHOT SELF-VERIFICATION"));
+        // No toggle at all: no note.
+        assert!(!system_prompt(&node("step"), "main", None, None).contains("SCREENSHOT SELF-VERIFICATION"));
+        // Other node types never carry the step self-verify note.
+        let mut review = node("review");
+        review.screenshot = Some(true);
+        assert!(!system_prompt(&review, "main", None, None).contains("SCREENSHOT SELF-VERIFICATION"));
+    }
+
+    #[test]
+    fn every_node_type_carries_the_instruction_learning_note() {
+        // Any node can learn: a review node that discovers Playwright, a test
+        // node that learns where the suite lives, a plan node that notices a
+        // recurring user preference — each may propose an append.
+        for kind in ["step", "plan", "decision", "input", "review", "test", "output", "diagnose"] {
+            let prompt = system_prompt(&node(kind), "main", None, None);
+            assert!(prompt.contains("update_node_instruction"), "{kind} prompt");
+            assert!(prompt.contains("APPEND-ONLY"), "{kind} prompt states append-only");
+        }
+        for agent in ["main", "subagent"] {
+            let prompt = system_prompt(&node("step"), agent, None, None);
+            assert!(prompt.contains("update_node_instruction"), "{agent} step prompt");
+        }
+    }
+}
+
+#[cfg(test)]
+mod diagnose_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn node(id: &str, kind: &str) -> CanvasNode {
+        serde_json::from_value(json!({
+            "id": id, "type": kind, "label": id, "x": 0, "y": 0
+        }))
+        .unwrap()
+    }
+
+    fn bug_flow() -> Flow {
+        let mut flow: Flow = serde_json::from_value(json!({
+            "id": "test", "name": "test", "nodes": [], "edges": []
+        })).unwrap();
+        flow.nodes = [("start", "input"), ("plan", "plan"), ("diag", "diagnose"),
+            ("dev", "step"), ("review", "review"), ("finish", "output")]
+            .into_iter().map(|(id, kind)| node(id, kind)).collect();
+        flow.edges = [("0", "start", "plan"), ("1", "plan", "diag"),
+            ("2", "diag", "dev"), ("3", "dev", "review"), ("4", "review", "finish")]
+            .into_iter().map(|(id, from, to)| CanvasEdge {
+                id: id.into(), from: from.into(), to: to.into(),
+                label: None, parallel: None, fallback: None,
+            }).collect();
+        flow
+    }
+
+    #[test]
+    fn diagnose_outcome_parses_markers() {
+        assert_eq!(diagnose_outcome("REPRODUCED\n## Reported..."), DiagnoseOutcome::Reproduced);
+        assert_eq!(diagnose_outcome("**NOT_REPRODUCED**: could not observe"), DiagnoseOutcome::NotReproduced);
+        assert_eq!(diagnose_outcome("I could not reproduce it"), DiagnoseOutcome::Unverified);
+        assert_eq!(diagnose_outcome(""), DiagnoseOutcome::Unverified);
+    }
+
+    #[test]
+    fn unverified_diagnosis_stops_the_flow() {
+        let flow = bug_flow();
+        let diag = flow.nodes.iter().find(|n| n.id == "diag").unwrap();
+        let dispatch = dispatch_after(&flow, diag, "I think it might be broken", Some("plan"),
+            &mut ReviewRetries::default(), &mut TestRetries::default(), &mut HashSet::new()).unwrap();
+        assert!(matches!(dispatch, NextDispatch::StopUnverified));
+    }
+
+    #[test]
+    fn confirmed_diagnosis_continues_to_the_fix() {
+        let flow = bug_flow();
+        let diag = flow.nodes.iter().find(|n| n.id == "diag").unwrap();
+        let dispatch = dispatch_after(&flow, diag, "REPRODUCED\n## Reported\n...", Some("plan"),
+            &mut ReviewRetries::default(), &mut TestRetries::default(), &mut HashSet::new()).unwrap();
+        assert!(matches!(dispatch, NextDispatch::Next(Some(target)) if target == "dev"));
+    }
+
+    #[test]
+    fn diagnose_prompt_requires_document_sections_and_confirmation() {
+        let prompt = diagnose_system_prompt(&node("diag", "diagnose"), None, None);
+        assert!(prompt.contains("## Reported"));
+        assert!(prompt.contains("## Root cause"));
+        assert!(prompt.contains("request_user_confirmation"));
+        assert!(prompt.contains("REPRODUCED"));
+        assert!(prompt.contains("not to fix it"));
+    }
+
+    #[test]
+    fn confirmed_bug_document_context_declares_precedence() {
+        let section = confirmed_bug_document_context("## Reported\nx crashes");
+        assert!(section.contains("AUTHORITATIVE source of truth"));
+        assert!(section.contains("conflict is resolved in this document's favor"));
+    }
+
+    #[test]
+    fn confirmation_tool_is_registered_and_enabled_by_default() {
+        let registry = tool_registry();
+        let tool = registry.iter().find(|t| t.name == "request_user_confirmation").expect("registered");
+        assert!(!tool.dangerous);
+        assert!(!tool.conditional);
+        let enabled = filter_tool_names(None, None, false);
+        assert!(enabled.contains(&"request_user_confirmation".to_string()));
     }
 }

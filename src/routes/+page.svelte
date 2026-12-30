@@ -36,6 +36,9 @@
     // User opt-in for plain-text API key storage when the OS keyring is
     // unavailable (see server/mod.rs store_api_key).
     let allowPlaintextKeys = $state(false);
+    // Dev mode: leave servers Proverb started running when the app exits,
+    // so an external dev session can take over without restarting them.
+    let devMode = $state(false);
     app.toggleTerminal = () => { app.terminalOpen = !app.terminalOpen; };
 
     // ---- Color schemes ----------------------------------------------------
@@ -200,6 +203,33 @@
         } catch (e) { console.error('Failed to save key storage setting:', e); }
     }
 
+    async function toggleLoopPrevention(checked) {
+        loopPrevention = checked;
+        try {
+            const current = await api.getAgentCanvasSettings();
+            await api.saveAgentCanvasSettings({
+                max_tool_calls_per_node: current.max_tool_calls_per_node,
+                context_compact_threshold: current.context_compact_threshold,
+                disabled_tools: current.disabled_tools || [],
+                loop_prevention: checked,
+            });
+        } catch (e) { console.error('Failed to save loop prevention setting:', e); }
+    }
+
+    /** @param {boolean} checked */
+    async function toggleDevMode(checked) {
+        devMode = checked;
+        try {
+            const current = await api.getAgentCanvasSettings();
+            await api.saveAgentCanvasSettings({
+                max_tool_calls_per_node: current.max_tool_calls_per_node,
+                context_compact_threshold: current.context_compact_threshold,
+                disabled_tools: current.disabled_tools || [],
+                dev_mode: checked,
+            });
+        } catch (e) { console.error('Failed to save dev mode setting:', e); }
+    }
+
     async function selectColorScheme(name) {
         colorScheme = name;
         applyColorScheme(name);
@@ -240,42 +270,19 @@
     // Chat settings (max tool calls per node lives in the chat's ⛏ chip now)
     let contextCompact = $state(85);
     let contextCompactDraft = $state('85');
-    let toolDefs = $state([]); // [{ name, description, category, dangerous }]
-    let disabledTools = $state(new Set()); // tool names globally disabled
+    let loopPrevention = $state(false); // interrupt nodes that repeat the same tool call
 
     async function loadAgentCanvasSettings() {
         try {
             const s = await api.getAgentCanvasSettings();
             contextCompact = s.context_compact_threshold;
             contextCompactDraft = String(s.context_compact_threshold);
-            disabledTools = new Set(s.disabled_tools || []);
             colorScheme = s.color_scheme || 'tokyo-night';
             allowPlaintextKeys = !!s.allow_plaintext_keys;
+            loopPrevention = !!s.loop_prevention;
+            devMode = !!s.dev_mode;
             applyColorScheme(colorScheme);
         } catch (e) { console.error('Failed to load canvas settings:', e); }
-    }
-
-    async function loadToolDefs() {
-        try {
-            toolDefs = await api.listToolDefinitions();
-        } catch (e) { console.error('Failed to load tool definitions:', e); }
-    }
-
-    const TOOL_CATEGORIES = ['web', 'terminal', 'filesystem', 'desktop'];
-
-    async function toggleToolAllowed(name) {
-        const next = new Set(disabledTools);
-        if (next.has(name)) next.delete(name);
-        else next.add(name);
-        disabledTools = next;
-        try {
-            const current = await api.getAgentCanvasSettings();
-            await api.saveAgentCanvasSettings({
-                max_tool_calls_per_node: current.max_tool_calls_per_node,
-                context_compact_threshold: current.context_compact_threshold,
-                disabled_tools: [...next],
-            });
-        } catch (e) { console.error('Failed to save tool settings:', e); }
     }
 
     function showTip(e, tip) {
@@ -377,9 +384,11 @@
 
 <div class="app">
     <StatusBar
-        onSettingsClick={() => { settingsOpen = true; loadInputDevices(); loadDefaultServer(); loadAgentCanvasSettings(); loadToolDefs(); }}
+        onSettingsClick={() => { settingsOpen = true; loadInputDevices(); loadDefaultServer(); loadAgentCanvasSettings(); }}
         colorScheme={colorScheme}
         colorSchemes={Object.entries(COLOR_SCHEMES)}
+        devMode={import.meta.env.DEV ? devMode : undefined}
+        onDevModeToggle={import.meta.env.DEV ? toggleDevMode : null}
     />
 
     <div class="main-layout">
@@ -525,15 +534,50 @@
                     onmouseenter={(e) => showTip(e, { title: 'API Key Storage', hint: 'Custom server API keys are stored in the OS keyring (GNOME Keyring / KWallet). If no keyring is available, you can opt in to storing them as plain text in the config file instead.' })}
                     onmouseleave={() => settingsTip = null}
                 >API Key Storage</div>
-                <label class="settings-row" style="cursor: pointer;">
+                <label class="settings-checkbox-row">
                     <input
                         type="checkbox"
+                        class="settings-checkbox"
                         checked={allowPlaintextKeys}
                         onchange={(e) => togglePlaintextKeys(e.currentTarget.checked)}
                     />
-                    <span style="font-size: 12px; color: var(--text);">Allow plain-text API keys when the keyring is unavailable</span>
+                    <span class="settings-checkbox-label">Allow plain-text API keys when the keyring is unavailable</span>
                 </label>
             </div>
+            <div class="settings-section">
+                <div role="note"
+                    class="settings-label tip-target"
+                    onmouseenter={(e) => showTip(e, { title: 'Loop Prevention', hint: 'Watches every tool call each node makes. When the same call repeats a third time, the node is interrupted and restarted with context telling it where it was looping — so it continues without repeating the cycle. Off by default.' })}
+                    onmouseleave={() => settingsTip = null}
+                >Loop Prevention</div>
+                <label class="settings-checkbox-row">
+                    <input
+                        type="checkbox"
+                        class="settings-checkbox"
+                        checked={loopPrevention}
+                        onchange={(e) => toggleLoopPrevention(e.currentTarget.checked)}
+                    />
+                    <span class="settings-checkbox-label">Interrupt agents that repeat the same tool call in a loop</span>
+                </label>
+            </div>
+            {#if import.meta.env.DEV}
+            <div class="settings-section">
+                <div role="note"
+                    class="settings-label tip-target"
+                    onmouseenter={(e) => showTip(e, { title: 'Dev Mode', hint: 'When Proverb exits, servers it started (Basalt, Ollama, Whisper) keep running instead of being shut down — so you can switch to an external dev session (e.g. npm run tauri dev) without restarting them. Off by default. Dev-only feature, never present in production builds.' })}
+                    onmouseleave={() => settingsTip = null}
+                >Dev Mode</div>
+                <label class="settings-checkbox-row">
+                    <input
+                        type="checkbox"
+                        class="settings-checkbox"
+                        checked={devMode}
+                        onchange={(e) => toggleDevMode(e.currentTarget.checked)}
+                    />
+                    <span class="settings-checkbox-label">Leave servers running when Proverb exits (for dev handoff)</span>
+                </label>
+            </div>
+            {/if}
             <div class="settings-section">
                 <div class="settings-label">Chat</div>
                 <div class="settings-row">
@@ -554,28 +598,6 @@
                         onkeydown={(e) => { if (e.key === 'Enter') saveContextCompact(); }}
                     />
                 </div>
-            </div>
-            <div class="settings-section">
-                <div class="settings-label">Allowed Tools</div>
-                {#each TOOL_CATEGORIES as category}
-                    {const tools = $derived(toolDefs.filter(t => t.category === category))}
-                    {#if tools.length}
-                        <div class="settings-tool-category">{category}</div>
-                        {#each tools as tool (tool.name)}
-                            <label class="settings-tool-row">
-                                <input
-                                    type="checkbox"
-                                    checked={!disabledTools.has(tool.name)}
-                                    onchange={() => toggleToolAllowed(tool.name)}
-                                />
-                                <span class="settings-tool-name">{tool.name}</span>
-                                <span class="settings-tool-hint">
-                                    Allowed{#if tool.dangerous} · ⚠ requires approval{/if}
-                                </span>
-                            </label>
-                        {/each}
-                    {/if}
-                {/each}
             </div>
             {#if settingsTip}
             <div class="settings-tip-bubble" style="left: {tipAnchor.left}px; top: {tipAnchor.top}px;">
@@ -901,6 +923,34 @@
         align-items: center;
         justify-content: space-between;
     }
+    .settings-checkbox-row {
+        display: flex;
+        gap: 10px;
+        align-items: flex-start;
+        cursor: pointer;
+        padding: 8px 10px;
+        background: var(--bg-tertiary);
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        transition: border-color 0.15s, background 0.15s;
+    }
+    .settings-checkbox-row:hover {
+        border-color: var(--accent);
+        background: var(--bg-secondary);
+    }
+    .settings-checkbox {
+        margin-top: 2px;
+        width: 16px;
+        height: 16px;
+        cursor: pointer;
+        accent-color: var(--accent);
+    }
+    .settings-checkbox-label {
+        font-size: 12px;
+        color: var(--text);
+        line-height: 1.4;
+        flex: 1;
+    }
     .settings-input {
         width: 64px;
         background: var(--bg);
@@ -911,34 +961,6 @@
         font-family: inherit;
         padding: 4px 6px;
         outline: none;
-    }
-    .settings-tool-category {
-        font-size: 10px;
-        font-weight: 600;
-        color: var(--text-muted);
-        text-transform: uppercase;
-        letter-spacing: 0.5px;
-        margin-top: 4px;
-    }
-    .settings-tool-row {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        font-size: 12px;
-        color: var(--text);
-        cursor: pointer;
-        padding: 2px 0;
-    }
-    .settings-tool-row input {
-        accent-color: var(--accent);
-    }
-    .settings-tool-name {
-        font-family: monospace;
-    }
-    .settings-tool-hint {
-        margin-left: auto;
-        font-size: 10px;
-        color: var(--text-muted);
     }
     .scheme-swatches {
         display: flex;

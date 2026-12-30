@@ -6,6 +6,23 @@ use std::time::Duration;
 use tauri::Emitter;
 
 const WHISPER_URL: &str = "http://127.0.0.1:8178/inference";
+
+/// Get the configured STT endpoint URL, or fall back to local Whisper.
+fn get_stt_url() -> String {
+    crate::server::load_stt_endpoint()
+        .map(|cfg| format!("{}/audio/transcriptions", cfg.url.trim_end_matches('/')))
+        .unwrap_or_else(|| WHISPER_URL.to_string())
+}
+
+/// Get the configured STT API key, if any.
+fn get_stt_api_key() -> Option<String> {
+    crate::server::load_stt_endpoint().and_then(|cfg| cfg.api_key)
+}
+
+/// Get the configured STT model name, if any.
+fn get_stt_model() -> Option<String> {
+    crate::server::load_stt_endpoint().map(|cfg| cfg.model)
+}
 const SAMPLE_RATE: u32 = 16000;
 /// RMS threshold (normalized) above which a 20ms frame counts as speech.
 /// Set high enough to reject background noise (TV, room hum) while still
@@ -175,6 +192,10 @@ fn frame_rms(frame: &[u8]) -> f32 {
 
 fn transcribe(client: &reqwest::blocking::Client, app: &tauri::AppHandle, pcm: &[u8]) {
     let wav = pcm_to_wav(pcm);
+    let url = get_stt_url();
+    let api_key = get_stt_api_key();
+    let model = get_stt_model();
+
     let Ok(part) = reqwest::blocking::multipart::Part::bytes(wav)
         .file_name("chunk.wav")
         .mime_str("audio/wav")
@@ -182,14 +203,25 @@ fn transcribe(client: &reqwest::blocking::Client, app: &tauri::AppHandle, pcm: &
         let _ = app.emit("speech://error", "Failed to build audio payload");
         return;
     };
-    let resp = client
-        .post(WHISPER_URL)
-        .multipart(
-            reqwest::blocking::multipart::Form::new()
-                .part("file", part)
-                .text("temperature", "0"),
-        )
-        .send();
+
+    let mut form = reqwest::blocking::multipart::Form::new()
+        .part("file", part)
+        .text("temperature", "0");
+
+    // Add model field if using a custom endpoint (OpenAI-compatible API requires it).
+    // Clone to owned String so it outlives the borrow.
+    if let Some(m) = model {
+        form = form.text("model", m.clone());
+    }
+
+    let mut request = client.post(&url).multipart(form);
+
+    // Add Authorization header if API key is configured.
+    if let Some(ref key) = api_key {
+        request = request.header("Authorization", format!("Bearer {}", key));
+    }
+
+    let resp = request.send();
     match resp {
         Ok(r) if r.status().is_success() => {
             match r.json::<serde_json::Value>() {
@@ -203,15 +235,15 @@ fn transcribe(client: &reqwest::blocking::Client, app: &tauri::AppHandle, pcm: &
                     }
                 }
                 Err(e) => {
-                    let _ = app.emit("speech://error", format!("Bad response from Whisper: {}", e));
+                    let _ = app.emit("speech://error", format!("Bad response from STT endpoint: {}", e));
                 }
             }
         }
         Ok(r) => {
-            let _ = app.emit("speech://error", format!("Whisper returned HTTP {}", r.status()));
+            let _ = app.emit("speech://error", format!("STT endpoint returned HTTP {}", r.status()));
         }
         Err(e) => {
-            let _ = app.emit("speech://error", format!("Whisper request failed: {}", e));
+            let _ = app.emit("speech://error", format!("STT request failed: {}", e));
         }
     }
 }

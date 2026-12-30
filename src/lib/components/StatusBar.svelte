@@ -1,7 +1,7 @@
 <script>
     import { state as app } from '$lib/stores/app.svelte.js';
 
-    let { onSettingsClick, colorScheme = 'tokyo-night', colorSchemes = [] } = $props();
+    let { onSettingsClick, colorScheme = 'tokyo-night', colorSchemes = [], devMode = false, onDevModeToggle = null } = $props();
 </script>
 
 <div class="status-bar">
@@ -10,6 +10,17 @@
         <span class={["status-dot", { "busy": app.processing }]} title={app.processing ? 'Processing' : 'Idle'}></span>
     </div>
     <div style="flex: 1;"></div>
+    {#if onDevModeToggle}
+    <label class="dev-mode-toggle" title="Dev mode: servers Proverb started keep running when the app exits, so an external dev session can take over">
+        <span class={["dev-mode-label", { on: devMode }]}>Dev</span>
+        <input
+            type="checkbox"
+            class="dev-mode-switch"
+            checked={devMode}
+            onchange={(e) => onDevModeToggle(e.currentTarget.checked)}
+        />
+    </label>
+    {/if}
     <span class="theme-name" title="Color scheme">{colorSchemes.find(([k]) => k === colorScheme)?.[1].label ?? colorScheme}</span>
     <button class="settings-btn" onclick={onSettingsClick} title="Settings">⚙</button>
 </div>
@@ -48,6 +59,49 @@
     }
     .theme-name {
         color: var(--text-muted);
+    }
+    .dev-mode-toggle {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        cursor: pointer;
+        user-select: none;
+    }
+    .dev-mode-label {
+        color: var(--text-muted);
+        font-size: 12px;
+    }
+    .dev-mode-label.on {
+        color: var(--warning);
+    }
+    .dev-mode-switch {
+        appearance: none;
+        width: 28px;
+        height: 15px;
+        border-radius: 8px;
+        background: var(--border);
+        position: relative;
+        cursor: pointer;
+        transition: background 0.15s;
+        margin: 0;
+    }
+    .dev-mode-switch::after {
+        content: '';
+        position: absolute;
+        top: 2px;
+        left: 2px;
+        width: 11px;
+        height: 11px;
+        border-radius: 50%;
+        background: var(--text-muted);
+        transition: transform 0.15s, background 0.15s;
+    }
+    .dev-mode-switch:checked {
+        background: var(--warning);
+    }
+    .dev-mode-switch:checked::after {
+        transform: translateX(13px);
+        background: var(--bg-secondary);
     }
     .settings-btn {
         background: transparent;

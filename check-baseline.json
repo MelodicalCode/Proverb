@@ -489,7 +489,7 @@
   "[\"ERROR\",\"src/lib/flowSimulation.test.js\",\"Variable 'frames' implicitly has type 'any[]' in some locations where its type cannot be determined.\"]": 1,
   "[\"ERROR\",\"src/routes/+page.svelte\",\"'tipAnchor' is possibly 'null'.\"]": 2,
   "[\"ERROR\",\"src/routes/+page.svelte\",\"Element implicitly has an 'any' type because expression of type 'any' can't be used to index type '{ 'tokyo-night': { label: string; vars: { '--bg': string; '--bg-secondary': string; '--bg-tertiary': string; '--text': string; '--text-muted': string; '--border': string; '--accent': string; '--success': string; '--warning': string; '--error': string; '--grid': string; }; }; ... 10 more ...; 'high-contrast-light': {...'.\"]": 1,
-  "[\"ERROR\",\"src/routes/+page.svelte\",\"Parameter 'checked' implicitly has an 'any' type.\"]": 1,
+  "[\"ERROR\",\"src/routes/+page.svelte\",\"Parameter 'checked' implicitly has an 'any' type.\"]": 2,
   "[\"ERROR\",\"src/routes/+page.svelte\",\"Parameter 'e' implicitly has an 'any' type.\"]": 1,
   "[\"ERROR\",\"src/routes/+page.svelte\",\"Parameter 'id' implicitly has an 'any' type.\"]": 1,
   "[\"ERROR\",\"src/routes/+page.svelte\",\"Parameter 'name' implicitly has an 'any' type.\"]": 4,

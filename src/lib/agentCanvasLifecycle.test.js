@@ -37,6 +37,9 @@ async function canvasHarness() {
         window: { addEventListener() {}, removeEventListener() {} },
         setTimeout, clearTimeout, console: { error() {} },
         cancelAnimationFrame() {},
+        // The component subscribes to backend events at mount; stub the
+        // listener so the harness does not need a real Tauri event bridge.
+        listen: async () => () => {},
     });
     const canvas = vm.runInContext(`${script}\n({
         loadFlowIntoCanvas, selectFlow, requestClose, confirmSaveBubble, saveAsAndClose, startSimulation,

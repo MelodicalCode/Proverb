@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 
 /// A node on the agent flow canvas. `node_type` is one of
-/// "input" | "step" | "decision" | "output" (kept as a string so new
-/// shape types can be added without breaking old saved files).
+/// "input" | "plan" | "diagnose" | "step" | "decision" | "review" | "test" |
+/// "output" (kept as a string so new shape types can be added without
+/// breaking old saved files).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CanvasNode {
     pub id: String,
@@ -21,10 +22,19 @@ pub struct CanvasNode {
     /// (true, the default) or continue to the next node (false).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_on_fail: Option<bool>,
-    /// Review nodes only: when true, the review gets the screenshot tool so
-    /// it can visually verify the work product before issuing its verdict.
+    /// Review and step nodes: when true, the node gets the screenshot tool
+    /// so it can visually verify the work product — a review before issuing
+    /// its verdict, a step as self-verification before reporting done.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot: Option<bool>,
+    /// Test nodes only: delta-coverage threshold (percent) the node tops the
+    /// suite up to. None = the default (80).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_threshold: Option<u32>,
+    /// Test nodes only: when true, the node also writes Playwright UI
+    /// regression tests (Chromium). None = off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playwright: Option<bool>,
     /// Subagent nodes only: server name this subagent runs on (None = chat default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server: Option<String>,
@@ -51,12 +61,47 @@ pub struct CanvasEdge {
     /// field deserialize as None (sequential behavior).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parallel: Option<bool>,
+    /// Fallback marker: true when this edge is the test node's defect
+    /// fallback (label "fallback"). Only edges from a test node to a step
+    /// node may carry it; the runner follows it when the test node reports
+    /// a defect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<bool>,
+}
+
+/// Whether an edge is marked as a test-node fallback edge.
+pub fn edge_is_fallback(edge: &CanvasEdge) -> bool {
+    edge.fallback == Some(true)
+}
+
+/// Validate every fallback edge in a flow: the source must be a test node
+/// and the target a step node. Returns the first violation, if any.
+pub fn validate_fallback_edges(flow: &Flow) -> Result<(), String> {
+    for edge in flow.edges.iter().filter(|e| edge_is_fallback(e)) {
+        let from = flow.nodes.iter().find(|n| n.id == edge.from);
+        let to = flow.nodes.iter().find(|n| n.id == edge.to);
+        match (from, to) {
+            (Some(from), Some(to))
+                if from.node_type == "test" && to.node_type == "step" => {}
+            _ => {
+                return Err(format!(
+                    "Flow '{}': fallback edge {} must run from a Test node to a Step node.",
+                    flow.name, edge.id
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether a node fans out in parallel: true when it has 2 or more
 /// outgoing edges (all of them are then treated as parallel branches).
+/// Fallback (loop-back) edges do not count as fan-out branches.
+#[allow(dead_code)] // exercised by flow_runner tests; the runner inlines the check
 pub fn node_is_parallel(edges: &[CanvasEdge], from: &str) -> bool {
-    edges.iter().filter(|e| e.from == from).count() >= 2
+    edges.iter()
+        .filter(|e| e.from == from && !edge_is_fallback(e))
+        .count() >= 2
 }
 
 /// The full persisted canvas document.
@@ -154,7 +199,7 @@ static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Run `f` while holding the store lock. Poisoned locks are recovered: a
 /// panic inside one command must not wedge every later store access.
-fn with_store<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+pub(crate) fn with_store<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     f()
 }
@@ -197,7 +242,7 @@ pub(crate) fn load_store() -> Result<FlowsStore, String> {
     Ok(store)
 }
 
-fn save_store(store: &FlowsStore) -> Result<(), String> {
+pub(crate) fn save_store(store: &FlowsStore) -> Result<(), String> {
     let path = flows_path().ok_or("No data dir")?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -441,8 +486,8 @@ mod review_screenshot_migration_tests {
         for case in 0..4 {
             let mut flow = legacy_flow();
             match case {
-                0 => flow.edges.push(CanvasEdge { id: "branch".into(), from: "capture".into(), to: "work".into(), label: None, parallel: None }),
-                1 => flow.edges.push(CanvasEdge { id: "merge".into(), from: "work".into(), to: "review".into(), label: None, parallel: None }),
+                0 => flow.edges.push(CanvasEdge { id: "branch".into(), from: "capture".into(), to: "work".into(), label: None, parallel: None, fallback: None }),
+                1 => flow.edges.push(CanvasEdge { id: "merge".into(), from: "work".into(), to: "review".into(), label: None, parallel: None, fallback: None }),
                 2 => flow.nodes[2].server = Some("Basalt".into()),
                 _ => flow.nodes[2].screenshot = Some(false),
             }

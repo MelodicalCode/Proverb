@@ -55,6 +55,7 @@
     const ZOOM_MIN = 0.25;
     const ZOOM_MAX = 3.0;
 
+    /** @type {HTMLElement | null} */
     let surfaceEl = $state(null);
     /** @type {ReturnType<typeof setTimeout> | null} */
     let saveTimer = null;
@@ -80,6 +81,10 @@
     // ---- named flows ----
     let flows = $state([]); // [{ id, name }]
     let flowPickerOpen = $state(false);
+    // The "New Flow" section inside the flow dropdown is collapsible and
+    // closed by default: templates and Clear canvas stay hidden until opened.
+    let flowTemplatesOpen = $state(false);
+    /** @type {string | null} */
     let activeFlowId = $state(null);
     let activeFlowName = $state('');
     let saveBubbleOpen = $state(false);
@@ -276,6 +281,28 @@
         });
     }
 
+    // Reload the CURRENT flow's content from the store without resetting the
+    // view (no re-center, no selection clear). Used when the backend mutates
+    // a node mid-run — e.g. update_node_instruction appends to a node's
+    // instruction set — so the canvas and the instruction editor show the
+    // persisted text instead of a stale in-memory copy. Skipped while the
+    // user is editing an instruction (a live draft must not be clobbered) or
+    // when the canvas holds an unsaved draft flow.
+    async function reloadFlowContent() {
+        if (!activeFlowId || activeFlowId === NEW_FLOW_ID) return;
+        if (loadedFlowId !== activeFlowId) return;
+        if (editingInstructionId) return; // live draft wins; user commits first
+        const generation = loadScope.begin();
+        try {
+            const data = await api.loadFlow(activeFlowId);
+            if (!loadScope.current(generation) || loadedFlowId !== activeFlowId) return;
+            nodes = data.nodes || [];
+            edges = withParallel(data.edges || []);
+        } catch (e) {
+            console.error('Failed to reload flow content:', e);
+        }
+    }
+
     async function refreshFlows() {
         try {
             flows = await api.listFlows();
@@ -325,6 +352,24 @@
     }
 
     load();
+
+    // The backend can mutate a node's instruction set mid-run
+    // (update_node_instruction appends to the persisted flow). Listen for
+    // those appends and reload the current flow's content so the canvas and
+    // the instruction editor show the new text instead of a stale copy.
+    // Only reload when the canvas holds the flow that was mutated.
+    /** @type {(() => void) | null} */
+    let unlistenInstructionAppended = null;
+    listen('flow://instruction-appended', (event) => {
+        const p = event.payload || {};
+        const flowId = p.flow_id;
+        if (!flowId || flowId !== activeFlowId) return;
+        void reloadFlowContent();
+    }).then((fn) => { unlistenInstructionAppended = fn; });
+
+    onDestroy(() => {
+        unlistenInstructionAppended?.();
+    });
 
     async function loadServers() {
         try {
@@ -388,8 +433,131 @@
         await loadFlowIntoCanvas(id, generation);
     }
 
+    // Flow templates: pre-built graphs for common missions. Each template is
+    // a vertical column layout mirroring the operator's saved flows:
+    // - Bug Fix: Start → Plan → Diagnose → Fix → Review → Test → Finish
+    //   (test-reported defects fall back to Fix for rework).
+    // - Development: Start → Design → (parallel: Implement ∥ nothing) →
+    //   Review → Test → Finish (test defects fall back to Implement).
+    // - Research: Start → Plan → Research → Condense → Finish.
+    /** @type {Record<string, { name: string, title: string, build: () => { nodes: object[], edges: object[] } }>} */
+    const FLOW_TEMPLATES = {
+        'bug-fix': {
+            name: 'Bug Fix',
+            title: 'Create a Bug Fix flow: Start → Plan → Diagnose → Fix → Review → Test → Finish',
+            build: () => {
+                const ids = { start: uid('n'), plan: uid('n'), diag: uid('n'), step: uid('n'), review: uid('n'), test: uid('n'), finish: uid('n') };
+                const nodes = [
+                    { id: ids.start, type: 'input', label: 'Start', x: 420, y: 60 },
+                    { id: ids.plan, type: 'plan', label: 'Plan', x: 440, y: 170, agent: 'main' },
+                    { id: ids.diag, type: 'diagnose', label: 'Diagnose', x: 440, y: 295, agent: 'main' },
+                    { id: ids.step, type: 'step', label: 'Fix', x: 420, y: 420, agent: 'main' },
+                    { id: ids.review, type: 'review', label: 'Review', x: 380, y: 527, agent: 'main' },
+                    { id: ids.test, type: 'test', label: 'Test', x: 567, y: 527, agent: 'main' },
+                    { id: ids.finish, type: 'output', label: 'Finish', x: 607, y: 691 },
+                ];
+                const edges = [
+                    { id: uid('e'), from: ids.start, to: ids.plan },
+                    { id: uid('e'), from: ids.plan, to: ids.diag },
+                    { id: uid('e'), from: ids.diag, to: ids.step },
+                    { id: uid('e'), from: ids.step, to: ids.review },
+                    { id: uid('e'), from: ids.review, to: ids.test },
+                    { id: uid('e'), from: ids.test, to: ids.finish },
+                    // Fallback: a test-reported defect routes back to Fix.
+                    { id: uid('e'), from: ids.test, to: ids.step, fallback: true },
+                ];
+                return { nodes, edges };
+            },
+        },
+        'development': {
+            name: 'Development',
+            title: 'Create a Development flow: Start → Design → Implement → Review → Test → Finish',
+            build: () => {
+                const ids = { start: uid('n'), plan: uid('n'), impl: uid('n'), review: uid('n'), test: uid('n'), finish: uid('n') };
+                const nodes = [
+                    { id: ids.start, type: 'input', label: 'Start', x: 380, y: 175 },
+                    { id: ids.plan, type: 'plan', label: 'Design', x: 400, y: 285, agent: 'main' },
+                    { id: ids.impl, type: 'step', label: 'Implement', x: 380, y: 410, agent: 'main' },
+                    { id: ids.review, type: 'review', label: 'Review', x: 340, y: 515, agent: 'main', loop_on_fail: true },
+                    { id: ids.test, type: 'test', label: 'Test', x: 520, y: 515, agent: 'main' },
+                    { id: ids.finish, type: 'output', label: 'Finish', x: 560, y: 680 },
+                ];
+                const edges = [
+                    { id: uid('e'), from: ids.start, to: ids.plan },
+                    { id: uid('e'), from: ids.plan, to: ids.impl, label: 'parallel' },
+                    { id: uid('e'), from: ids.impl, to: ids.review },
+                    { id: uid('e'), from: ids.review, to: ids.test },
+                    { id: uid('e'), from: ids.test, to: ids.finish },
+                    // Fallback: a test-reported defect routes back to Implement.
+                    { id: uid('e'), from: ids.test, to: ids.impl, fallback: true },
+                ];
+                return { nodes, edges };
+            },
+        },
+        'research': {
+            name: 'Research',
+            title: 'Create a Research flow: Start → Plan → Research → Condense → Finish',
+            build: () => {
+                const ids = { start: uid('n'), plan: uid('n'), research: uid('n'), condense: uid('n'), finish: uid('n') };
+                const nodes = [
+                    { id: ids.start, type: 'input', label: 'Start', x: 270, y: 110 },
+                    { id: ids.plan, type: 'plan', label: 'Plan', x: 290, y: 210, agent: 'main' },
+                    { id: ids.research, type: 'step', label: 'Research', x: 270, y: 325, agent: 'main' },
+                    { id: ids.condense, type: 'step', label: 'Condense', x: 270, y: 430, agent: 'main' },
+                    { id: ids.finish, type: 'output', label: 'Finish', x: 270, y: 530 },
+                ];
+                const edges = [
+                    { id: uid('e'), from: ids.start, to: ids.plan },
+                    { id: uid('e'), from: ids.plan, to: ids.research },
+                    { id: uid('e'), from: ids.research, to: ids.condense },
+                    { id: uid('e'), from: ids.condense, to: ids.finish },
+                ];
+                return { nodes, edges };
+            },
+        },
+    };
+
+    // Template flows load onto the canvas as an unsaved draft (like "New
+    // Flow"): the operator can view, edit, and rearrange the template before
+    // deciding. Nothing joins the flow list until they explicitly Save As.
+    /** @type {string | null} */
+    let pendingTemplate = $state(null);
+
+    /** @param {string} template */
+    async function createTemplateFlow(template) {
+        flowPickerOpen = false;
+        const spec = FLOW_TEMPLATES[template];
+        if (!spec) return;
+        try {
+            await flushSave();
+        } catch (e) {
+            showFlowMessage('Failed to save flow — template cancelled', false);
+            return;
+        }
+        const { nodes: templateNodes, edges: templateEdges } = spec.build();
+        endSimulation();
+        loadScope.begin();
+        canvasEpoch++; // invalidate any queued saves from the old flow
+        pendingTemplate = template;
+        activeFlowId = NEW_FLOW_ID;
+        activeFlowName = `${spec.name} (template)`;
+        loadedFlowId = null;
+        nodes = templateNodes;
+        edges = templateEdges;
+        selectedNodeId = null;
+        selectedEdgeId = null;
+        renamingId = null;
+        armedType = null;
+        clearValidation();
+        showFlowMessage(`"${spec.name}" template loaded — edit it, then Save As to keep it`);
+    }
+
     function openSaveBubble(e) {
-        saveBubbleName = activeFlowName || 'Untitled Flow';
+        // A loaded template draft keeps its template name (minus the marker)
+        // as the suggested flow name; other canvases use the active name.
+        const templateSpec = pendingTemplate ? FLOW_TEMPLATES[pendingTemplate] : null;
+        const base = templateSpec ? templateSpec.name : (activeFlowName || 'Untitled Flow');
+        saveBubbleName = flows.some(f => f.name === base) ? `${base} (2)` : base;
         // Anchor the bubble under the button that opened it.
         const rect = e?.currentTarget?.getBoundingClientRect?.();
         if (rect) saveBubbleAnchor = { top: rect.bottom + 6, left: rect.left };
@@ -441,6 +609,7 @@
     async function confirmSaveBubble() {
         const name = saveBubbleName.trim() || 'Untitled Flow';
         saveBubbleOpen = false;
+        pendingTemplate = null;
         try {
             await flushSave(); // a failed flush must not create or adopt a new flow
             const flow = await api.createFlow(name);
@@ -639,6 +808,7 @@
             confirmSaveBubble();
         } else if (e.key === 'Escape') {
             saveBubbleOpen = false;
+            pendingTemplate = null;
         }
         e.stopPropagation();
     }
@@ -648,8 +818,10 @@
     const PALETTE = [
         { type: 'input', label: 'Start', title: 'Start node — the entry point of the flow. The chat window hits this node to begin execution; its instruction becomes the initial mission handed to the first downstream node.' },
         { type: 'plan', label: 'Plan', title: 'Plan node — probes the user with clarifying questions before proceeding. Use it when the mission is ambiguous and the agent should ask instead of guessing; the flow pauses until the user answers, then continues with their input folded into the context.' },
-        { type: 'step', label: 'Step', title: 'Step node — the general-purpose work unit. Executes an instruction with the available tools (file read/write/edit, search, web, terminal, screenshot), streams its reasoning, and passes its output downstream. This is where features get built and tasks get done.' },
+        { type: 'diagnose', label: 'Diagnose', title: 'Diagnose node — reproduces and verifies a reported problem before any fix is attempted. It inspects real state, runs the code, produces a bug design document (Reported / Observed / Evidence / Root cause / Proposed fix), and BLOCKS until the user confirms the reproduction. From this node onward its document is the source of truth for the flow. It never changes code.' },
+        { type: 'step', label: 'Step', title: 'Step node — the general-purpose work unit. Executes an instruction with the available tools (file read/write/edit, search, web, terminal, screenshot), streams its reasoning, and passes its output downstream. This is where features get built and tasks get done. Optionally enables screenshot self-verification (⚙ gear) so it visually checks its UI work before reporting done.' },
         { type: 'review', label: 'Review', title: 'Review gate — judges whether the previous work satisfies the mission. The result is sent back to the model for a PASS/FAIL verdict; a FAIL can loop the flow back to a step node for rework (bounded retries). Optionally verifies visually via screenshot. This is the accountability gate for "does it actually work?"' },
+        { type: 'test', label: 'Test', title: 'Test coverage node — runs the project\'s existing test suite, measures delta coverage of the lines the feature just changed, and tops the suite up to your threshold (test files only; it never verifies the feature works — that is the review node\'s job). If the app crashes outright it reports a DEFECT and the flow routes back through the yellow fallback edge to the development step (bounded retries). Optionally writes Playwright UI regression tests.' },
         { type: 'decision', label: 'Decision', title: 'Decision branch — a yes/no routing point. The model evaluates the condition and the flow follows the Yes or No edge accordingly. Use it to fork the flow into different paths based on what was found or decided upstream.' },
         { type: 'output', label: 'Finish', title: 'Finish node — terminates the flow and delivers the final answer to the user. It composes a user-facing response from the accumulated work (no further tool calls) and marks the run complete.' },
     ];
@@ -663,25 +835,35 @@
     // height follows the width through the base aspect ratio, so the shape's
     // proportions are preserved automatically.
     const NODE_BASE = { w: NODE_W, h: NODE_H };
+    /** @type {Record<string, number>} */
     const NODE_SCALES = {
         input: 1,
         step: 1,
         decision: 1,
         plan: 1,
+        diagnose: 1,
         // Review nodes carry the Main/Sub agent toggle, server dropdown, loop
         // button, and screenshot gear inline, so they get extra room to keep
         // the controls from stacking on top of each other.
         review: 1,
+        // Test nodes carry the agent toggle, server dropdown, coverage
+        // threshold input, and Playwright toggle inline.
+        test: 1,
         output: 1,
     };
     // Base dimensions per type, captured once at the currently-approved look.
     // Scaling multiplies these, keeping each shape's width:height ratio fixed.
+    /** @type {Record<string, { w: number, h: number }>} */
     const NODE_BASE_SIZES = {
         input: { w: NODE_BASE.w, h: NODE_BASE.h },
         step: { w: NODE_BASE.w, h: NODE_BASE.h },
         decision: { w: 140, h: 120 },
         plan: { w: 100, h: 84 },
+        // Diagnose nodes carry the same footprint as plan nodes: a compact
+        // investigation unit between Plan and Step.
+        diagnose: { w: 100, h: 84 },
         review: { w: 220, h: 124 },
+        test: { w: 220, h: 124 },
         output: { w: NODE_BASE.w, h: NODE_BASE.h },
     };
     const NODE_SIZES = Object.fromEntries(
@@ -857,6 +1039,38 @@
         }
     }
 
+    // Refocus: snap the viewport back onto the nodes and zoom so that ALL
+    // nodes fit the current viewport (zoom-to-fit). If the user has scrolled
+    // far away or zoomed in/out, one click restores full context.
+    function refocusView() {
+        if (!surfaceEl) return;
+        viewEpoch++;
+        const vw = surfaceEl.clientWidth;
+        const vh = surfaceEl.clientHeight;
+        if (nodes.length === 0) {
+            // Empty canvas: reset to the default centered view at 100%.
+            zoom = 1.0;
+            panX = -DEFAULT_W / 2;
+            panY = -DEFAULT_H / 2;
+            seedBounds();
+            nudgeLayerRepaint();
+            updateBounds();
+            return;
+        }
+        const cb = contentBounds();
+        // Zoom-to-fit: scale so the content bounding box fits the viewport,
+        // clamped to the zoom limits. A little headroom keeps nodes off the
+        // very edge of the window.
+        const fit = Math.min(vw / cb.w, vh / cb.h) * 0.92;
+        zoom = Math.max(ZOOM_MIN, Math.min(ZOOM_MAX, fit));
+        // Center the content bounding box in the viewport at the new zoom.
+        panX = cb.x + cb.w / 2 - vw / zoom / 2;
+        panY = cb.y + cb.h / 2 - vh / zoom / 2;
+        seedBounds();
+        nudgeLayerRepaint();
+        updateBounds();
+    }
+
     // Seed the bounds around the content before the first centering pass, so
     // a loaded flow's nodes are never clipped by a stale 0,0-anchored box.
     function seedBounds() {
@@ -889,7 +1103,7 @@
         const { w, h } = nodeSize(type);
         const pos = clampToCanvas(x - w / 2, y - h / 2, w, h);
         const node = { id: uid('n'), type, label: PALETTE.find(p => p.type === type)?.label || type, x: pos.x, y: pos.y };
-        if (type === 'step' || type === 'plan' || type === 'review' || type === 'decision') node.agent = 'main';
+        if (type === 'step' || type === 'plan' || type === 'diagnose' || type === 'review' || type === 'decision' || type === 'test') node.agent = 'main';
         nodes = [...nodes, node];
         selectedNodeId = nodes[nodes.length - 1].id;
         selectedEdgeId = null;
@@ -922,8 +1136,9 @@
         mutate();
     }
 
-    // Review nodes: toggle screenshot verification (gives the review the
-    // screenshot tool so it can visually verify the work product).
+    // Review and step nodes: toggle screenshot verification (gives the node
+    // the screenshot tool so it can visually verify the work product — a
+    // review before its verdict, a step as self-verification).
     function setNodeScreenshot(node) {
         nodes = nodes.map(n => {
             if (n.id !== node.id) return n;
@@ -932,6 +1147,48 @@
             else next.screenshot = true;
             return next;
         });
+        mutate();
+    }
+
+    // Test nodes: delta-coverage threshold (percent). Stored as a number;
+    // absent = the backend default (80).
+    /** @param {{ id: string }} node @param {string | number} value */
+    function setNodeCoverage(node, value) {
+        nodes = nodes.map(n => {
+            if (n.id !== node.id) return n;
+            const next = { ...n };
+            const num = Number(value);
+            if (Number.isFinite(num) && num > 0 && num <= 100) next.coverage_threshold = Math.round(num);
+            else delete next.coverage_threshold;
+            return next;
+        });
+        mutate();
+    }
+
+    // Test nodes: Playwright UI regression tests on/off.
+    /** @param {{ id: string }} node */
+    function setNodePlaywright(node) {
+        nodes = nodes.map(n => {
+            if (n.id !== node.id) return n;
+            const next = { ...n };
+            if (next.playwright === true) delete next.playwright;
+            else next.playwright = true;
+            return next;
+        });
+        mutate();
+    }
+
+    // Toggle an edge's fallback flag (test -> step loop-back routing).
+    /** @param {string} edgeId */
+    function toggleEdgeFallback(edgeId) {
+        edges = edges.map(ed => {
+            if (ed.id !== edgeId) return ed;
+            const next = { ...ed };
+            if (next.fallback === true) delete next.fallback;
+            else next.fallback = true;
+            return next;
+        });
+        edges = withParallel(edges);
         mutate();
     }
 
@@ -946,11 +1203,17 @@
     // Shape geometry for the SVG-painted shaped nodes (input/plan/decision/
     // review). Percent polygons from the old clip-path design, converted to
     // pixel points for the node's actual size.
+    /** @type {Record<string, number[][]>} */
     const SHAPE_POLYS = {
         input: [[25, 0], [75, 0], [100, 50], [75, 100], [25, 100], [0, 50]],
         plan: [[0, 0], [100, 0], [100, 75], [75, 100], [0, 100]],
+        // Diagnose shares the plan's notched-corner silhouette: it is the
+        // investigation sibling of Plan in the bug-fix flow.
+        diagnose: [[0, 0], [100, 0], [100, 75], [75, 100], [0, 100]],
         decision: [[50, 0], [100, 50], [50, 100], [0, 50]],
         review: [[50, 0], [78, 10], [78, 88], [50, 100], [22, 88], [22, 10]],
+        // Test nodes share the review shield silhouette (same size family).
+        test: [[50, 0], [78, 10], [78, 88], [50, 100], [22, 88], [22, 10]],
         // Step and finish share the same SVG machinery as rectangles.
         step: [[0, 0], [100, 0], [100, 100], [0, 100]],
         output: [[0, 0], [100, 0], [100, 100], [0, 100]],
@@ -982,6 +1245,8 @@
     }
 
     function edgeLabel(edge) {
+        // Fallback edges always show their "Fallback" label.
+        if (edge.fallback === true) return 'fallback';
         // Parallel edges are automatic (source node fans out): they always
         // show a "Parallel" label and can't be manually labeled.
         if (edge.parallel === true) return 'parallel';
@@ -995,6 +1260,15 @@
         if (edge.parallel === true) return false;
         const from = nodes.find(n => n.id === edge.from);
         return from?.type === 'decision';
+    }
+
+    // The fallback toggle applies to edges from a test node to a step node
+    // (the backend requires exactly that pairing for fallback edges).
+    /** @param {{ from: string, to: string }} edge */
+    function canToggleFallback(edge) {
+        const from = nodes.find(n => n.id === edge.from);
+        const to = nodes.find(n => n.id === edge.to);
+        return from?.type === 'test' && to?.type === 'step';
     }
 
     function setEdgeLabel(edgeId, label) {
@@ -1017,11 +1291,37 @@
         return { x1: fc.x, y1: fc.y, x2: tc.x, y2: tc.y };
     }
 
+    // Visible midpoint of an edge: for a perfectly vertical connector, the
+    // midpoint between the source node's bottom edge and the target node's
+    // top edge (so tall nodes like review/decision don't drag the midpoint
+    // off the visible line). Angled connectors keep the plain center.
+    /** @param {{ from: string, to: string }} edge */
+    function edgeVisibleMidpoint(edge) {
+        const from = nodes.find(n => n.id === edge.from);
+        const to = nodes.find(n => n.id === edge.to);
+        const geo = edgeGeometry(edge);
+        if (!from || !to || !geo) return null;
+        const fc = nodeCenter(from);
+        const tc = nodeCenter(to);
+        if (Math.abs(fc.x - tc.x) < 1) {
+            const [top, bottom] = fc.y <= tc.y ? [from, to] : [to, from];
+            return { x: fc.x, y: (top.y + nodeH(top) + bottom.y) / 2 };
+        }
+        return { x: (geo.x1 + geo.x2) / 2, y: (geo.y1 + geo.y2) / 2 };
+    }
+
     // Review nodes with the loop option draw a reciprocal pair of parallel
     // lines (forward + return) instead of a single connector.
     function isLoopEdge(edge) {
         const to = nodes.find(n => n.id === edge.to);
         return !!to && to.type === 'review' && to.loop_on_fail !== false;
+    }
+
+    // Fallback edges are the yellow loop-back connectors from a test node
+    // to a step node (defect routing). They are never parallel fan-out.
+    /** @param {{ fallback?: boolean }} edge */
+    function isFallbackEdge(edge) {
+        return edge.fallback === true;
     }
 
     // Offset a line perpendicular to its direction by `d` canvas units.
@@ -1286,10 +1586,14 @@
     // current graph shape.
     function withParallel(list) {
         const counts = new Map();
-        for (const ed of list) counts.set(ed.from, (counts.get(ed.from) || 0) + 1);
+        // Fallback (loop-back) edges never count toward fan-out.
+        for (const ed of list) {
+            if (ed.fallback === true) continue;
+            counts.set(ed.from, (counts.get(ed.from) || 0) + 1);
+        }
         return list.map(ed => {
             const fromNode = nodes.find(n => n.id === ed.from);
-            if (fromNode?.type === 'decision') {
+            if (fromNode?.type === 'decision' || ed.fallback === true) {
                 const { parallel: _drop, ...rest } = ed;
                 return rest;
             }
@@ -1312,19 +1616,30 @@
         const onUp = (ev) => {
             window.removeEventListener('pointermove', onMove);
             window.removeEventListener('pointerup', onUp);
+            // Snapshot the drag source before any null-out; the closure
+            // captured it at drag start so it is always present here.
+            const drag = { fromId: node.id, x: p.x, y: p.y };
             const target = ev.target instanceof Element ? ev.target.closest('[data-node-id]') : null;
             const targetId = target?.dataset?.nodeId;
-            if (targetId && targetId !== pendingEdge.fromId) {
-                const exists = edges.some(ed => ed.from === pendingEdge.fromId && ed.to === targetId);
+            if (targetId && targetId !== drag.fromId) {
+                const exists = edges.some(ed => ed.from === drag.fromId && ed.to === targetId);
                 if (!exists) {
-                    edges = withParallel([...edges, { id: uid('e'), from: pendingEdge.fromId, to: targetId }]);
+                    const fromNode = nodes.find(n => n.id === drag.fromId);
+                    const toNode = nodes.find(n => n.id === targetId);
+                    // Dragging from a test node onto a step node creates the
+                    // defect-routing fallback edge (yellow loop-back).
+                    const fallback = fromNode?.type === 'test' && toNode?.type === 'step';
+                    /** @type {{ id: string, from: string, to: string, fallback?: boolean }} */
+                    const edge = { id: uid('e'), from: drag.fromId, to: targetId };
+                    if (fallback) edge.fallback = true;
+                    edges = withParallel([...edges, edge]);
                     mutate();
                 }
             } else if (!targetId) {
                 // Dropped on empty canvas: open the node-type picker at the drop
                 // point so the user can place a connected node right there.
                 const p = toCanvasCoords(ev);
-                edgeDropPicker = { fromId: pendingEdge.fromId, x: p.x, y: p.y };
+                edgeDropPicker = { fromId: drag.fromId, x: p.x, y: p.y };
             }
             pendingEdge = null;
         };
@@ -1339,7 +1654,7 @@
         const { w, h } = nodeSize(type);
         const pos = clampToCanvas(x - w / 2, y - h / 2, w, h);
         const node = { id: uid('n'), type, label: PALETTE.find(p => p.type === type)?.label || type, x: pos.x, y: pos.y };
-        if (type === 'step' || type === 'plan' || type === 'review' || type === 'decision') node.agent = 'main';
+        if (type === 'step' || type === 'plan' || type === 'diagnose' || type === 'review' || type === 'decision' || type === 'test') node.agent = 'main';
         nodes = [...nodes, node];
         const exists = edges.some(ed => ed.from === fromId && ed.to === node.id);
         if (!exists) {
@@ -1391,11 +1706,15 @@
     // Every node type ends with a consistent "User's instructions" section.
     const PLAN_SYSTEM_PROMPT = `You are a planning node in an automated flow. Your job is to scan the user's request and the context so far, then probe the user with short clarifying questions ONLY where the answer would materially change what the next nodes do — never ask questions that are merely interesting or tangential. Ask up to 10 questions, but only as many as genuinely needed (often zero). Respond ONLY with a JSON array (no prose, no markdown fences): [{"question": "...", "options": ["...", "..."], "recommended": 0}] where each question has 2-4 short options and "recommended" is the 0-based index of the option you recommend. If no clarification is genuinely needed, respond with an empty array [].`;
     const PLAN_DEFAULT_INSTRUCTION = 'Scan the user\'s request and ask any clarifying questions needed before the flow proceeds.';
+    const DIAGNOSE_SYSTEM_PROMPT = `You are a diagnose node in an automated flow. Your job is to REPRODUCE and VERIFY a reported problem — not to fix it. The plan node's contract is a hypothesis: prove or disprove it against reality using your tools (inspect real data, run the code or tests, use get_proverb_state / get_flow_graph for Proverb's internals). Produce a bug design document in markdown with exactly these sections: ## Reported, ## Observed, ## Evidence, ## Root cause, ## Proposed fix (direction only — do NOT implement it). When the document is complete, call request_user_confirmation and BLOCK until the user confirms the reproduction or redirects with feedback. End your final answer with the line "REPRODUCED" (or "NOT_REPRODUCED"); a missing marker stops the run unverified. You never change code.`;
+    const DIAGNOSE_DEFAULT_INSTRUCTION = 'Reproduce the reported problem, verify it against real evidence, and produce the bug design document.';
     const DECISION_SYSTEM_PROMPT = `You are a decision node in an automated flow. Your ONLY job is to evaluate the context and the user's instructions below, then respond with exactly one word: "yes" or "no". Do not explain, do not elaborate, do not provide any other text. Your response will be used to route the flow along the matching edge. If the instructions are ambiguous, default to "no".`;
     const DECISION_DEFAULT_INSTRUCTION = 'Evaluate the context from previous steps and decide whether to continue or stop.';
     const REVIEW_SYSTEM_PROMPT_LOOP = `You are a review node in an automated flow. Your job is to evaluate the work from previous steps against the user's instructions below, then give a clear verdict: start your final response with "PASS" (verified success), "FAIL" (actual work defect), or "BLOCKED" (cannot verify). BLOCKED or invalid verdicts stop the flow unverified; finish all tool rounds first. On FAIL the flow loops back to the previous step, so make your explanation actionable for that step.`;
     const REVIEW_SYSTEM_PROMPT_CONTINUE = `You are a review node in an automated flow. Your job is to evaluate the work from previous steps against the user's instructions below, then give a clear verdict: start your final response with "PASS" (verified success), "FAIL" (actual work defect), or "BLOCKED" (cannot verify). BLOCKED or invalid verdicts stop the flow unverified; finish all tool rounds first. On FAIL the flow continues to the next step anyway, so make your explanation useful context for the following steps.`;
     const REVIEW_DEFAULT_INSTRUCTION = 'Evaluate the output from the previous step against the flow\'s goal. Report whether it passes review.';
+    const TEST_SYSTEM_PROMPT = `You are a test coverage node in an automated flow. You do NOT verify that the feature works — that is the review node's job. Your job is to build and bolster test coverage for the work the development steps produced, improving the codebase's resiliency. Follow the test loop: run the existing suite, measure delta coverage of the changed lines, skip or top up to the threshold, then report the outcome (TESTS ADDED / SKIPPED / DEFECT). You may only create or modify test files — never production code.`;
+    const TEST_DEFAULT_INSTRUCTION = 'Run the existing test suite, measure delta coverage of the changed lines, and top the suite up to the threshold. Test files only.';
     const STEP_SYSTEM_PROMPT_MAIN = `You are the primary agent executing a step of an automated flow. Complete the task thoroughly.`;
     const STEP_SYSTEM_PROMPT_SUB = `You are a delegated subagent executing a single step of an automated flow. You run in your own isolated process: you cannot see the main agent's conversation, and your response is handed back to the main agent as a work report — it is not shown to the user directly. Work autonomously: use your tools (web search, URL fetch) as many rounds as the task needs to fully complete it, verify your findings against multiple sources when accuracy matters, and do not stop at the first plausible answer. When done, report only the finished result: the concrete findings, data, or artifacts the task produced, formatted so the main agent can use them directly. Do not narrate your process, do not ask questions (no one can answer), and do not add preambles or closing remarks.`;
     const STEP_DEFAULT_INSTRUCTION = 'Continue the flow. Summarize the current state briefly.';
@@ -1410,6 +1729,8 @@
         switch (node.type) {
             case 'plan':
                 return PLAN_SYSTEM_PROMPT + instructions(PLAN_DEFAULT_INSTRUCTION);
+            case 'diagnose':
+                return DIAGNOSE_SYSTEM_PROMPT + instructions(DIAGNOSE_DEFAULT_INSTRUCTION);
             case 'decision':
                 return DECISION_SYSTEM_PROMPT + instructions(DECISION_DEFAULT_INSTRUCTION);
             case 'review': {
@@ -1418,6 +1739,8 @@
                     : REVIEW_SYSTEM_PROMPT_CONTINUE;
                 return reviewPrompt + instructions(REVIEW_DEFAULT_INSTRUCTION);
             }
+            case 'test':
+                return TEST_SYSTEM_PROMPT + instructions(TEST_DEFAULT_INSTRUCTION);
             case 'input':
                 return INPUT_SYSTEM_PROMPT + instructions(INPUT_DEFAULT_INSTRUCTION);
             case 'output':
@@ -1436,6 +1759,8 @@
         if (!draft && node.type === 'decision') draft = DECISION_DEFAULT_INSTRUCTION;
         if (!draft && node.type === 'review') draft = REVIEW_DEFAULT_INSTRUCTION;
         if (!draft && node.type === 'plan') draft = PLAN_DEFAULT_INSTRUCTION;
+        if (!draft && node.type === 'diagnose') draft = DIAGNOSE_DEFAULT_INSTRUCTION;
+        if (!draft && node.type === 'test') draft = TEST_DEFAULT_INSTRUCTION;
         instructionDraft = draft;
         nodeOptionsId = null;
         showSystemPrompt = false;
@@ -1588,8 +1913,11 @@
         if (!finish) errors.push('Flow must have a Finish node.');
         if (!start) return { errors, badNodeIds };
 
+        // Fallback (loop-back) edges are intentional revisits, not graph
+        // structure: they never count as fan-out, terminals, or reachability.
         const outgoing = new Map(nodes.map(n => [n.id, []]));
         for (const ed of edges) {
+            if (ed.fallback === true) continue;
             if (outgoing.has(ed.from)) outgoing.get(ed.from).push(ed);
         }
 
@@ -1633,6 +1961,19 @@
             if (n.type === 'decision' && outgoing.get(n.id).length < 2) {
                 errors.push(`Decision node "${n.label}" needs at least 2 outgoing connections (yes/no).`);
                 badNodeIds.add(n.id);
+            }
+        }
+
+        // Fallback edges must run from a test node to a step node (the
+        // backend enforces the same rule at run time).
+        for (const ed of edges) {
+            if (ed.fallback !== true) continue;
+            const from = nodes.find(n => n.id === ed.from);
+            const to = nodes.find(n => n.id === ed.to);
+            if (!from || !to || from.type !== 'test' || to.type !== 'step') {
+                errors.push('Fallback edges must run from a Test node to a Step node.');
+                if (from) badNodeIds.add(from.id);
+                if (to) badNodeIds.add(to.id);
             }
         }
 
@@ -1781,6 +2122,95 @@
         showFlowMessage('Simulation stopped');
     }
 
+    // One-click auto-align: group nodes into columns by horizontal center
+    // (within COLUMN_TOLERANCE px), snap each group to a shared x, and even
+    // out the vertical gaps between consecutive nodes. The topmost node of
+    // each column stays put; nodes outside any multi-node column are
+    // untouched.
+    const COLUMN_TOLERANCE = 75;
+    // Fixed vertical spacing (px, edge to edge) between nodes in an aligned
+    // column.
+    const COLUMN_GAP = 40;
+
+    function alignNodes() {
+        if (nodes.length < 2) return;
+        /** @param {{ type: string }} n */
+        const sizeOf = (n) => ({ w: nodeW(n), h: nodeH(n) });
+        const byId = new Map(nodes.map(n => [n.id, n]));
+        // Only nodes that participate in at least one connection are
+        // eligible for alignment; unconnected nodes are left untouched.
+        const connected = new Set();
+        for (const ed of edges) {
+            connected.add(ed.from);
+            connected.add(ed.to);
+        }
+        // Working positions: every connected node starts at its current
+        // spot; the graph walk mutates these as it aligns.
+        /** @type {Map<string, { x: number, y: number }>} */
+        const pos = new Map();
+        for (const n of nodes) {
+            if (connected.has(n.id)) {
+                pos.set(n.id, { x: n.x, y: n.y });
+            }
+        }
+        // Graph walk: BFS from the start node (or every node with no
+        // incoming plain edge, so partial flows align too), following plain
+        // connectors only. Column rule: when the target's ORIGINAL position
+        // is within COLUMN_TOLERANCE of the source's center, snap the target
+        // to the source's center and place it COLUMN_GAP px under the
+        // source's bottom. The walk compares against each node's original
+        // position (not its adjusted one) so a whole column snaps in one
+        // pass. Parallel and fallback edges are skipped as walk steps, but
+        // their nodes still participate via their plain connections.
+        const incoming = new Map();
+        const outgoing = new Map();
+        for (const ed of edges) {
+            if (ed.fallback === true || ed.parallel === true) continue;
+            if (!pos.has(ed.from) || !pos.has(ed.to)) continue;
+            if (!outgoing.has(ed.from)) outgoing.set(ed.from, []);
+            outgoing.get(ed.from).push(ed.to);
+            incoming.set(ed.to, (incoming.get(ed.to) || 0) + 1);
+        }
+        const queue = nodes
+            .filter(n => pos.has(n.id) && !(incoming.get(n.id) > 0))
+            .map(n => n.id);
+        const visited = new Set(queue);
+        while (queue.length > 0) {
+            const id = queue.shift();
+            const from = byId.get(id);
+            const fromPos = pos.get(id);
+            if (!from || !fromPos) continue;
+            for (const toId of outgoing.get(id) || []) {
+                if (visited.has(toId)) continue;
+                visited.add(toId);
+                const to = byId.get(toId);
+                const toPos = pos.get(toId);
+                if (!to || !toPos) continue;
+                const fromCx = fromPos.x + sizeOf(from).w / 2;
+                const toOrigCx = to.x + sizeOf(to).w / 2;
+                if (Math.abs(toOrigCx - fromCx) <= COLUMN_TOLERANCE) {
+                    // Column: align x to the source center, fixed gap below.
+                    toPos.x = fromCx - sizeOf(to).w / 2;
+                    toPos.y = fromPos.y + sizeOf(from).h + COLUMN_GAP;
+                }
+                queue.push(toId);
+            }
+        }
+        let moved = 0;
+        nodes = nodes.map(n => {
+            const p = pos.get(n.id);
+            if (!p || (p.x === n.x && p.y === n.y)) return n;
+            moved++;
+            return { ...n, x: p.x, y: p.y };
+        });
+        if (moved === 0) {
+            showFlowMessage('Nothing to align', true);
+            return;
+        }
+        mutate();
+        showFlowMessage(`Aligned ${moved} node${moved === 1 ? '' : 's'}`, true);
+    }
+
     async function startSimulation() {
         if (destroyed || simulating || !canSimulate || loadedFlowId !== activeFlowId) return;
         const start = nodes.find(n => n.type === 'input');
@@ -1920,6 +2350,7 @@
             to: idMap.get(ed.to),
             ...(ed.label ? { label: ed.label } : {}),
             ...(ed.parallel ? { parallel: true } : {}),
+            ...(ed.fallback ? { fallback: true } : {}),
         }));
         nodes = [...nodes, ...newNodes];
         edges = withParallel([...edges, ...newEdges]);
@@ -2024,7 +2455,7 @@
         // as an empty-canvas click.
         const t = e.target;
         if (!(t instanceof Element)) return;
-        if (t.closest('.node, .edge-label-picker, .edge-drop-picker, .edge-label, .edge-delete, .edge-hit, .instruction-editor, .tool-panel')) return;
+        if (t.closest('.node, .edge-label-picker, .edge-drop-picker, .edge-label, .edge-delete-overlay, .edge-hit, .instruction-editor, .tool-panel')) return;
         // Clicking empty canvas closes the flow and vision-server menus.
         flowPickerOpen = false;
         // Clicking empty canvas closes any open review vision-server popover.
@@ -2176,6 +2607,9 @@
                     <marker id="arrowhead-parallel" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto" markerUnits="userSpaceOnUse">
                         <path d="M0,0 L10,4 L0,8 z" fill="#4dd0e1" />
                     </marker>
+                    <marker id="arrowhead-fallback" markerWidth="10" markerHeight="8" refX="9" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+                        <path d="M0,0 L10,4 L0,8 z" fill="#e6c94b" />
+                    </marker>
                 </defs>
                 {#each edges as edge (edge.id)}
                     {const geo = $derived(edgeGeometry(edge))}
@@ -2212,41 +2646,60 @@
                             />
                         {/if}
                         <line
-                            class={["edge", { "selected": selectedEdgeId === edge.id, "sim-edge-active": simActiveEdgeIds.includes(edge.id), "edge-parallel": edge.parallel === true, "edge-yes": lbl === 'yes', "edge-no": lbl === 'no' }]}
+                            class={["edge", { "selected": selectedEdgeId === edge.id, "sim-edge-active": simActiveEdgeIds.includes(edge.id), "edge-parallel": edge.parallel === true, "edge-yes": lbl === 'yes', "edge-no": lbl === 'no', "edge-fallback": isFallbackEdge(edge) }]}
                             x1={fwd.x1} y1={fwd.y1} x2={fwd.x2} y2={fwd.y2}
                             markerEnd={selectedEdgeId === edge.id
                                 ? 'url(#arrowhead-selected)'
+                                : isFallbackEdge(edge) ? 'url(#arrowhead-fallback)'
                                 : edge.parallel === true ? 'url(#arrowhead-parallel)'
                                 : lbl === 'yes' ? 'url(#arrowhead-yes)'
                                 : lbl === 'no' ? 'url(#arrowhead-no)'
                                 : 'url(#arrowhead)'}
                         />
-                        {#if lbl}
-                            {const mx = $derived((geo.x1 + geo.x2) / 2)}
-                            {const my = $derived((geo.y1 + geo.y2) / 2)}
-                            <g class={["edge-label", { "edge-label-yes": lbl === 'yes', "edge-label-no": lbl === 'no', "edge-label-parallel": lbl === 'parallel' }]}>
-                                <rect x={mx - (lbl === 'parallel' ? 30 : 16)} y={my - 9} width={lbl === 'parallel' ? 60 : 32} height="18" rx="4" />
-                                <text x={mx} y={my} text-anchor="middle" dy="4">{lbl === 'yes' ? 'Yes' : lbl === 'no' ? 'No' : 'Parallel'}</text>
-                            </g>
-                        {/if}
-                        {#if selectedEdgeId === edge.id}
+                        {#if isFallbackEdge(edge)}
+                            {const mid = $derived(edgeVisibleMidpoint(edge))}
+                            {const mx = $derived(mid ? mid.x : (geo.x1 + geo.x2) / 2)}
+                            {const my = $derived(mid ? mid.y : (geo.y1 + geo.y2) / 2)}
                             <g
-                                class="edge-delete"
+                                class="edge-label edge-label-fallback"
                                 role="button"
                                 tabindex="0"
-                                aria-label="Delete connection"
+                                aria-label="Select fallback connection"
+                                onpointerdown={(e) => { e.stopPropagation(); selectedEdgeId = edge.id; selectedNodeId = null; }}
                                 onkeydown={(e) => {
                                     if (e.key === 'Enter' || e.key === ' ') {
                                         e.preventDefault();
                                         e.stopPropagation();
-                                        deleteEdge(edge.id);
+                                        selectedEdgeId = edge.id;
+                                        selectedNodeId = null;
                                     }
                                 }}
-                                transform="translate({(geo.x1 + geo.x2) / 2}, {lbl ? (geo.y1 + geo.y2) / 2 - 26 : (geo.y1 + geo.y2) / 2})"
-                                onclick={(e) => { e.stopPropagation(); deleteEdge(edge.id); }}
                             >
-                                <circle r="9" />
-                                <text text-anchor="middle" dy="3.5">✕</text>
+                                <title>Fallback edge: if the test node reports a DEFECT (the app crashes or the feature is broken), the flow loops back along this edge to the development step for rework — bounded retries, then it gives up.</title>
+                                <rect x={mx - 34} y={my - 9} width="68" height="18" rx="4" />
+                                <text x={mx} y={my} text-anchor="middle" dy="4">Fallback</text>
+                            </g>
+                        {:else if lbl}
+                            {const mid = $derived(edgeVisibleMidpoint(edge))}
+                            {const mx = $derived(mid ? mid.x : (geo.x1 + geo.x2) / 2)}
+                            {const my = $derived(mid ? mid.y : (geo.y1 + geo.y2) / 2)}
+                            <g
+                                class={["edge-label", { "edge-label-yes": lbl === 'yes', "edge-label-no": lbl === 'no', "edge-label-parallel": lbl === 'parallel' }]}
+                                role="button"
+                                tabindex="0"
+                                aria-label="Select connection"
+                                onpointerdown={(e) => { e.stopPropagation(); selectedEdgeId = edge.id; selectedNodeId = null; }}
+                                onkeydown={(e) => {
+                                    if (e.key === 'Enter' || e.key === ' ') {
+                                        e.preventDefault();
+                                        e.stopPropagation();
+                                        selectedEdgeId = edge.id;
+                                        selectedNodeId = null;
+                                    }
+                                }}
+                            >
+                                <rect x={mx - (lbl === 'parallel' ? 30 : 16)} y={my - 9} width={lbl === 'parallel' ? 60 : 32} height="18" rx="4" />
+                                <text x={mx} y={my} text-anchor="middle" dy="4">{lbl === 'yes' ? 'Yes' : lbl === 'no' ? 'No' : 'Parallel'}</text>
                             </g>
                         {/if}
                     {/if}
@@ -2266,6 +2719,34 @@
                 {/if}
             </svg>
 
+            {#each edges as edge (edge.id)}
+                {const geo = $derived(edgeGeometry(edge))}
+                {const mid = $derived(edgeVisibleMidpoint(edge))}
+                {const lbl = $derived(edgeLabel(edge))}
+                {const hasLabel = $derived(lbl !== null)}
+                {#if geo && mid && selectedEdgeId === edge.id}
+                    <!-- Delete button lives in its own top layer so nodes can
+                         never cover it; it sits above any edge label too. -->
+                    <div
+                        class="edge-delete-overlay"
+                        role="button"
+                        tabindex="0"
+                        aria-label="Delete connection"
+                        style="left: {mid.x - 10}px; top: {(hasLabel ? mid.y - 26 : mid.y) - 10}px;"
+                        onkeydown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                deleteEdge(edge.id);
+                            }
+                        }}
+                        onclick={(e) => { e.stopPropagation(); deleteEdge(edge.id); }}
+                    >
+                        <span class="edge-delete-x">✕</span>
+                    </div>
+                {/if}
+            {/each}
+
             {#each nodes as node (node.id)}
                 {const runStatus = $derived(nodeRunStatus(node.id))}
                 {const nw = $derived(nodeW(node))}
@@ -2277,9 +2758,14 @@
                     aria-label={node.label}
                     style="left: {node.x}px; top: {node.y}px; width: {nw}px; height: {nh}px;"
                     onpointerdown={(e) => startNodeDrag(e, node)}
-                    ondblclick={() => startRename(node)}
+                    ondblclick={(e) => {
+                        // Double-clicks on inline controls (e.g. the coverage
+                        // stepper) must not trigger the rename editor.
+                        if (e.target instanceof Element && e.target.closest('.test-controls, .review-controls, .node-agent-toggle, .node-server-select, .node-loop-btn, .node-shot-btn, .shot-menu, .node-instruction, .rename-input')) return;
+                        startRename(node);
+                    }}
                 >
-                    {#if ['input', 'plan', 'decision', 'review', 'step', 'output'].includes(node.type)}
+                    {#if ['input', 'plan', 'diagnose', 'decision', 'review', 'test', 'step', 'output'].includes(node.type)}
                         {const gradId = $derived(`shape-grad-${node.id}`)}
                         <!-- Shaped nodes: an inline SVG paints the shape (gradient
                              fill + shape-hugging stroke border). The parent .node
@@ -2328,7 +2814,7 @@
                                 }}
                             >{node.label}</button>
                         {/if}
-                        {#if node.type === 'plan' || node.type === 'step' || node.type === 'review' || node.type === 'decision'}
+                        {#if node.type === 'plan' || node.type === 'diagnose' || node.type === 'step' || node.type === 'review' || node.type === 'decision' || node.type === 'test'}
                             <div
                                 class="node-agent-toggle"
                                 role="group"
@@ -2414,6 +2900,95 @@
                                         {/each}
                                     </div>
                                 {/if}
+                            </div>
+                        {/if}
+                        {#if node.type === 'step'}
+                            <!-- Step nodes: optional screenshot self-verification.
+                                 Absolutely positioned in the corner so it never
+                                 joins the flex column and squishes the node. -->
+                            <div class="step-controls" role="group" aria-label="Step options" onpointerdown={(e) => e.stopPropagation()}>
+                                <button
+                                    class={["node-shot-btn", { "active": node.screenshot === true }]}
+                                    title={node.screenshot === true ? 'Screenshot self-verification ON — click to change the vision server' : 'Screenshot self-verification OFF — click for options'}
+                                    onclick={(e) => {
+                                        e.stopPropagation();
+                                        shotMenuFor = shotMenuFor === node.id ? null : node.id;
+                                    }}
+                                >👁</button>
+                                {#if shotMenuFor === node.id}
+                                    <div class="shot-menu" role="group" aria-label="Screenshot verification">
+                                        <div class="shot-menu-title">Screenshot self-verification</div>
+                                        <button
+                                            class={["shot-menu-opt", { "active": node.screenshot !== true }]}
+                                            onclick={(e) => {
+                                                e.stopPropagation();
+                                                if (node.screenshot === true) setNodeScreenshot(node);
+                                                shotMenuFor = null;
+                                            }}
+                                        >No screenshot</button>
+                                        <div class="shot-menu-sep"></div>
+                                        <button
+                                            class={["shot-menu-opt", { "active": node.screenshot === true && !node.server }]}
+                                            onclick={(e) => {
+                                                e.stopPropagation();
+                                                if (node.screenshot !== true) setNodeScreenshot(node);
+                                                setNodeServer(node, '');
+                                                shotMenuFor = null;
+                                            }}
+                                        >Auto (selected / local)</button>
+                                        {#each servers as s (s.name)}
+                                            <button
+                                                class={["shot-menu-opt", { "active": node.screenshot === true && node.server === s.name }]}
+                                                onclick={(e) => {
+                                                    e.stopPropagation();
+                                                    if (node.screenshot !== true) setNodeScreenshot(node);
+                                                    setNodeServer(node, s.name);
+                                                    shotMenuFor = null;
+                                                }}
+                                            >{serverDisplayName(s.name)}</button>
+                                        {/each}
+                                    </div>
+                                {/if}
+                            </div>
+                        {/if}
+                        {#if node.type === 'test'}
+                            <div class="test-controls" role="group" aria-label="Test options" onpointerdown={(e) => e.stopPropagation()}>
+                                <label class="test-threshold" title="Delta-coverage threshold (percent) this node tops the suite up to">
+                                    <span class="test-controls-label">Cov</span>
+                                    <input
+                                        class="test-threshold-input"
+                                        type="number"
+                                        min="1"
+                                        max="100"
+                                        step="1"
+                                        value={node.coverage_threshold ?? 80}
+                                        aria-label="Coverage threshold percent"
+                                        onpointerdown={(e) => e.stopPropagation()}
+                                        onchange={(e) => { e.stopPropagation(); setNodeCoverage(node, e.currentTarget.value); }}
+                                    />
+                                    <span class="test-controls-label">%</span>
+                                    <span class="test-step-arrows">
+                                        <button
+                                            class="test-step-btn"
+                                            title="Increase threshold"
+                                            aria-label="Increase coverage threshold"
+                                            onpointerdown={(e) => e.stopPropagation()}
+                                            onclick={(e) => { e.stopPropagation(); setNodeCoverage(node, (node.coverage_threshold ?? 80) + 1); }}
+                                        >▲</button>
+                                        <button
+                                            class="test-step-btn"
+                                            title="Decrease threshold"
+                                            aria-label="Decrease coverage threshold"
+                                            onpointerdown={(e) => e.stopPropagation()}
+                                            onclick={(e) => { e.stopPropagation(); setNodeCoverage(node, (node.coverage_threshold ?? 80) - 1); }}
+                                        >▼</button>
+                                    </span>
+                                </label>
+                                <button
+                                    class={["node-playwright-btn", { "active": node.playwright === true }]}
+                                    title={node.playwright === true ? 'Playwright UI regression tests ON — click to disable' : 'Playwright UI regression tests OFF — click to enable'}
+                                    onclick={(e) => { e.stopPropagation(); setNodePlaywright(node); }}
+                                >▶ Playwright</button>
                             </div>
                         {/if}
                         {#if node.type === 'input' || node.type === 'output'}
@@ -2539,7 +3114,7 @@
                     <div class="edge-drop-picker-title">Add connected node</div>
                     {#each PALETTE.filter(p => p.type !== 'input') as item}
                         <button
-                            class={["edge-drop-option", { "shape-input": item.type === 'input', "shape-step": item.type === 'step', "shape-plan": item.type === 'plan', "shape-decision": item.type === 'decision', "shape-review": item.type === 'review', "shape-output": item.type === 'output' }]}
+                            class={["edge-drop-option", { "shape-input": item.type === 'input', "shape-step": item.type === 'step', "shape-plan": item.type === 'plan', "shape-diagnose": item.type === 'diagnose', "shape-decision": item.type === 'decision', "shape-review": item.type === 'review', "shape-test": item.type === 'test', "shape-output": item.type === 'output' }]}
                             title={item.title}
                             onclick={() => placeFromEdgeDrop(item.type)}
                         >{item.label}</button>
@@ -2561,6 +3136,23 @@
                         <button class={["label-btn label-yes", { "active": edgeLabel(selEdge) === 'yes' }]} onclick={() => setEdgeLabel(selEdge.id, 'yes')}>Yes</button>
                         <button class={["label-btn label-no", { "active": edgeLabel(selEdge) === 'no' }]} onclick={() => setEdgeLabel(selEdge.id, 'no')}>No</button>
                         <button class="label-btn label-clear" disabled={!edgeLabel(selEdge)} onclick={() => setEdgeLabel(selEdge.id, null)}>Clear</button>
+                    </div>
+                {/if}
+                {#if selEdge && selGeo && canToggleFallback(selEdge)}
+                    <div
+                        class="edge-label-picker"
+                        role="group"
+                        aria-label="Connection type"
+                        style="left: {(selGeo.x1 + selGeo.x2) / 2 + 18}px; top: {(selGeo.y1 + selGeo.y2) / 2 + 14}px;"
+                        onpointerdown={(e) => e.stopPropagation()}
+                    >
+                        <button
+                            class={["label-btn", { "active": isFallbackEdge(selEdge) }]}
+                            title={isFallbackEdge(selEdge)
+                                ? 'Unmark fallback: turn this yellow loop-back edge back into a normal connection'
+                                : 'Mark as fallback: a defect at the test node routes back along this edge (yellow loop-back)'}
+                            onclick={() => toggleEdgeFallback(selEdge.id)}
+                        >{isFallbackEdge(selEdge) ? '↩ Unmark Fallback' : 'Mark Fallback →'}</button>
                     </div>
                 {/if}
             {/if}
@@ -2585,9 +3177,10 @@
                     >
                         {#if item.type === 'input'}<span class="shape-icon hexagon"></span>
                         {:else if item.type === 'plan'}<span class="shape-icon notch"></span>
+                        {:else if item.type === 'diagnose'}<span class="shape-icon notch diagnose-icon"></span>
                         {:else if item.type === 'decision'}<span class="shape-icon diamond"></span>
                         {:else if item.type === 'review'}<span class="shape-icon shield"></span>
-
+                        {:else if item.type === 'test'}<span class="shape-icon shield test-icon"></span>
                         {:else if item.type === 'output'}<span class="shape-icon circle"></span>
                         {:else}<span class="shape-icon square"></span>{/if}
                         {item.label}
@@ -2612,7 +3205,17 @@
                 >{activeFlowId === NEW_FLOW_ID ? 'New Flow' : activeFlowName} <span aria-hidden="true">▾</span></button>
                 {#if flowPickerOpen}
                     <div class="flow-dropdown">
-                        <button class={[{ "active": activeFlowId === NEW_FLOW_ID }]} onclick={() => selectFlow(NEW_FLOW_ID)}>New Flow</button>
+                        <div class="flow-new-section">
+                            <button class="flow-dropdown-section" onclick={() => { flowTemplatesOpen = !flowTemplatesOpen; }} aria-expanded={flowTemplatesOpen}>
+                                New Flow <span class="flow-section-caret" aria-hidden="true">{flowTemplatesOpen ? '▾' : '▸'}</span>
+                            </button>
+                            {#if flowTemplatesOpen}
+                                <button class="flow-template-option" onclick={() => { selectFlow(NEW_FLOW_ID); flowPickerOpen = false; }} title="Start from scratch — a blank, open flow">Start from scratch</button>
+                                {#each Object.entries(FLOW_TEMPLATES) as [key, spec] (key)}
+                                    <button class="flow-template-option" onclick={() => createTemplateFlow(key)} title={spec.title}>＋ {spec.name} template</button>
+                                {/each}
+                            {/if}
+                        </div>
                         {#each flows as flow (flow.id)}
                             <button class={[{ "active": activeFlowId === flow.id }]} onclick={() => selectFlow(flow.id)}>{flow.name}</button>
                         {/each}
@@ -2676,6 +3279,17 @@
                                     : 'Visually walk the flow graph (no AI calls)'}
                         >⚡ Simulate</button>
                     {/if}
+                    <button
+                        class="flow-btn flow-align"
+                        disabled={nodes.length < 2}
+                        onclick={alignNodes}
+                        title="Auto-align: snaps nodes into straight columns and even out the vertical spacing between them. Nodes in a column must be within 75px of each other horizontally to be affected; the topmost node of each column is the anchor everything aligns to."
+                    >⇹ Align</button>
+                    <button
+                        class="flow-btn flow-refocus"
+                        onclick={refocusView}
+                        title="Refocus: snap the view back onto the nodes and zoom so everything fits the window. Use this if you've scrolled or zoomed far away and lost context."
+                    >⊙ Refocus</button>
                 </div>
             </div>
         </div>
@@ -2782,7 +3396,7 @@
                 style="top: {saveBubbleAnchor.top}px; left: {saveBubbleAnchor.left}px;"
                 onkeydown={onBubbleKeydown}
             >
-                <label class="flow-bubble-label" for="canvas-flow-name">Save as new flow</label>
+                <label class="flow-bubble-label" for="canvas-flow-name">{pendingTemplate ? 'Save template as a flow' : 'Save as new flow'}</label>
                 <input
                     class="flow-bubble-input"
                     id="canvas-flow-name"
@@ -2792,7 +3406,7 @@
                     {@attach focusEditor}
                 />
                 <div class="flow-bubble-buttons">
-                    <button class="label-btn" onclick={() => saveBubbleOpen = false}>Cancel</button>
+                    <button class="label-btn" onclick={() => { saveBubbleOpen = false; pendingTemplate = null; }}>Cancel</button>
                     <button class="label-btn label-yes active" onclick={confirmSaveBubble}>Create</button>
                 </div>
             </div>
@@ -2918,6 +3532,9 @@
         max-width: 260px;
         max-height: 50vh;
         overflow-y: auto;
+        /* Keep the scrollbar off the right edge so it doesn't crowd the
+           clickable rows inside the dropdown (same as the Explorer panel). */
+        padding-right: 6px;
         background: var(--bg-secondary);
         border: 1px solid var(--border);
         border-radius: 6px;
@@ -2943,6 +3560,32 @@
     .flow-dropdown button.active {
         background: var(--bg-tertiary);
         color: var(--accent);
+    }
+
+    /* The "New Flow" collapsible section: distinguished only by a deeper
+       blue than the selection accent, no border or background block. */
+    .flow-dropdown .flow-new-section {
+        margin-bottom: 4px;
+    }
+
+    .flow-dropdown .flow-dropdown-section {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        width: 100%;
+        color: #3b6fd4;
+        font-weight: 600;
+    }
+
+    .flow-dropdown .flow-section-caret {
+        font-size: 10px;
+        color: #3b6fd4;
+    }
+
+    /* Options under the New Flow section are indented as its children. */
+    .flow-dropdown .flow-template-option {
+        padding-left: 16px;
+        color: #3b6fd4;
     }
 
     .flow-actions {
@@ -3016,6 +3659,32 @@
     .flow-simulate:hover:not(:disabled) {
         border-color: var(--warning);
         background: color-mix(in srgb, var(--warning) 22%, var(--bg-tertiary));
+    }
+
+    /* Auto-align action: neutral accent tint, sits right of Simulate. */
+    .flow-align {
+        color: var(--accent);
+        border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+        background: color-mix(in srgb, var(--accent) 12%, var(--bg-tertiary));
+        font-weight: 600;
+    }
+
+    .flow-align:hover:not(:disabled) {
+        border-color: var(--accent);
+        background: color-mix(in srgb, var(--accent) 22%, var(--bg-tertiary));
+    }
+
+    /* Refocus action: red tint (as recorded in the idea), sits right of Align. */
+    .flow-refocus {
+        color: var(--error);
+        border-color: color-mix(in srgb, var(--error) 45%, var(--border));
+        background: color-mix(in srgb, var(--error) 12%, var(--bg-tertiary));
+        font-weight: 600;
+    }
+
+    .flow-refocus:hover:not(:disabled) {
+        border-color: var(--error);
+        background: color-mix(in srgb, var(--error) 22%, var(--bg-tertiary));
     }
 
     .flow-simulate.flow-sim-stop {
@@ -3218,10 +3887,16 @@
         background: #9a7ccb;
         clip-path: polygon(50% 0, 100% 25%, 100% 70%, 50% 100%, 0 70%, 0 25%);
     }
+    .shape-icon.shield.test-icon {
+        background: #5fbf7a;
+    }
     .shape-icon.notch {
         border: none;
         background: #dcc050;
         clip-path: polygon(0 0, 100% 0, 100% 75%, 75% 100%, 0 100%);
+    }
+    .shape-icon.notch.diagnose-icon {
+        background: #5e8ccb;
     }
 
     /* Static sticky indicator: reassures the user that edits are saved. */
@@ -3399,10 +4074,6 @@
         pointer-events: auto;
     }
 
-    .canvas-svg .edge-delete {
-        pointer-events: auto;
-    }
-
     .edge {
         stroke: var(--text-muted);
         stroke-width: 1.5;
@@ -3446,6 +4117,12 @@
         stroke: #4dd0e1;
     }
 
+    /* Fallback (defect loop-back) edges from test nodes to step nodes. */
+    .edge.edge-fallback {
+        stroke: #e6c94b;
+        stroke-dasharray: 6 4;
+    }
+
     .edge-label rect {
         fill: var(--bg-tertiary);
         stroke: var(--border);
@@ -3481,6 +4158,21 @@
 
     .edge-label-parallel text {
         fill: #4dd0e1;
+    }
+
+    .edge-label-fallback rect {
+        stroke: #e6c94b;
+    }
+
+    .edge-label-fallback text {
+        fill: #e6c94b;
+    }
+
+    /* Edge labels act as an extension of their line: hovering shows any
+       tooltip and clicking selects the edge (bringing up the delete ✕). */
+    .edge-label {
+        pointer-events: auto;
+        cursor: pointer;
     }
 
     .edge-label-picker {
@@ -3562,6 +4254,11 @@
         background: #dcc050;
     }
 
+    .shape-diagnose::before {
+        clip-path: polygon(0 0, 100% 0, 100% 75%, 75% 100%, 0 100%);
+        background: #5e8ccb;
+    }
+
     .shape-decision::before {
         clip-path: polygon(50% 0, 100% 50%, 50% 100%, 0 50%);
         background: #f0a35e;
@@ -3570,6 +4267,11 @@
     .shape-review::before {
         clip-path: polygon(50% 0, 78% 10%, 78% 88%, 50% 100%, 22% 88%, 22% 10%);
         background: #9a7ccb;
+    }
+
+    .shape-test::before {
+        clip-path: polygon(50% 0, 78% 10%, 78% 88%, 50% 100%, 22% 88%, 22% 10%);
+        background: #5fbf7a;
     }
 
 
@@ -3615,18 +4317,27 @@
         cursor: pointer;
     }
 
-    .edge-delete {
+    /* Delete-connection button: a DOM element in the zoom layer rendered
+       after the nodes, so it always sits on top — nodes and edge labels can
+       never cover it. Centered on the selected edge's midpoint. */
+    .edge-delete-overlay {
+        position: absolute;
+        width: 20px;
+        height: 20px;
+        border-radius: 50%;
+        background: var(--bg-tertiary);
+        border: 1.5px solid var(--accent);
+        display: flex;
+        align-items: center;
+        justify-content: center;
         cursor: pointer;
+        z-index: 60;
     }
 
-    .edge-delete circle {
-        fill: var(--bg-tertiary);
-        stroke: var(--accent);
-    }
-
-    .edge-delete text {
-        fill: var(--text);
+    .edge-delete-x {
+        color: var(--text);
         font-size: 10px;
+        line-height: 1;
         user-select: none;
     }
 
@@ -3648,11 +4359,10 @@
     }
 
     /* While dragging: skip transitions so per-frame position updates stay
-       smooth. Lift is transform-only (no shadows anywhere on nodes). */
+       smooth. No lift transform — it made aligning nodes confusing. */
     .node.dragging {
         transition: none;
-        transform: translateY(-5px);
-        will-change: left, top, transform;
+        will-change: left, top;
     }
 
     .node:hover {
@@ -3715,8 +4425,12 @@
        base gradient, finish its muted red. */
     .node-input .shape-path { color: var(--success); }
     .node-plan .shape-path { color: #dcc050; }
+    /* Diagnose: a cooler blue-violet — investigation, distinct from Plan's
+       gold and Review's purple. */
+    .node-diagnose .shape-path { color: #5e8ccb; }
     .node-decision .shape-path { color: #f0a35e; }
     .node-review .shape-path { color: #9a7ccb; }
+    .node-test .shape-path { color: #5fbf7a; }
     .node-step .shape-path { color: var(--text-muted); }
     .node-output .shape-path { color: #d98a94; }
 
@@ -3726,12 +4440,18 @@
     .stop-a.type-plan { stop-color: color-mix(in srgb, #dcc050 30%, var(--bg-tertiary)); }
     .stop-b.type-plan { stop-color: color-mix(in srgb, #dcc050 19%, var(--bg-tertiary)); }
     .stop-c.type-plan { stop-color: color-mix(in srgb, #dcc050 12%, var(--bg-tertiary)); }
+    .stop-a.type-diagnose { stop-color: color-mix(in srgb, #5e8ccb 30%, var(--bg-tertiary)); }
+    .stop-b.type-diagnose { stop-color: color-mix(in srgb, #5e8ccb 19%, var(--bg-tertiary)); }
+    .stop-c.type-diagnose { stop-color: color-mix(in srgb, #5e8ccb 12%, var(--bg-tertiary)); }
     .stop-a.type-decision { stop-color: color-mix(in srgb, #f0a35e 32%, var(--bg-tertiary)); }
     .stop-b.type-decision { stop-color: color-mix(in srgb, #f0a35e 21%, var(--bg-tertiary)); }
     .stop-c.type-decision { stop-color: color-mix(in srgb, #f0a35e 13%, var(--bg-tertiary)); }
     .stop-a.type-review { stop-color: color-mix(in srgb, #9a7ccb 30%, var(--bg-tertiary)); }
     .stop-b.type-review { stop-color: color-mix(in srgb, #9a7ccb 19%, var(--bg-tertiary)); }
     .stop-c.type-review { stop-color: color-mix(in srgb, #9a7ccb 12%, var(--bg-tertiary)); }
+    .stop-a.type-test { stop-color: color-mix(in srgb, #5fbf7a 30%, var(--bg-tertiary)); }
+    .stop-b.type-test { stop-color: color-mix(in srgb, #5fbf7a 19%, var(--bg-tertiary)); }
+    .stop-c.type-test { stop-color: color-mix(in srgb, #5fbf7a 12%, var(--bg-tertiary)); }
     /* Step: the old flat gray gradient, as SVG stops. */
     .stop-a.type-step { stop-color: color-mix(in srgb, var(--bg-tertiary) 85%, #fff 4%); }
     .stop-b.type-step { stop-color: var(--bg-tertiary); }
@@ -3745,8 +4465,10 @@
     /* Selected: brighter fill (bump the top stop) + accent stroke. */
     .node-input.selected .stop-a.type-input { stop-color: color-mix(in srgb, var(--success) 32%, var(--bg-tertiary)); }
     .node-plan.selected .stop-a.type-plan { stop-color: color-mix(in srgb, #dcc050 36%, var(--bg-tertiary)); }
+    .node-diagnose.selected .stop-a.type-diagnose { stop-color: color-mix(in srgb, #5e8ccb 36%, var(--bg-tertiary)); }
     .node-decision.selected .stop-a.type-decision { stop-color: color-mix(in srgb, #f0a35e 38%, var(--bg-tertiary)); }
     .node-review.selected .stop-a.type-review { stop-color: color-mix(in srgb, #9a7ccb 36%, var(--bg-tertiary)); }
+    .node-test.selected .stop-a.type-test { stop-color: color-mix(in srgb, #5fbf7a 36%, var(--bg-tertiary)); }
     .node-step.selected .stop-a.type-step { stop-color: color-mix(in srgb, var(--bg-tertiary) 75%, #fff 10%); }
     .node-output.selected .stop-a.type-output { stop-color: color-mix(in srgb, #d98a94 30%, var(--bg-tertiary)); }
 
@@ -3754,8 +4476,10 @@
        shadows. */
     .node-input:hover .shape-path,
     .node-plan:hover .shape-path,
+    .node-diagnose:hover .shape-path,
     .node-decision:hover .shape-path,
     .node-review:hover .shape-path,
+    .node-test:hover .shape-path,
     .node-step:hover .shape-path,
     .node-output:hover .shape-path {
         stroke: var(--accent);
@@ -3763,8 +4487,10 @@
 
     .node-input.selected .shape-path,
     .node-plan.selected .shape-path,
+    .node-diagnose.selected .shape-path,
     .node-decision.selected .shape-path,
     .node-review.selected .shape-path,
+    .node-test.selected .shape-path,
     .node-step.selected .shape-path,
     .node-output.selected .shape-path {
         stroke: var(--accent);
@@ -3834,7 +4560,8 @@
         margin-left: -28px;
     }
 
-    .node-plan {
+    .node-plan,
+    .node-diagnose {
         border: none;
         background: transparent;
         border-radius: 0;
@@ -3842,12 +4569,14 @@
         pointer-events: none;
     }
 
-    .node-plan .node-delete {
+    .node-plan .node-delete,
+    .node-diagnose .node-delete {
         top: 4px;
         right: 4px;
     }
 
-    .node-plan .node-label {
+    .node-plan .node-label,
+    .node-diagnose .node-label {
         font-size: 11px;
     }
 
@@ -3877,7 +4606,8 @@
         margin-left: -50px;
     }
 
-    .node-review {
+    .node-review,
+    .node-test {
         border: none;
         background: transparent;
         border-radius: 0;
@@ -3885,9 +4615,10 @@
         pointer-events: none;
     }
 
-    /* Review nodes only: cap the server dropdown tighter so it stays inside
-       the review shape's sidelines (other node types keep the default). */
-    .node-review .node-server-select {
+    /* Review and test nodes only: cap the server dropdown tighter so it
+       stays inside the shield shape's sidelines (other types keep default). */
+    .node-review .node-server-select,
+    .node-test .node-server-select {
         width: calc(100% - 113px);
     }
 
@@ -3897,17 +4628,20 @@
         width: calc(100% - 58px);
     }
 
-    .node-review .node-delete {
+    .node-review .node-delete,
+    .node-test .node-delete {
         top: 4px;
         right: 41px;
         z-index: 2;
     }
 
-    .node-review .node-label {
+    .node-review .node-label,
+    .node-test .node-label {
         font-size: 11px;
     }
 
-    .node-review .node-instruction {
+    .node-review .node-instruction,
+    .node-test .node-instruction {
         top: 14px;
         left: 50%;
         transform: translateX(-50%);
@@ -3962,7 +4696,8 @@
     .node-decision .node-label {
         margin-top: -8px;
     }
-    .node-plan .node-label {
+    .node-plan .node-label,
+    .node-diagnose .node-label {
         margin-top: -4px;
     }
 
@@ -4028,6 +4763,143 @@
         margin-top: 5px;
         display: flex;
         align-items: center;
+    }
+
+    /* Step node screenshot gear: absolutely positioned directly below the
+       instruction badge (top: 3px, left: 3px, 16x16 → gear sits at top: 22px,
+       left: 3px). It must NOT join the node's flex column — an extra inline
+       row squishes the compact 140x68 step node. Sized to match the
+       instruction badge exactly (16x16, centered glyph). */
+    .step-controls {
+        position: absolute;
+        top: 22px;
+        left: 3px;
+        z-index: 2;
+        display: flex;
+        align-items: center;
+    }
+
+    .step-controls .node-shot-btn {
+        width: 16px;
+        height: 16px;
+        padding: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 4px;
+        font-size: 10px;
+        line-height: 1;
+    }
+
+    /* The Eye: when verification is ON it burns bright; when OFF it stays
+       a dim, watchful slit. */
+    .step-controls .node-shot-btn.active {
+        color: #ff6b35;
+        border-color: color-mix(in srgb, #ff6b35 55%, var(--border));
+        background: color-mix(in srgb, #ff6b35 12%, var(--bg-secondary));
+        text-shadow: 0 0 4px rgba(255, 107, 53, 0.8);
+    }
+
+    /* Test node controls: coverage threshold and Playwright toggle stacked
+       on their own rows, centered like the other inline control rows. */
+    .test-controls {
+        position: relative;
+        z-index: 1;
+        margin-top: 4px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 3px;
+    }
+
+    .test-controls-label {
+        color: var(--text-muted);
+        font-size: 9px;
+        font-weight: 600;
+    }
+
+    .test-threshold {
+        display: flex;
+        align-items: center;
+        gap: 2px;
+        background: color-mix(in srgb, #5fbf7a 8%, var(--bg-secondary));
+        border: 1px solid color-mix(in srgb, #5fbf7a 22%, var(--border));
+        border-radius: 3px;
+        padding: 0 3px;
+    }
+
+    .test-threshold-input {
+        width: 26px;
+        background: transparent;
+        border: none;
+        color: var(--text);
+        font-size: 10px;
+        font-weight: 600;
+        font-family: inherit;
+        text-align: center;
+        outline: none;
+        -moz-appearance: textfield;
+        appearance: textfield;
+    }
+
+    .test-threshold-input::-webkit-outer-spin-button,
+    .test-threshold-input::-webkit-inner-spin-button {
+        -webkit-appearance: none;
+        margin: 0;
+    }
+
+    /* Custom up/down stepper arrows (native spinners hidden above). */
+    .test-step-arrows {
+        display: flex;
+        flex-direction: column;
+        line-height: 1;
+    }
+
+    .test-step-btn {
+        background: transparent;
+        border: none;
+        color: var(--text-muted);
+        font-size: 8px;
+        font-family: inherit;
+        line-height: 1;
+        padding: 1px 2px;
+        cursor: pointer;
+        outline: none;
+        transition: color 0.15s;
+    }
+
+    .test-step-btn:hover {
+        color: #5fbf7a;
+    }
+
+    .node-playwright-btn {
+        background: color-mix(in srgb, #5fbf7a 8%, var(--bg-secondary));
+        border: 1px solid color-mix(in srgb, #5fbf7a 22%, var(--border));
+        border-radius: 3px;
+        color: var(--text-muted);
+        font-size: 9px;
+        font-weight: 600;
+        font-family: inherit;
+        padding: 1px 6px;
+        cursor: pointer;
+        outline: none;
+        opacity: 0.55;
+        line-height: 1.2;
+        transition: opacity 0.15s, background 0.15s, border-color 0.15s;
+    }
+
+    .node-playwright-btn:hover {
+        opacity: 0.85;
+    }
+
+    .node-playwright-btn.active {
+        background: linear-gradient(160deg,
+            color-mix(in srgb, #5fbf7a 45%, var(--bg-secondary)) 0%,
+            color-mix(in srgb, #5fbf7a 28%, var(--bg-secondary)) 100%);
+        border-color: #5fbf7a;
+        color: #5fbf7a;
+        opacity: 1;
+        text-shadow: 0 0 6px color-mix(in srgb, #5fbf7a 70%, transparent);
     }
 
     /* Screenshot-verification gear: muted when off, cyan when active. */
@@ -4212,6 +5084,7 @@
     .node-loop-btn,
     .node-shot-btn,
     .shot-menu,
+    .test-controls,
     .node-instruction {
         pointer-events: auto;
     }

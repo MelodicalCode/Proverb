@@ -1,5 +1,5 @@
 <script>
-    let { title, value = '', value2 = '', subtitle = '', data = [], color = 'var(--accent)', data2 = [], color2 = '', label2 = '', children } = $props();
+    let { title, value = '', value2 = '', subtitle = '', data = [], color = 'var(--accent)', data2 = [], color2 = '', label2 = '', children = undefined } = $props();
 
     const W = 220;
     const H = 60;

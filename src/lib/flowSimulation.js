@@ -3,7 +3,10 @@
 export async function simulateFlowPass({ nodes, edges, delay, onUpdate, isRunning = () => true, random = Math.random }) {
     const byId = new Map(nodes.map(node => [node.id, node]));
     const outgoing = new Map(nodes.map(node => [node.id, []]));
+    // Fallback (loop-back) edges are defect routing, not forward traversal:
+    // the simulation walks normal edges only.
     for (const edge of edges) {
+        if (edge.fallback === true) continue;
         if (byId.has(edge.to)) outgoing.get(edge.from)?.push(edge);
     }
     const start = nodes.find(node => node.type === 'input');

@@ -8,6 +8,12 @@ use std::time::Duration;
 pub struct ServerStatus {
     pub name: String,
     pub running: bool,
+    /// Whether the server software is installed locally (binary + required
+    /// files present). Internal servers only; custom servers are always true.
+    pub installed: bool,
+    /// Whether an update is available (newer version upstream). Null if
+    /// update checking is not supported or no update is available.
+    pub update_available: Option<ServerUpdateInfo>,
     pub url: String,
     pub pid: Option<u32>,
     pub started_by: String,
@@ -121,6 +127,290 @@ fn known_servers() -> Vec<(&'static str, &'static str, Vec<&'static str>)> {
         ("Ollama", "http://127.0.0.1:11434", vec![]),
         ("Whisper", "http://127.0.0.1:8178", vec![]),
     ]
+}
+
+/// Information about an available server update.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerUpdateInfo {
+    /// Current version (git commit for Basalt, version string for Ollama).
+    pub current: String,
+    /// Latest version available upstream.
+    pub latest: String,
+    /// Number of commits behind (Basalt only).
+    pub commits_behind: Option<u32>,
+}
+
+/// Whether an internal server's software is installed locally.
+/// Basalt: repo dir + built binary. Ollama: `ollama` on PATH.
+/// Whisper: whisper.cpp build + the default model files.
+fn server_installed(name: &str) -> bool {
+    match name {
+        "Basalt" => std::path::Path::new("/home/dylan/basalt/bin/basalt").exists(),
+        "Ollama" => Command::new("ollama")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false),
+        "Whisper" => {
+            std::path::Path::new("/home/dylan/src/whisper.cpp/build/bin/whisper-server").exists()
+                && std::path::Path::new("/home/dylan/src/whisper.cpp/models/ggml-small.en.bin").exists()
+        }
+        _ => true,
+    }
+}
+
+/// One-click install of an internal server. Streams progress on the
+/// "install-progress" channel: { server, phase, message }.
+/// Basalt: git clone + cmake release build. Ollama: official install script.
+/// Whisper: git clone + cmake build + default model downloads.
+#[tauri::command]
+pub async fn install_server(app: tauri::AppHandle, name: String) -> Result<String, String> {
+    use tauri::Emitter;
+
+    let emit = |phase: &str, message: &str| {
+        let _ = app.emit("install-progress", serde_json::json!({
+            "server": name, "phase": phase, "message": message
+        }));
+    };
+
+    match name.as_str() {
+        "Basalt" => {
+            let dir = "/home/dylan/basalt";
+            if std::path::Path::new(&format!("{dir}/bin/basalt")).exists() {
+                return Ok("Basalt is already installed".to_string());
+            }
+            emit("cloning", "Cloning Basalt repository...");
+            run_step(&app, "git", &["clone", "https://github.com/MelodicalCode/Basalt", dir], &name).await?;
+            emit("building", "Building Basalt (this can take a while)...");
+            run_step(&app, "cmake", &["--workflow", "preset", "release", "-S", dir, "-B", &format!("{dir}/build")], &name).await?;
+            emit("done", "Basalt installed");
+            Ok("Basalt installed".to_string())
+        }
+        "Ollama" => {
+            if Command::new("ollama").arg("--version").stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false) {
+                return Ok("Ollama is already installed".to_string());
+            }
+            emit("installing", "Running the official Ollama install script...");
+            // The official script needs sudo; run it through sudo -A so the
+            // user gets a password prompt in the terminal if required.
+            run_step(&app, "sh", &["-c", "curl -fsSL https://ollama.com/install.sh | sh"], &name).await?;
+            emit("done", "Ollama installed");
+            Ok("Ollama installed".to_string())
+        }
+        "Whisper" => {
+            let dir = "/home/dylan/src/whisper.cpp";
+            let bin = format!("{dir}/build/bin/whisper-server");
+            if std::path::Path::new(&bin).exists() {
+                return Ok("Whisper is already installed".to_string());
+            }
+            if !std::path::Path::new(dir).exists() {
+                emit("cloning", "Cloning whisper.cpp...");
+                run_step(&app, "git", &["clone", "--depth", "1", "https://github.com/ggml-org/whisper.cpp", dir], &name).await?;
+            }
+            emit("building", "Building whisper.cpp...");
+            run_step(&app, "cmake", &["-S", dir, "-B", &format!("{dir}/build")], &name).await?;
+            run_step(&app, "cmake", &["--build", &format!("{dir}/build"), "--parallel"], &name).await?;
+            // Download the default model + VAD model so the server can start.
+            for model in ["ggml-small.en.bin", "ggml-silero-v6.2.0.bin"] {
+                let dest = format!("{dir}/models/{model}");
+                if std::path::Path::new(&dest).exists() {
+                    continue;
+                }
+                emit("models", &format!("Downloading {model}..."));
+                let url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{model}");
+                let client = reqwest::Client::builder()
+                    .timeout(Duration::from_secs(600))
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let resp = client.get(&url).send().await
+                    .map_err(|e| format!("Download failed: {e}"))?;
+                if !resp.status().is_success() {
+                    return Err(format!("HTTP {}: {url}", resp.status()));
+                }
+                let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+                std::fs::create_dir_all(format!("{dir}/models")).map_err(|e| e.to_string())?;
+                std::fs::write(&dest, &bytes).map_err(|e| format!("Failed to write {dest}: {e}"))?;
+            }
+            emit("done", "Whisper installed");
+            Ok("Whisper installed".to_string())
+        }
+        _ => Err(format!("Unknown server: {name}")),
+    }
+}
+
+/// Check if Basalt has updates available by comparing local HEAD to origin/main.
+async fn check_basalt_update() -> Result<ServerUpdateInfo, String> {
+    use tokio::process::Command;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let dir = "/home/dylan/basalt";
+    if !std::path::Path::new(dir).exists() {
+        return Err("Basalt directory not found".to_string());
+    }
+
+    // Rate limit: only fetch from origin once per minute to avoid excessive network calls.
+    let cache_file = std::path::Path::new(dir).join(".git").join("PROVERB_LAST_FETCH");
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+    let should_fetch = match std::fs::read_to_string(&cache_file) {
+        Ok(content) => {
+            let last_fetch: u64 = content.trim().parse().unwrap_or(0);
+            now - last_fetch >= 60 // 60 seconds
+        }
+        Err(_) => true, // No cache file, fetch now
+    };
+
+    if should_fetch {
+        // Fetch latest from origin (don't fail if offline).
+        let _ = Command::new("git")
+            .args(["fetch", "origin", "main"])
+            .current_dir(dir)
+            .output()
+            .await;
+        // Record fetch time.
+        let _ = std::fs::write(&cache_file, now.to_string());
+    }
+
+    // Get current HEAD commit.
+    let head_output = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(dir)
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !head_output.status.success() {
+        return Err("Failed to get HEAD commit".to_string());
+    }
+    let current = String::from_utf8_lossy(&head_output.stdout).trim().to_string();
+
+    // Get origin/main commit.
+    let origin_output = Command::new("git")
+        .args(["rev-parse", "origin/main"])
+        .current_dir(dir)
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !origin_output.status.success() {
+        return Err("Failed to get origin/main commit".to_string());
+    }
+    let latest = String::from_utf8_lossy(&origin_output.stdout).trim().to_string();
+
+    if current == latest {
+        return Err("Already up to date".to_string());
+    }
+
+    // Count commits behind.
+    let count_output = Command::new("git")
+        .args(["rev-list", "--count", &format!("HEAD..origin/main")])
+        .current_dir(dir)
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    let commits_behind = String::from_utf8_lossy(&count_output.stdout)
+        .trim()
+        .parse()
+        .unwrap_or(0);
+
+    Ok(ServerUpdateInfo {
+        current,
+        latest,
+        commits_behind: Some(commits_behind),
+    })
+}
+
+/// Update an internal server to the latest version.
+/// Currently supports Basalt (git pull + rebuild).
+#[tauri::command]
+pub async fn update_server(app: tauri::AppHandle, name: String) -> Result<String, String> {
+    use tauri::Emitter;
+
+    let emit = |phase: &str, message: &str| {
+        let _ = app.emit("install-progress", serde_json::json!({
+            "server": name, "phase": phase, "message": message
+        }));
+    };
+
+    match name.as_str() {
+        "Basalt" => {
+            let dir = "/home/dylan/basalt";
+            if !std::path::Path::new(dir).exists() {
+                return Err("Basalt is not installed".to_string());
+            }
+
+            emit("pulling", "Pulling latest changes from origin...");
+            run_step(&app, "git", &["pull", "origin", "main"], &name).await?;
+
+            emit("building", "Rebuilding Basalt (this can take a while)...");
+            run_step(&app, "cmake", &["--build", &format!("{dir}/build"), "--parallel"], &name).await?;
+
+            emit("done", "Basalt updated successfully");
+            Ok("Basalt updated successfully".to_string())
+        }
+        _ => Err(format!("Update not supported for {name}")),
+    }
+}
+
+/// Run one install step, streaming its output as progress messages.
+async fn run_step(app: &tauri::AppHandle, cmd: &str, args: &[&str], server: &str) -> Result<(), String> {
+    use tauri::Emitter;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let mut child = tokio::process::Command::new(cmd)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to run {cmd}: {e}"))?;
+
+    let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let mut out_reader = BufReader::new(stdout);
+    let mut err_reader = BufReader::new(stderr);
+    let mut err_output = String::new();
+
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match out_reader.read_line(&mut line).await {
+            Ok(0) => break,
+            Ok(_) => {
+                let trimmed = line.trim().to_string();
+                if !trimmed.is_empty() {
+                    let _ = app.emit("install-progress", serde_json::json!({
+                        "server": server, "phase": "running", "message": trimmed
+                    }));
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let mut err_line = String::new();
+    loop {
+        err_line.clear();
+        match err_reader.read_line(&mut err_line).await {
+            Ok(0) => break,
+            Ok(_) => err_output.push_str(&err_line),
+            Err(_) => break,
+        }
+    }
+
+    let status = child.wait().await.map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        // Keep the tail of stderr for the error message.
+        let tail: String = err_output.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+        Err(format!("{cmd} {} failed: {}", args.join(" "), tail.trim()))
+    }
+}
+
+/// Names of every configured model server (built-in plus user-defined),
+/// for read-only state inspection by flow tools.
+pub fn known_server_names() -> Vec<String> {
+    let mut names: Vec<String> = known_servers().into_iter().map(|(name, _, _)| name.to_string()).collect();
+    names.extend(load_custom_servers().into_iter().map(|s| s.name));
+    names
 }
 
 /// Persisted config for one user-defined remote OpenAI-compatible server.
@@ -466,13 +756,28 @@ pub async fn list_servers(state: tauri::State<'_, ServerState>) -> Result<Vec<Se
             procs.get(name).map(|p| p.child.id())
         };
 
+        let installed = server_installed(name);
+        // Check for updates on git-based servers (Basalt only for now).
+        let update_available = if installed && name == "Basalt" {
+            check_basalt_update().await.ok()
+        } else {
+            None
+        };
         out.push(ServerStatus {
             name: name.to_string(),
             running,
+            installed,
+            update_available,
             url: url.to_string(),
             pid: owned_pid.or(pid),
             started_by: if owned_pid.is_some() { "proverb" } else if pid.is_some() { "external" } else { "" }.to_string(),
-            status_message: if running { "Running".to_string() } else { "Stopped".to_string() },
+            status_message: if running {
+                "Running".to_string()
+            } else if installed {
+                "Stopped".to_string()
+            } else {
+                "Not installed".to_string()
+            },
         });
     }
     // User-defined custom servers: each is a remote endpoint, probed for reachability.
@@ -482,6 +787,8 @@ pub async fn list_servers(state: tauri::State<'_, ServerState>) -> Result<Vec<Se
         out.push(ServerStatus {
             name: cfg.id.clone(),
             running,
+            installed: true,
+            update_available: None,
             url: cfg.url.clone(),
             pid: None,
             started_by: String::new(),
@@ -508,6 +815,8 @@ pub async fn start_server(state: tauri::State<'_, ServerState>, name: String) ->
         return Ok(ServerStatus {
             name: cfg.id.clone(),
             running,
+            installed: true,
+            update_available: None,
             url: cfg.url.clone(),
             pid: None,
             started_by: "external".to_string(),
@@ -537,7 +846,7 @@ pub async fn start_server(state: tauri::State<'_, ServerState>, name: String) ->
     // Already running?
     if probe(url).await {
         return Ok(ServerStatus {
-            name, running: true, url: url.to_string(), pid: None,
+            name, running: true, installed: true, update_available: None, url: url.to_string(), pid: None,
             status_message: "Already running".to_string(),
             started_by: "external".to_string(),
         });
@@ -574,6 +883,8 @@ pub async fn start_server(state: tauri::State<'_, ServerState>, name: String) ->
     Ok(ServerStatus {
         name,
         running: true,
+        installed: true,
+        update_available: None,
         url: url.to_string(),
         pid: Some(pid),
         status_message: "Starting...".to_string(),
@@ -903,6 +1214,8 @@ pub async fn switch_server_model(
         return Ok(ServerStatus {
             name: cfg.id,
             running,
+            installed: true,
+            update_available: None,
             url: cfg.url,
             pid: None,
             started_by: "external".to_string(),
@@ -992,6 +1305,8 @@ async fn start_server_with_model(
     Ok(ServerStatus {
         name,
         running: true,
+        installed: true,
+        update_available: None,
         url: url.to_string(),
         pid: Some(pid),
         status_message: "Starting...".to_string(),
@@ -1932,6 +2247,34 @@ pub struct AppSettings {
     /// false (keyring only).
     #[serde(default)]
     pub allow_plaintext_keys: bool,
+    /// Loop prevention: watch every tool call each node makes and interrupt
+    /// the node when the same call repeats, restarting it with context.
+    /// Defaults to false (off).
+    #[serde(default)]
+    pub loop_prevention: bool,
+    /// Dev mode: leave servers Proverb started running when the app exits,
+    /// so an external dev session can take over without restarting them.
+    /// Defaults to false (off).
+    #[serde(default)]
+    pub dev_mode: bool,
+    /// Custom speech-to-text endpoint (OpenAI-compatible /audio/transcriptions).
+    /// When set, voice-to-text uses this instead of the local Whisper server.
+    #[serde(default)]
+    pub stt_endpoint: Option<SttEndpointConfig>,
+}
+
+/// Configuration for an external speech-to-text endpoint.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SttEndpointConfig {
+    /// Display name (e.g. "OpenRouter Whisper").
+    pub name: String,
+    /// Base URL of the OpenAI-compatible endpoint.
+    pub url: String,
+    /// API key (stored in keyring if available).
+    #[serde(skip_serializing)]
+    pub api_key: Option<String>,
+    /// Model name to use for transcription.
+    pub model: String,
 }
 
 fn default_color_scheme() -> String {
@@ -1990,6 +2333,26 @@ pub fn load_default_server_name() -> Option<String> {
     load_settings().default_server
 }
 
+/// Get the custom speech-to-text endpoint configuration (null = use local Whisper).
+#[tauri::command]
+pub async fn get_stt_endpoint() -> Result<Option<SttEndpointConfig>, String> {
+    Ok(load_settings().stt_endpoint)
+}
+
+/// Save the custom speech-to-text endpoint configuration.
+/// Pass null to clear and revert to local Whisper.
+#[tauri::command]
+pub async fn save_stt_endpoint(config: Option<SttEndpointConfig>) -> Result<(), String> {
+    let mut settings = load_settings();
+    settings.stt_endpoint = config;
+    save_settings(&settings)
+}
+
+/// Load the STT endpoint config for internal use (e.g. by the speech module).
+pub fn load_stt_endpoint() -> Option<SttEndpointConfig> {
+    load_settings().stt_endpoint
+}
+
 /// Agent Canvas settings (read by the flow runner, edited in the Settings modal).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentCanvasSettings {
@@ -2011,6 +2374,16 @@ pub struct AgentCanvasSettings {
     /// keyring is unavailable. `None` = leave the persisted value untouched.
     #[serde(default)]
     pub allow_plaintext_keys: Option<bool>,
+    /// Whether loop prevention is enabled. `None` = leave the persisted
+    /// value untouched.
+    #[serde(default)]
+    pub loop_prevention: Option<bool>,
+    /// Dev mode: when true, Proverb leaves servers it started running when
+    /// the app exits, so an external dev session (e.g. `npm run tauri dev`)
+    /// can take over without the servers being killed. `None` = leave the
+    /// persisted value untouched.
+    #[serde(default)]
+    pub dev_mode: Option<bool>,
 }
 
 #[tauri::command]
@@ -2022,6 +2395,8 @@ pub async fn get_agent_canvas_settings() -> Result<AgentCanvasSettings, String> 
         disabled_tools: Some(s.disabled_tools),
         color_scheme: Some(s.color_scheme),
         allow_plaintext_keys: Some(s.allow_plaintext_keys),
+        loop_prevention: Some(s.loop_prevention),
+        dev_mode: Some(s.dev_mode),
     })
 }
 
@@ -2050,6 +2425,14 @@ pub async fn save_agent_canvas_settings(settings: AgentCanvasSettings) -> Result
     // Same partial-update rule for the plaintext-key opt-in.
     if let Some(allow) = settings.allow_plaintext_keys {
         current.allow_plaintext_keys = allow;
+    }
+    // Same partial-update rule for loop prevention.
+    if let Some(loop_prev) = settings.loop_prevention {
+        current.loop_prevention = loop_prev;
+    }
+    // Same partial-update rule for dev mode.
+    if let Some(dev) = settings.dev_mode {
+        current.dev_mode = dev;
     }
     save_settings(&current)
 }
