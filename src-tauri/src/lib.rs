@@ -10,6 +10,7 @@ mod automation;
 mod terminal;
 mod canvas;
 mod flow_runner;
+mod chat_tools;
 mod coverage;
 #[cfg(all(test, target_os = "linux"))]
 mod diagnose_integration_tests;
@@ -97,6 +98,14 @@ pub fn run() {
             }
             window_state::install(app)?;
 
+            // Sweep screenshot folders orphaned by previous crashes: any
+            // session folder not backed by a database row is stale.
+            {
+                let state = app.state::<std::sync::Arc<session::SessionState>>();
+                let known = state.all_session_ids();
+                tools::screenshot::cleanup_orphaned_screenshots(&known);
+            }
+
             // Dev-only: Tauri webviews on Linux don't get browser-style
             // reload shortcuts (Ctrl+R / F5), so register them explicitly.
             #[cfg(debug_assertions)]
@@ -128,6 +137,14 @@ pub fn run() {
             tools::browser::browser_readiness,
             tools::browser::setup_browser_dependencies,
             tools::browser::cancel_browser_setup,
+            // PDF export (headless Chromium via the browser tooling stack)
+            tools::pdf::export_message_pdf,
+            tools::pdf::export_session_pdf,
+            // Ephemeral chat image presentation
+            tools::image_store::list_session_images,
+            tools::image_store::read_session_image,
+            tools::image_store::save_session_image,
+            tools::image_store::write_image_file,
             // Session commands
             session::create_session,
             session::list_sessions,
@@ -163,6 +180,7 @@ pub fn run() {
             server::download_server_model,
             server::install_server,
             server::update_server,
+            server::get_server_update_log,
             server::fetch_available_models,
             server::get_server_config,
             server::save_server_config,
@@ -211,6 +229,7 @@ pub fn run() {
             flow_runner::resolve_plan_approval,
             flow_runner::resolve_user_confirmation,
             flow_runner::resolve_instruction_proposal,
+            flow_runner::resolve_sudo_request,
             // Terminal
             terminal::spawn_terminal,
             terminal::write_terminal,

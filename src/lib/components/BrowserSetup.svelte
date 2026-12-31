@@ -54,9 +54,29 @@
 
 <section aria-label="Browser tooling">
     <h5>Browser tooling</h5>
+    <p class="desc">Powers the <code>browser_check</code> agent tool (headless page inspection). Agents can't use it until everything below is ready — the tool is hidden from them otherwise.</p>
     {#if status}
-        <p role="status">{status.ready ? 'Ready' : 'Setup needed'} · Node.js: {status.node ? 'found' : 'missing'} · npm: {status.npm ? 'found' : 'missing'} · Playwright: {status.playwright ? 'found' : 'missing'} · Chromium: {status.chromium ? 'found' : 'missing'}</p>
-        <p>{status.instructions}</p>
+        <ul class="checklist">
+            <li class={status.node ? 'ok' : 'bad'}>
+                <span class="mark">{status.node ? '✓' : '✗'}</span> Node.js
+                {#if !status.node}<span class="hint">— install Node.js LTS from nodejs.org, then restart Proverb</span>{/if}
+            </li>
+            <li class={status.npm ? 'ok' : 'bad'}>
+                <span class="mark">{status.npm ? '✓' : '✗'}</span> npm
+                {#if !status.npm}<span class="hint">— comes with Node.js</span>{/if}
+            </li>
+            <li class={status.playwright ? 'ok' : 'bad'}>
+                <span class="mark">{status.playwright ? '✓' : '✗'}</span> Playwright
+                {#if !status.playwright}<span class="hint">— installed by the setup button below</span>{/if}
+            </li>
+            <li class={status.chromium ? 'ok' : 'bad'}>
+                <span class="mark">{status.chromium ? '✓' : '✗'}</span> Chromium
+                {#if !status.chromium}<span class="hint">— downloaded by the setup button below</span>{/if}
+            </li>
+        </ul>
+        <p class={status.ready ? 'ready' : 'needs-setup'} role="status">
+            {status.ready ? '✓ Ready — browser_check is available to agents.' : 'Setup needed — browser_check is disabled until setup completes.'}
+        </p>
         <p class="path">Install location: {status.installPath}</p>
         {#if busy || status.installing || status.progress}
             <p role="status">{busy && !status.installing ? 'Starting approved setup…' : status.progress || 'Setup is running…'}</p>
@@ -79,9 +99,19 @@
 </section>
 
 <style>
-    section { border-bottom: 1px solid var(--border); padding: 12px 0; }
+    section { padding: 12px 0 0; }
     h5 { margin: 0 0 8px; font-size: 13px; }
     p { font-size: 12px; line-height: 1.5; margin: 6px 0; }
+    .desc { color: var(--text-muted); }
+    .desc code { font-size: 11px; background: var(--bg-tertiary); padding: 1px 4px; border-radius: 3px; }
+    .checklist { list-style: none; margin: 8px 0; padding: 0; font-size: 12px; }
+    .checklist li { display: flex; align-items: baseline; gap: 6px; padding: 2px 0; }
+    .checklist .mark { font-weight: 700; width: 14px; text-align: center; }
+    .checklist li.ok .mark { color: var(--success); }
+    .checklist li.bad .mark { color: var(--error); }
+    .checklist .hint { color: var(--text-muted); font-size: 11px; }
+    .ready { color: var(--success); }
+    .needs-setup { color: var(--warning); }
     .path, .error { overflow-wrap: anywhere; white-space: pre-wrap; }
     .error { color: var(--error); }
     .confirmation { padding: 8px; border: 1px solid var(--warning); border-radius: 4px; }

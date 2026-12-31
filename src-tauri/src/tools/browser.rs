@@ -10,8 +10,8 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 
 #[path = "browser_setup.rs"]
-mod setup;
-pub use setup::BrowserReadiness;
+pub(super) mod setup;
+pub use setup::{browser_tooling_ready, BrowserReadiness};
 
 #[tauri::command]
 pub async fn browser_readiness() -> Result<BrowserReadiness, String> {
@@ -84,6 +84,13 @@ pub async fn browser_check(
         .map_err(|e| format!("Cannot create screenshot directory: {e}"))?;
     let shot_path = dir.join(format!("browser-{}.png", uuid::Uuid::new_v4()));
 
+    // Single source of truth for browser dependency readiness: the same
+    // check gates the tool lists, the PDF export, and this execution path.
+    if !setup::browser_tooling_ready() {
+        return Err(
+            "Browser tooling is not set up. Open Settings → Browser tooling to install it.".into(),
+        );
+    }
     let node = which_node()?;
 
     let actions_json = serde_json::to_string(actions).unwrap_or_else(|_| "[]".to_string());

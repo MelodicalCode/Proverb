@@ -51,6 +51,8 @@ export const api = {
     installServer: (name) => invoke('install_server', { name }),
     /** @param {string} name */
     updateServer: (name) => invoke('update_server', { name }),
+    /** @param {string} name */
+    getServerUpdateLog: (name) => invoke('get_server_update_log', { name }),
     fetchAvailableModels: (name) => invoke('fetch_available_models', { name }),
     getServerConfig: (name) => invoke('get_server_config', { name }),
     saveServerConfig: (name, config) => invoke('save_server_config', { name, config }),
@@ -88,6 +90,19 @@ export const api = {
     getActiveFlowId: () => invoke('get_active_flow_id'),
     exportFlow: (id, path) => invoke('export_flow', { id, path }),
     importFlow: (path) => invoke('import_flow', { path }),
+    /** @param {string} html @param {string} path */
+    exportMessagePdf: (html, path) => invoke('export_message_pdf', { html, path }),
+    /** @param {string | null} sessionId @param {string} html @param {string | null} filename */
+    exportSessionPdf: (sessionId, html, filename) => invoke('export_session_pdf', { sessionId, html, filename }),
+    /** Ephemeral chat images: metadata list, base64 data URL, and registration. */
+    /** @param {string} sessionId */
+    listSessionImages: (sessionId) => invoke('list_session_images', { sessionId }),
+    /** @param {string} sessionId @param {string} imageId */
+    readSessionImage: (sessionId, imageId) => invoke('read_session_image', { sessionId, imageId }),
+    /** @param {string} sessionId @param {string} path @param {string | null} source */
+    saveSessionImage: (sessionId, path, source = null) => invoke('save_session_image', { sessionId, path, source }),
+    /** @param {string} path @param {string} base64 */
+    writeImageFile: (path, base64) => invoke('write_image_file', { path, base64 }),
     runFlow: (flowId, userMessage = null, sessionId = null) => invoke('run_flow', { flowId, userMessage, sessionId }),
     stopFlow: (flowId) => invoke('stop_flow', { flowId }),
     stopChat: (sessionId) => invoke('stop_chat', { sessionId }),
@@ -133,6 +148,15 @@ export const api = {
      *   appended alongside the proposal. On rejection: redirect feedback.
      */
     resolveInstructionProposal: (id, approved, feedback = null) => invoke('resolve_instruction_proposal', { id, approved, feedback }),
+    /**
+     * Answer a pending sudo password request raised by the run_command sudo
+     * gate. The password is delivered only to the spawned `sudo -S` child's
+     * stdin — never shown to the agent, never persisted.
+     * @param {string} id - The sudo request id.
+     * @param {string | null} password - The user-typed password, or null to
+     *   cancel (the backend reports BLOCKED to the agent).
+     */
+    resolveSudoRequest: (id, password) => invoke('resolve_sudo_request', { id, password }),
 
     // Terminal
     spawnTerminal: (cols, rows) => invoke('spawn_terminal', { cols, rows }),

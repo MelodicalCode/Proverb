@@ -1,7 +1,22 @@
 <script>
     import { state as app } from '$lib/stores/app.svelte.js';
+    import { invoke } from '@tauri-apps/api/core';
+    import { onMount } from 'svelte';
 
     let { onSettingsClick, colorScheme = 'tokyo-night', colorSchemes = [], devMode = false, onDevModeToggle = null } = $props();
+
+    // Browser tooling readiness: when incomplete, the center of the status bar
+    // shows an amber nudge pointing at Settings → Browser tooling.
+    let browserReady = $state(true);
+    onMount(async () => {
+        try {
+            const status = await invoke('browser_readiness');
+            browserReady = !!status?.ready;
+        } catch (e) {
+            // Probe failure shouldn't nag the user; assume ready.
+            browserReady = true;
+        }
+    });
 </script>
 
 <div class="status-bar">
@@ -9,6 +24,13 @@
         <span class="label">Status:</span>
         <span class={["status-dot", { "busy": app.processing }]} title={app.processing ? 'Processing' : 'Idle'}></span>
     </div>
+    <div style="flex: 1;"></div>
+    {#if !browserReady}
+        <button class="browser-tooling-nudge" onclick={onSettingsClick}
+            title="Open Settings to set up browser tooling">
+            ⚠ Browser tooling missing — open Settings to install it
+        </button>
+    {/if}
     <div style="flex: 1;"></div>
     {#if onDevModeToggle}
     <label class="dev-mode-toggle" title="Dev mode: servers Proverb started keep running when the app exits, so an external dev session can take over">
@@ -59,6 +81,19 @@
     }
     .theme-name {
         color: var(--text-muted);
+    }
+    .browser-tooling-nudge {
+        background: transparent;
+        border: none;
+        color: var(--warning);
+        font-size: 12px;
+        cursor: pointer;
+        padding: 2px 8px;
+        border-radius: 4px;
+        white-space: nowrap;
+    }
+    .browser-tooling-nudge:hover {
+        background: var(--bg-tertiary);
     }
     .dev-mode-toggle {
         display: flex;

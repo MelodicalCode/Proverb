@@ -5,8 +5,10 @@
     import { updatePendingPrompts, removePendingPrompt } from '$lib/flowPrompts.js';
     import { onMount, onDestroy } from 'svelte';
     import { listen } from '@tauri-apps/api/event';
+    import { save as saveFileDialog } from '@tauri-apps/plugin-dialog';
     import { marked } from 'marked';
     import DOMPurify from 'dompurify';
+    import { openPath } from '@tauri-apps/plugin-opener';
     import hljs from 'highlight.js/lib/common';
     import csharp from 'highlight.js/lib/languages/csharp';
     import python from 'highlight.js/lib/languages/python';
@@ -45,6 +47,13 @@
     marked.use({
         renderer: {
             code({ text, lang }) {
+                // Skip syntax highlighting for plain/unlabeled blocks that are
+                // just a filesystem path: hljs would shatter the path into
+                // token spans, breaking file-path linkification.
+                if (!lang && FILE_PATH_RE.test(text.trim())) {
+                    FILE_PATH_RE.lastIndex = 0;
+                    return `<pre><code>${text.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]))}</code></pre>`;
+                }
                 if (lang && hljs.getLanguage(lang)) {
                     try {
                         return `<pre><code class="hljs language-${lang}">${hljs.highlight(text, { language: lang }).value}</code></pre>`;
@@ -69,6 +78,83 @@
         if (markdownCache.size > 200) markdownCache.clear();
         markdownCache.set(text, html);
         return html;
+    }
+
+    /**
+     * File-path clickability: after markdown renders, wrap absolute filesystem
+     * paths in clickable elements so the user can open the path's parent folder
+     * in the system file manager. Inline code and code blocks are included too
+     * (agents usually put paths in inline code); only real links are skipped.
+     */
+    const FILE_PATH_RE = /(?<!["'=\w/~.])(~\/[A-Za-z0-9._\-\/]+|\/(?:home|usr|tmp|var|etc|opt|srv)\/[A-Za-z0-9._\-\/]+|[A-Za-z]:\\(?:[^\s<>"'`|]+\\)+[A-Za-z0-9._\-]+)/g;
+
+    function linkifyFilePaths(root) {
+        if (!root) return;
+        const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        const targets = [];
+        while (walker.nextNode()) {
+            const node = walker.currentNode;
+            // Skip text inside real links; code blocks/inline code ARE scanned.
+            const parent = node.parentElement;
+            if (!parent || parent.closest('a')) continue;
+            if (FILE_PATH_RE.test(node.textContent)) {
+                FILE_PATH_RE.lastIndex = 0;
+                targets.push(node);
+            }
+        }
+        for (const node of targets) {
+            const frag = document.createDocumentFragment();
+            let last = 0;
+            const text = node.textContent;
+            FILE_PATH_RE.lastIndex = 0;
+            let m;
+            while ((m = FILE_PATH_RE.exec(text)) !== null) {
+                if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+                const el = document.createElement('span');
+                el.className = 'file-path-link';
+                el.textContent = m[0];
+                el.title = 'Click to open the containing folder';
+                el.dataset.filePath = m[0];
+                frag.appendChild(el);
+                last = m.index + m[0].length;
+            }
+            if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+            node.replaceWith(frag);
+        }
+    }
+
+    /** Open a path's parent directory in the system file manager. */
+    async function openFilePath(path) {
+        if (!path) return;
+        // Expand a leading ~ to the user's home directory.
+        if (path.startsWith('~')) {
+            try {
+                const home = await api.getHomeDir();
+                path = home + path.slice(1);
+            } catch (e) {
+                console.error('Failed to resolve home directory:', e);
+                messages = [...messages, { role: 'error', content: `Could not resolve "~" in path: ${path}`, timestamp: Date.now() }];
+                return;
+            }
+        }
+        // Open the containing folder, never the file itself.
+        const parent = path.replace(/[\\/][^\\/]*$/, '') || '.';
+        try {
+            await openPath(parent);
+        } catch (e) {
+            console.error('Failed to open folder:', e);
+            messages = [...messages, { role: 'error', content: `Could not open folder "${parent}": ${e}`, timestamp: Date.now() }];
+        }
+    }
+
+    /** Delegated click handler: file-path links inside rendered markdown. */
+    function onMessagesClick(e) {
+        const el = e.target.closest?.('.file-path-link');
+        if (el?.dataset.filePath) {
+            e.preventDefault();
+            e.stopPropagation();
+            openFilePath(el.dataset.filePath);
+        }
     }
 
 
@@ -241,6 +327,14 @@
         serverPickerOpen = false;
         flowPickerOpen = false;
         toolPickerOpen = false;
+        // Refresh dependency availability each time the picker opens so the
+        // ⛔ flags match the current browser-tooling state (the backend's
+        // browser_tooling_ready check is the single source of truth).
+        if (chatToolPickerOpen) {
+            api.listToolDefinitions()
+                .then(defs => { chatToolDefs = defs || []; })
+                .catch(e => console.error('Failed to refresh tool definitions:', e));
+        }
     }
 
     /** @param {Record<string, unknown>} patch */
@@ -284,8 +378,11 @@
     }
 
     function chatToolsLabel() {
-        const total = chatToolDefs.length;
-        const enabled = total - chatDisabledTools.size;
+        // Tools with missing dependencies are not usable, so they don't count
+        // toward the enabled total.
+        const usable = chatToolDefs.filter(t => t.available !== false);
+        const total = usable.length;
+        const enabled = usable.filter(t => !chatDisabledTools.has(t.name)).length;
         if (chatDisabledTools.size === 0) return 'Allowed tools';
         return `${enabled}/${total} tools`;
     }
@@ -585,8 +682,12 @@
         }
     }
 
-    /** @type {{ id?: number, role: string, content: string, timestamp?: number, forwardedFrom?: string | null, forwarded?: boolean, forwardedCount?: number, forwardedTo?: string[] }[]} */
+    /** @type {{ id?: number, role: string, content: string, timestamp?: number, forwardedFrom?: string | null, forwarded?: boolean, forwardedCount?: number, forwardedTo?: string[], imageIds?: string[], hadImages?: boolean }[]} */
     let messages = $state([]);
+    /** Image ids captured during the current run, attached to the final
+     *  response bubble so the finished reply can carry the screenshots. */
+    /** @type {string[]} */
+    let runImageIds = $state([]);
     let sending = $state(false);
     let streamingContent = $state('');
     /** @type {HTMLElement | null} */
@@ -615,10 +716,25 @@
     let unlistenUserConfirmation = null;
     /** @type {(() => void) | null} */
     let unlistenInstructionProposal = null;
+    /** @type {(() => void) | null} */
+    let unlistenSudoRequest = null;
+    // Regular-chat (non-flow) tool activity: inline lines rendered between
+    // the user message and the assistant response bubble, plus inline image
+    // thumbnails captured by chat tools during the current turn.
+    /** @type {{ message: string }[]} */
+    let chatToolActivity = $state([]);
+    /** @type {string[]} */
+    let chatToolImages = $state([]);
+    /** @type {(() => void) | null} */
+    let unlistenChatToolActivity = null;
+    /** @type {(() => void) | null} */
+    let unlistenChatToolImage = null;
     // Flow-mode progress: [{ node_id, node_label, node_type, status: 'pending'|'running'|'done' }]
     let flowSteps = $state([]);
-    // Flow manager narration lines shown alongside the progress list.
-    /** @type {{ message: string, node_id: string | null, kind?: string }[]} */
+    // Flow manager narration lines shown alongside the progress list. Image
+    // entries (kind: 'image') carry image_id and interleave with text lines
+    // so a capture's thumbnail renders right under the tool call that took it.
+    /** @type {{ message: string, node_id: string | null, kind?: string, image_id?: string, seq?: number }[]} */
     let flowNarration = $state([]);
     // True once the flow run finishes successfully (green completion dot).
     let flowComplete = $state(false);
@@ -664,10 +780,20 @@
     // Instruction-append proposals raised by a node via the
     // update_node_instruction tool: the flow blocks until the user approves
     // (optionally adding their own text) or rejects. Append-only.
-    /** @type {{id: string, node_id: string, node_label?: string, target_node_id?: string, addition?: string, reason?: string}[]} */
+    /** @type {{id: string, node_id: string, node_label?: string, target_node_id?: string, target_node_label?: string, addition?: string, reason?: string}[]} */
     let instructionProposals = $state([]);
     /** @type {Record<string, string>} */
     let instructionProposalDrafts = $state({});
+    // Sudo password requests raised by the run_command sudo gate: the run
+    // blocks until the user types the password (sent once to the backend,
+    // never stored in reactive state) or cancels.
+    /** @type {{id: string, node_id?: string, node_label?: string, command?: string}[]} */
+    let sudoRequests = $state([]);
+    // Direct DOM references to the password inputs: the password is read from
+    // the element at submit time and passed once — never held in reactive
+    // state, so it can never be rendered into a log or persisted message.
+    /** @type {Record<string, HTMLInputElement | undefined>} */
+    let sudoInputEls = {};
     /** @type {{id: string, node_id: string, node_label?: string, round?: number}[]} */
     let planFeedbackRequests = $state([]);
     let approvedPlanNodes = $state(new Set());
@@ -688,6 +814,7 @@
     // Completed flow panels collapse; the user can expand to review the steps.
     let flowProgressExpanded = $state(false);
     // Per-section collapse state for the flow progress panel.
+    /** @type {Record<string, boolean>} */
     let collapsedSections = $state({});
     // The flow's full node list (label + type), used to render pending nodes.
     let flowNodeList = $state([]);
@@ -788,6 +915,18 @@
         } else if (whisperStarting && whisperRunning) {
             whisperStarting = false;
         }
+    });
+
+    // Make file paths in rendered markdown clickable (open parent folder).
+    // Runs after every messages/streaming update; linkifyFilePaths skips
+    // nodes it already processed (they become <code> elements, not text).
+    $effect(() => {
+        // Touch reactive deps so the effect re-runs when content changes.
+        void messages;
+        void streamingContent;
+        void flowSteps;
+        void flowNarration;
+        if (messagesEl) linkifyFilePaths(messagesEl);
     });
 
     async function checkWhisper() {
@@ -943,9 +1082,12 @@
 
     let tabLoadToken = 0;
     let tabLoading = $state(false);
-    /** @typedef {{flowId: string | null, server: string | null, permission: string, disabledTools: Set<string>, cancelled: boolean, started: boolean, sessionId: string | null, completion: Promise<boolean | undefined> | null}} ChatRun */
+    /** @typedef {{flowId: string | null, server: string | null, permission: string, disabledTools: Set<string>, cancelled: boolean, started: boolean, sessionId: string | null, completion: Promise<boolean | undefined> | null, tabId: string}} ChatRun */
     /** @type {ChatRun | null} */
     let activeDispatch = null;
+    // Session id of the tab whose chat is actively streaming/working, or ''
+    // when idle. Drives the per-tab status dot in the tab bar.
+    let busyTabId = $state('');
 
     // Keep listeners attached until cancellation has unwound the old dispatch,
     // including approval waits and listener setup that has not sent yet.
@@ -1000,6 +1142,10 @@
                 forwardedFrom: m.forwarded_from || null, forwarded: !!m.forwarded,
                 forwardedCount: m.forwarded_count || 0,
                 forwardedTo: m.forwarded_to ? JSON.parse(m.forwarded_to) : [],
+                // Persisted flag: this message had images during its run. The
+                // image data is never stored, so the UI shows a "not stored"
+                // tag instead of the thumbnails.
+                hadImages: !!m.had_images,
             }));
             activeServer = tab.server || null;
             activeFlow = tab.flow || null;
@@ -1023,6 +1169,7 @@
         }
         api.closeSession(tabId).catch(e => console.error(e));
         chatTabs = chatTabs.filter(t => t.id !== tabId);
+        if (busyTabId === tabId) busyTabId = '';
     }
 
     // True while the user is in the bottom ~15% of the chat. Streaming only
@@ -1159,6 +1306,268 @@
         await dispatchMessage(content);
     }
 
+    // ---- Chat images -----------------------------------------------------
+    // Ephemeral, in-memory images captured/presented by agents during this
+    // app run. Never persisted: after a reload the store is empty and any
+    // message that referenced images shows a "not stored" placeholder.
+    // Keyed by image id → { meta, dataUrl (lazy), visionSkipped }.
+    /** @typedef {{ id: string, path: string, mime: string, createdAt: number, source: string, caption?: string }} ChatImageMeta */
+    /** @type {Map<string, { meta: ChatImageMeta, dataUrl: string | null, visionSkipped: boolean, naturalWidth?: number, naturalHeight?: number }>} */
+    let chatImages = $state(new Map());
+    /** Image currently open in the full-size viewer (null = closed). */
+    let imageViewer = $state(/** @type {{ id: string, caption: string | null } | null} */ (null));
+    /** Zoom factor for the image viewer (1 = fit to screen). */
+    let imageZoom = $state(1);
+    /**
+     * Base scale that makes the image fit the viewer body at zoom 1.
+     * 1 means the image is shown at its natural pixel size (which can
+     * overflow the screen); this is the ratio of the body's visible area
+     * to the image's natural size, so the image fits on open and the user
+     * can zoom in/out from there.
+     */
+    let viewerFitScale = $state(1);
+
+    /** @param {string} id */
+    async function loadImageDataUrl(id) {
+        const entry = chatImages.get(id);
+        if (!entry || entry.dataUrl || !session) return;
+        try {
+            const url = await api.readSessionImage(session.id, id);
+            // Decode the image to capture its natural dimensions so the
+            // viewer sizer can scale it correctly at any zoom level.
+            const img = new Image();
+            img.onload = () => {
+                const current = chatImages.get(id);
+                if (current) {
+                    chatImages.set(id, { ...current, dataUrl: url, naturalWidth: img.naturalWidth, naturalHeight: img.naturalHeight });
+                    // If this image is the one open in the viewer, fit it to screen.
+                    if (imageViewer?.id === id) {
+                        requestAnimationFrame(computeViewerFitScale);
+                    }
+                }
+            };
+            img.src = url;
+        } catch (e) {
+            console.error('Failed to load image:', e);
+        }
+    }
+
+    /** @param {string} id @param {string | null} caption */
+    function openImageViewer(id, caption = null) {
+        imageViewer = { id, caption };
+        imageZoom = 1;
+        viewerFitScale = 1;
+        viewerFitAttempts = 0;
+        loadImageDataUrl(id);
+        // The modal mounts after this click; measure once it is laid out.
+        requestAnimationFrame(computeViewerFitScale);
+    }
+
+    function closeImageViewer() {
+        imageViewer = null;
+        imageZoom = 1;
+        viewerFitScale = 1;
+        viewerFitAttempts = 0;
+    }
+
+    /**
+     * Compute the fit-to-screen scale for the currently open image: the
+     * ratio of the viewer body's visible area to the image's natural size.
+     * Retries across frames until the modal is laid out (clientWidth/Height
+     * are 0 while the overlay is still mounting), then gives up.
+     */
+    let viewerFitAttempts = 0;
+    function computeViewerFitScale() {
+        if (!imageViewer) return;
+        const entry = chatImages.get(imageViewer.id);
+        if (!entry?.naturalWidth || !entry?.naturalHeight) return;
+        if (!viewerBody || !viewerBody.clientWidth || !viewerBody.clientHeight) {
+            if (viewerFitAttempts++ < 30) requestAnimationFrame(computeViewerFitScale);
+            return;
+        }
+        viewerFitAttempts = 0;
+        const availW = viewerBody.clientWidth;
+        const availH = viewerBody.clientHeight;
+        const scale = Math.min(availW / entry.naturalWidth, availH / entry.naturalHeight, 1);
+        viewerFitScale = scale > 0 ? scale : 1;
+    }
+
+    /**
+     * Image viewer interactions:
+     *  - Scroll wheel: zoom in/out around the cursor (Ctrl-free, direct).
+     *  - Left mouse button held + drag: pan the zoomed image by moving the
+     *    body's scroll position, like grabbing and pulling it around.
+     *
+     * The image is wrapped in a sizer div whose dimensions are the scaled
+     * image size, so the body's native overflow scrolling works at any zoom
+     * level (a CSS transform alone would not create scrollable overflow).
+     */
+    let viewerPanning = $state(false);
+    let viewerPanX = 0;
+    let viewerPanY = 0;
+    /** @type {HTMLElement | null} */
+    let viewerBody = $state(null);
+
+    /** @param {MouseEvent} e */
+    function onViewerMouseDown(e) {
+        if (e.button !== 0) return;
+        viewerPanning = true;
+        viewerPanX = e.clientX;
+        viewerPanY = e.clientY;
+        e.preventDefault(); // no text/image drag ghost
+    }
+
+    /** @param {MouseEvent} e */
+    function onViewerMouseMove(e) {
+        if (!viewerPanning || !viewerBody) return;
+        const dx = e.clientX - viewerPanX;
+        const dy = e.clientY - viewerPanY;
+        viewerPanX = e.clientX;
+        viewerPanY = e.clientY;
+        viewerBody.scrollLeft += -dx;
+        viewerBody.scrollTop += -dy;
+    }
+
+    /** @param {MouseEvent} e */
+    function onViewerMouseUp(e) {
+        if (e.button === 0) viewerPanning = false;
+    }
+
+    /**
+     * Wheel zoom: scale the image around the cursor position. The zoom
+     * factor is adjusted so the point under the cursor stays fixed while
+     * the image scales.
+     */
+    /** @param {WheelEvent} e */
+    function onViewerWheel(e) {
+        if (!viewerBody) return;
+        e.preventDefault();
+        const rect = viewerBody.getBoundingClientRect();
+        // Cursor position relative to the body's top-left.
+        const cx = e.clientX - rect.left + viewerBody.scrollLeft;
+        const cy = e.clientY - rect.top + viewerBody.scrollTop;
+        // Fraction of the way through the current scrollable content.
+        const fx = viewerBody.scrollWidth > 0 ? cx / viewerBody.scrollWidth : 0.5;
+        const fy = viewerBody.scrollHeight > 0 ? cy / viewerBody.scrollHeight : 0.5;
+        const oldZoom = imageZoom;
+        const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
+        const newZoom = Math.min(8, Math.max(0.25, oldZoom * factor));
+        if (newZoom === oldZoom) return;
+        imageZoom = newZoom;
+        // Keep the cursor point stable: after the scale change, scroll so
+        // the same content fraction sits under the cursor.
+        requestAnimationFrame(() => {
+            if (!viewerBody) return;
+            viewerBody.scrollLeft = fx * viewerBody.scrollWidth - (e.clientX - rect.left);
+            viewerBody.scrollTop = fy * viewerBody.scrollHeight - (e.clientY - rect.top);
+        });
+    }
+
+    /** Download the viewed image via the OS save dialog. */
+    async function downloadViewerImage() {
+        if (!imageViewer || !session) return;
+        const entry = chatImages.get(imageViewer.id);
+        if (!entry?.dataUrl) return;
+        try {
+            const ext = entry.meta.mime === 'image/jpeg' ? 'jpg' : entry.meta.mime.split('/')[1] || 'png';
+            const path = await saveFileDialog({
+                defaultPath: `proverb-image-${imageViewer.id.slice(0, 8)}.${ext}`,
+                filters: [{ name: 'Image', extensions: [ext] }],
+                title: 'Download Image',
+            });
+            if (!path) return;
+            await api.writeImageFile(path, entry.dataUrl.split(',')[1]);
+        } catch (e) {
+            console.error('Image download failed:', e);
+        }
+    }
+
+    // ---- PDF export ------------------------------------------------------
+    // Preview renders the message's Markdown into a styled HTML document and
+    // shows it in a modal; Download runs the same document through headless
+    // Chromium (the browser tooling stack) and saves it via the OS dialog.
+    let pdfBusy = $state(false);
+    /** @type {string | null} */
+    let pdfPreviewHtml = $state(null);
+    /** Which message's export menu is open (null = closed). */
+    let pdfMenuFor = $state(/** @type {any} */ (null));
+
+    /** @param {any} msg */
+    function togglePdfMenu(msg) {
+        pdfMenuFor = pdfMenuFor === msg ? null : msg;
+    }
+
+    /** @param {{ role: string, content: string }} msg */
+    function messageToPdfHtml(msg) {
+        const title = (session?.title || 'Chat response').replace(/[<>&]/g, '');
+        return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>${title}</title>
+<style>
+    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+           font-size: 11pt; line-height: 1.6; color: #1a1a1a; margin: 0;
+           /* Match the PDF export margins (~10% of an A4 page) so the preview
+              looks like the printed result. */
+           padding: 21mm 21mm 30mm; }
+    h1 { font-size: 18pt; margin: 0.5em 0 0.3em; }
+    h2 { font-size: 14pt; margin: 0.8em 0 0.3em; }
+    h3 { font-size: 12pt; margin: 0.6em 0 0.2em; }
+    p { margin: 0.4em 0; }
+    ul, ol { margin: 0.4em 0; padding-left: 1.5em; }
+    li { margin: 0.2em 0; }
+    code { font-family: 'JetBrains Mono', 'Fira Code', monospace; font-size: 9pt;
+           background: #f4f4f4; padding: 1px 4px; border-radius: 3px; }
+    pre { background: #f4f4f4; padding: 10px 12px; border-radius: 6px; overflow-x: auto;
+           font-size: 9pt; line-height: 1.4; }
+    pre code { background: none; padding: 0; }
+    blockquote { border-left: 3px solid #ccc; margin: 0.6em 0; padding: 0.2em 1em; color: #444; }
+    table { border-collapse: collapse; margin: 0.6em 0; }
+    th, td { border: 1px solid #ccc; padding: 4px 8px; font-size: 10pt; }
+    hr { border: none; border-top: 1px solid #ccc; margin: 1em 0; }
+    a { color: #1a1a1a; }
+</style>
+</head>
+<body>
+${renderMarkdown(msg.content)}
+</body>
+</html>`;
+    }
+
+    /** Preview the message as a PDF-styled document in a modal. */
+    /** @param {{ role: string, content: string }} msg */
+    function previewPdf(msg) {
+        pdfPreviewHtml = messageToPdfHtml(msg);
+    }
+
+    function closePdfPreview() {
+        pdfPreviewHtml = null;
+    }
+
+    /** Download the message as a PDF via the OS save dialog. */
+    /** @param {{ role: string, content: string }} msg */
+    async function downloadPdf(msg) {
+        if (pdfBusy) return;
+        pdfBusy = true;
+        try {
+            const title = (session?.title || 'chat-response').replace(/[^\w\- ]+/g, '_').slice(0, 60);
+            const path = await saveFileDialog({
+                defaultPath: `${title}.pdf`,
+                filters: [{ name: 'PDF', extensions: ['pdf'] }],
+                title: 'Download PDF',
+            });
+            if (!path) return;
+            await api.exportMessagePdf(messageToPdfHtml(msg), path);
+        } catch (e) {
+            console.error('PDF download failed:', e);
+            messages = [...messages, { role: 'error', content: `PDF export failed: ${e}`, timestamp: Date.now() }];
+            scrollToBottom();
+        } finally {
+            pdfBusy = false;
+        }
+    }
+
     // Delete a message bubble from the chat (and from persisted history).
     async function deleteMessage(msg) {
         if (!messages.includes(msg)) return false;
@@ -1275,8 +1684,10 @@
             started: false,
             sessionId: null,
             completion: null,
+            tabId: activeTabId,
         };
         activeDispatch = run;
+        busyTabId = activeTabId;
         run.completion = Promise.resolve().then(() => executeDispatch(content, draft, run)).finally(() => {
             if (activeDispatch === run) {
                 activeDispatch = null;
@@ -1284,6 +1695,7 @@
                 sending = false;
                 app.processing = false;
             }
+            if (busyTabId === run.tabId) busyTabId = '';
         });
         return run.completion;
     }
@@ -1389,7 +1801,19 @@
                 // to the streamed text when the payload carries no response.
                 const finalContent = event.payload?.response || streamed;
                 if (finalContent) {
-                    messages = [...messages, { role: 'assistant', content: finalContent, timestamp: Date.now() }];
+                    // Attach the run's captured images to the final response
+                    // bubble so the finished reply can carry the screenshots.
+                    messages = [...messages, {
+                        role: 'assistant',
+                        content: finalContent,
+                        timestamp: Date.now(),
+                        imageIds: runImageIds.length ? [...runImageIds] : undefined,
+                        // Persisted flag for reloaded chats: the backend stamps
+                        // had_images on the stored message when a run captured
+                        // images, so the tag survives even after the data is gone.
+                        hadImages: runImageIds.length > 0,
+                    }];
+                    runImageIds = [];
                 }
                 // A user-initiated stop: show the stopped marker in the chat.
                 if (event.payload?.stopped) {
@@ -1398,6 +1822,9 @@
                 lastResponseStats = event.payload;
                 liveStats = null;
                 recordChatTps(event.payload);
+                // The turn is over: clear the inline chat tool activity.
+                chatToolActivity = [];
+                chatToolImages = [];
                 // Mark the flow as complete (the panel stays visible, collapsed,
                 // above the response) and detach the run listeners without
                 // clearing the panel state.
@@ -1416,6 +1843,53 @@
             // Manual tool approvals and errors also occur without a flow.
             unlistenToolApproval = await listen(`chat://tool-approval/${s.id}`, (event) => {
                 toolApprovals = updatePendingPrompts(toolApprovals, event.payload);
+                scrollToBottom();
+            });
+            // Regular-chat tool loop: inline activity lines and image
+            // thumbnails (new channels — the flow panel's narration events
+            // are untouched).
+            unlistenChatToolActivity = await listen(`chat://chat-tool-activity/${s.id}`, (event) => {
+                chatToolActivity = [...chatToolActivity, { message: event.payload?.message || '' }];
+                scrollToBottom();
+            });
+            unlistenChatToolImage = await listen(`chat://chat-tool-image/${s.id}`, (event) => {
+                const meta = event.payload?.image;
+                if (!meta?.id) return;
+                chatImages = new Map(chatImages);
+                chatImages.set(meta.id, { meta, dataUrl: null, visionSkipped: !!event.payload?.vision_skipped });
+                loadImageDataUrl(meta.id);
+                runImageIds = [...runImageIds, meta.id];
+                chatToolImages = [...chatToolImages, meta.id];
+                scrollToBottom();
+            });
+            // Blocking prompts the chat tool loop can raise without a flow:
+            // user confirmations and instruction proposals reuse the flow
+            // events + resolve commands; the cards render inline below.
+            unlistenUserConfirmation = await listen(`chat://user-confirmation/${s.id}`, (event) => {
+                const p = event.payload || {};
+                if (p.resolved) {
+                    userConfirmationRequests = userConfirmationRequests.filter(r => r.id !== p.id);
+                    return;
+                }
+                userConfirmationRequests = updatePendingPrompts(userConfirmationRequests, p);
+                scrollToBottom();
+            });
+            unlistenInstructionProposal = await listen(`chat://instruction-proposal/${s.id}`, (event) => {
+                const p = event.payload || {};
+                if (p.resolved) {
+                    instructionProposals = instructionProposals.filter(r => r.id !== p.id);
+                    return;
+                }
+                instructionProposals = updatePendingPrompts(instructionProposals, p);
+                scrollToBottom();
+            });
+            unlistenSudoRequest = await listen(`chat://sudo-request/${s.id}`, (event) => {
+                const p = event.payload || {};
+                if (p.resolved) {
+                    sudoRequests = sudoRequests.filter(r => r.id !== p.id);
+                    return;
+                }
+                sudoRequests = updatePendingPrompts(sudoRequests, p);
                 scrollToBottom();
             });
             unlistenError = await listen(`chat://error/${s.id}`, (event) => {
@@ -1458,11 +1932,33 @@
                     flowSteps = updateFlowStep(flowSteps, p, 'done');
                 });
                 unlistenNarration = await listen(`chat://narration/${s.id}`, (event) => {
-                    flowNarration = [...flowNarration, {
-                        message: event.payload?.message || '',
-                        node_id: event.payload?.node_id || null,
-                        kind: event.payload?.kind || 'narration',
-                    }];
+                    const p = event.payload || {};
+                    if (p.kind === 'image' && p.image?.id) {
+                        // Inline image entry: register in the ephemeral store
+                        // and interleave into the narration stream so the
+                        // thumbnail renders right under the tool-call line
+                        // that produced it. Also tracked for the final
+                        // response bubble (images the flow captured can be
+                        // shown with the finished reply).
+                        const meta = p.image;
+                        chatImages = new Map(chatImages);
+                        chatImages.set(meta.id, { meta, dataUrl: null, visionSkipped: !!p.vision_skipped });
+                        loadImageDataUrl(meta.id);
+                        runImageIds = [...runImageIds, meta.id];
+                        flowNarration = [...flowNarration, {
+                            message: '',
+                            node_id: p.node_id || null,
+                            kind: 'image',
+                            image_id: meta.id,
+                            seq: typeof p.seq === 'number' ? p.seq : flowNarration.length,
+                        }];
+                    } else {
+                        flowNarration = [...flowNarration, {
+                            message: p.message || '',
+                            node_id: p.node_id || null,
+                            kind: p.kind || 'narration',
+                        }];
+                    }
                     scrollToBottom();
                 });
                 unlistenToolLimit = await listen(`chat://tool-limit/${s.id}`, (event) => {
@@ -1512,6 +2008,15 @@
                         return;
                     }
                     instructionProposals = updatePendingPrompts(instructionProposals, p);
+                    scrollToBottom();
+                });
+                unlistenSudoRequest = await listen(`chat://sudo-request/${s.id}`, (event) => {
+                    const p = event.payload || {};
+                    if (p.resolved) {
+                        sudoRequests = sudoRequests.filter(r => r.id !== p.id);
+                        return;
+                    }
+                    sudoRequests = updatePendingPrompts(sudoRequests, p);
                     scrollToBottom();
                 });
             }
@@ -1573,6 +2078,9 @@
         if (unlistenPlanFeedback) { unlistenPlanFeedback(); unlistenPlanFeedback = null; }
         if (unlistenUserConfirmation) { unlistenUserConfirmation(); unlistenUserConfirmation = null; }
         if (unlistenInstructionProposal) { unlistenInstructionProposal(); unlistenInstructionProposal = null; }
+        if (unlistenSudoRequest) { unlistenSudoRequest(); unlistenSudoRequest = null; }
+        if (unlistenChatToolActivity) { unlistenChatToolActivity(); unlistenChatToolActivity = null; }
+        if (unlistenChatToolImage) { unlistenChatToolImage(); unlistenChatToolImage = null; }
         toolApprovals = [];
         toolLimitPrompts = [];
         planQuestionRequests = [];
@@ -1580,6 +2088,7 @@
         planFeedbackRequests = [];
         userConfirmationRequests = [];
         instructionProposals = [];
+        sudoRequests = [];
     }
 
     function cleanupListeners() {
@@ -1599,10 +2108,17 @@
         planRejectDrafts = {};
         planDocCollapsed = {};
         planRevisingNodes = new Set();
+        // Images are ephemeral per session: drop the in-memory references so
+        // switching tabs does not leak another chat's thumbnails.
+        chatImages = new Map();
+        runImageIds = [];
+        imageViewer = null;
+        chatToolActivity = [];
+        chatToolImages = [];
     }
 
     function branchNeedsInput(branch) {
-        const pending = [...toolLimitPrompts, ...toolApprovals, ...planQuestionRequests, ...planApprovalRequests, ...planFeedbackRequests, ...userConfirmationRequests, ...instructionProposals];
+        const pending = [...toolLimitPrompts, ...toolApprovals, ...planQuestionRequests, ...planApprovalRequests, ...planFeedbackRequests, ...userConfirmationRequests, ...instructionProposals, ...sudoRequests];
         const ids = new Set(branch.steps.map(step => step.node_id));
         let previousSize;
         do {
@@ -1766,6 +2282,28 @@
         } catch (e) { console.error('Failed to resolve instruction proposal:', e); }
     }
 
+    // Answer a pending sudo password request. On approve, the password is
+    // read from the input element ONCE and passed to the backend (delivered
+    // only to the spawned `sudo -S` child's stdin); the input is cleared
+    // immediately. On cancel, null is sent and the backend reports BLOCKED
+    // to the agent. The password is never stored in reactive state.
+    /** @param {boolean} approved @param {{id: string}} req @param {HTMLButtonElement} [button] */
+    async function resolveSudoRequest(approved, req, button) {
+        if (!session || !req || activeDispatch?.cancelled) return;
+        const run = activeDispatch;
+        const input = sudoInputEls[req.id];
+        const password = approved ? (input?.value || '') : '';
+        if (approved && !password) return;
+        if (input) input.value = '';
+        try {
+            await api.resolveSudoRequest(req.id, approved ? password : null);
+            if (activeDispatch === run) {
+                sudoRequests = removePendingPrompt(sudoRequests, req);
+            }
+        } catch (e) { console.error('Failed to resolve sudo request:', e); }
+        if (button) button.blur();
+    }
+
     // The latest design document for a flow-progress node, if any.
     /** @param {string} nodeId */
     function planDocumentFor(nodeId) {
@@ -1857,11 +2395,20 @@
     });
 </script>
 
+<svelte:window
+    onclick={() => { pdfMenuFor = null; }}
+    onkeydown={(e) => { if (e.key === 'Escape') { pdfMenuFor = null; if (pdfPreviewHtml) closePdfPreview(); if (imageViewer) closeImageViewer(); } }}
+/>
+
 <div class="chat-panel">
     <div class="chat-header">
         <div class="chat-tabs" bind:this={chatTabsEl} onwheel={tabsWheel}>
             {#each chatTabs as tab}
                 <div class={["chat-tab", { "active": tab.id === activeTabId }]}>
+                    <span
+                        class={["tab-status-dot", { busy: tab.id === busyTabId }]}
+                        title={tab.id === busyTabId ? 'Working…' : 'Idle'}
+                    ></span>
                     {#if renamingTabId === tab.id}
                         <input type="text" class="tab-rename" bind:value={renameValue}
                             onkeydown={(e) => { if (e.key === 'Enter') commitRename(); if (e.key === 'Escape') renamingTabId = ''; }}
@@ -1882,7 +2429,7 @@
         </div>
         <button class="new-chat" onclick={newChat} title="Start a new chat">+ New Chat</button>
     </div>
-    <div class="messages" bind:this={messagesEl} onscroll={onMessagesScroll}>
+    <div class="messages" bind:this={messagesEl} onscroll={onMessagesScroll} onclick={onMessagesClick}>
         {#each messages as msg, i}
             <div class="message {msg.role}">
                 {#if msg.forwarded}
@@ -1898,6 +2445,38 @@
                 {/if}
                 {#if msg.role === 'assistant'}
                     <div class="content markdown">{@html renderMarkdown(msg.content)}</div>
+                    {#if msg.imageIds?.length || msg.hadImages}
+                        <div class="chat-image-strip">
+                            {#if !msg.imageIds?.length && msg.hadImages}
+                                <div class="chat-image-gone" title="Images are not shown after a restart for privacy and performance — only the last 50 per chat are kept, cleared when the chat is closed or deleted.">
+                                    🖼 Images are not shown after a restart for privacy and performance — only the last 50 per chat are kept, cleared when the chat is closed or deleted.
+                                </div>
+                            {/if}
+                            {#each msg.imageIds || [] as imageId (imageId)}
+                                {@const entry = chatImages.get(imageId)}
+                                {#if entry?.dataUrl}
+                                    <button
+                                        class="chat-image-thumb"
+                                        title="View image full-size"
+                                        onclick={() => openImageViewer(imageId)}
+                                    >
+                                        <img src={entry.dataUrl} alt="" loading="lazy" />
+                                    </button>
+                                {:else if entry}
+                                    <div class="chat-image-thumb chat-image-loading">🖼</div>
+                                {:else}
+                                    <div class="chat-image-gone" title="Images are not shown after a restart for privacy and performance — only the last 50 per chat are kept, cleared when the chat is closed or deleted.">
+                                        🖼 Images are not shown after a restart for privacy and performance — only the last 50 per chat are kept, cleared when the chat is closed or deleted.
+                                    </div>
+                                {/if}
+                            {/each}
+                            {#if msg.imageIds?.some(id => chatImages.get(id)?.visionSkipped)}
+                                <div class="chat-image-vision-note">
+                                    ⚠ Image shown, but the current model can't view images — it was not sent to the model.
+                                </div>
+                            {/if}
+                        </div>
+                    {/if}
                 {:else}
                     <div class="content">{msg.content}</div>
                 {/if}
@@ -1931,6 +2510,21 @@
                         >↻</button>
                     {/if}
                 {/if}
+                {#if msg.role === 'assistant'}
+                    <button
+                        class="export-pdf-btn"
+                        title="Export this response as a PDF"
+                        disabled={pdfBusy}
+                        onclick={(e) => { e.stopPropagation(); togglePdfMenu(msg); }}
+                    >⬇</button>
+                    {#if pdfMenuFor === msg}
+                        <div class="pdf-menu" role="menu" tabindex="-1" onclick={(e) => e.stopPropagation()}
+                            onkeydown={(e) => e.stopPropagation()}>
+                            <button type="button" role="menuitem" class="pdf-menu-item" onclick={() => { pdfMenuFor = null; previewPdf(msg); }}>👁 Preview PDF</button>
+                            <button type="button" role="menuitem" class="pdf-menu-item" onclick={() => { pdfMenuFor = null; downloadPdf(msg); }}>⬇ Download PDF</button>
+                        </div>
+                    {/if}
+                {/if}
                 {#if forwardingMsg?.index === i}
                     <div class="forward-picker">
                         <span class="forward-picker-label">Forward to:</span>
@@ -1953,13 +2547,13 @@
         {/each}
         <CoverageDecisionCards requests={coverageRequests} accepted={coverageAccepted}
             onDecision={decideCoverage} />
-        {#if flowSteps.length || flowNarration.length || toolLimitPrompts.length || planQuestionRequests.length || planApprovalRequests.length || planFeedbackRequests.length || userConfirmationRequests.length || instructionProposals.length}
+        {#if flowSteps.length || flowNarration.length || toolLimitPrompts.length || planQuestionRequests.length || planApprovalRequests.length || planFeedbackRequests.length || userConfirmationRequests.length || instructionProposals.length || sudoRequests.length}
             <div class={["flow-progress", { "collapsed": flowComplete && !flowProgressExpanded }]}>
                 <button
                     class={["flow-progress-title", { "clickable": flowComplete }]}
                     onclick={() => { if (flowComplete) flowProgressExpanded = !flowProgressExpanded; }}
                 >
-                    ⧉ Flow progress
+                    ⧉ {flowComplete ? 'Flow results' : 'Flow progress'}
                     {#if flowComplete}
                         <span class="flow-progress-toggle">{flowProgressExpanded ? '▾' : '▸'}</span>
                     {/if}
@@ -1983,11 +2577,31 @@
                                 {/if}
                                 <span class="flow-section-toggle">{collapsedSections[st.node_id] ? '▸' : '▾'}</span>
                             </button>
-                            {#if !collapsedSections[st.node_id] || toolLimitPrompts.some(p => p.node_id === st.node_id) || toolApprovals.some(p => p.node_id === st.node_id) || planQuestions?.node_id === st.node_id || planApprovalRequests.some(p => p.node_id === st.node_id) || planFeedbackRequests.some(p => p.node_id === st.node_id) || userConfirmationRequests.some(p => p.node_id === st.node_id) || instructionProposals.some(p => p.node_id === st.node_id) || parallelBranches(flowSteps, st.node_id).some(branchNeedsInput)}
+                            {#if !collapsedSections[st.node_id] || toolLimitPrompts.some(p => p.node_id === st.node_id) || toolApprovals.some(p => p.node_id === st.node_id) || planQuestions?.node_id === st.node_id || planApprovalRequests.some(p => p.node_id === st.node_id) || planFeedbackRequests.some(p => p.node_id === st.node_id) || userConfirmationRequests.some(p => p.node_id === st.node_id) || instructionProposals.some(p => p.node_id === st.node_id) || sudoRequests.some(p => p.node_id === st.node_id) || parallelBranches(flowSteps, st.node_id).some(branchNeedsInput)}
                                 {#if st.response}
                                     <div class="flow-step-response markdown">{@html renderMarkdown(st.response)}</div>
                                 {/if}
                                 {#each narrationForStep as line, li}
+                                    {#if line.kind === 'image' && line.image_id}
+                                        {@const imageId = line.image_id}
+                                        {@const entry = chatImages.get(imageId)}
+                                        {#if entry?.dataUrl}
+                                            <div class="chat-image-strip flow-inline-image">
+                                                <button
+                                                    class="chat-image-thumb"
+                                                    title="View image full-size"
+                                                    onclick={() => openImageViewer(imageId)}
+                                                >
+                                                    <img src={entry.dataUrl} alt="" loading="lazy" />
+                                                </button>
+                                                {#if entry.visionSkipped}
+                                                    <div class="chat-image-vision-note">
+                                                        ⚠ Image shown, but the current model can't view images — it was not sent to the model.
+                                                    </div>
+                                                {/if}
+                                            </div>
+                                        {/if}
+                                    {:else}
                                     <div class={line.kind === 'brief' ? 'flow-brief-card' : line.kind === 'loop-warning' ? 'flow-loop-warning' : 'flow-narration'}>
                                         {#if line.kind === 'brief'}
                                             {@html renderMarkdown(line.message.replace(/^(Worker brief|Split brief) for "[^"]*": /, ''))}
@@ -1996,6 +2610,7 @@
                                         {/if}
                                         {#if li === narrationForStep.length - 1 && st.status === 'running'}<span class="flow-narration-dots" aria-hidden="true"></span>{/if}
                                     </div>
+                                    {/if}
                                 {/each}
                                 {#each toolLimitPrompts.filter(prompt => prompt.node_id === st.node_id) as toolLimitPrompt (toolLimitPrompt.id || toolLimitPrompt.node_id)}
                                     <div class="tool-limit-prompt">
@@ -2054,6 +2669,7 @@
                                 {@render planDesignPanel(st.node_id)}
                                 {@render userConfirmationPanel(st.node_id)}
                                 {@render instructionProposalPanel(st.node_id)}
+                                {@render sudoRequestPanel(st.node_id)}
                                 {@render progressBranches(st.node_id)}
                             {/if}
                         </div>
@@ -2077,11 +2693,33 @@
                             </div>
                         {/if}
                     {/snippet}
+                    {#snippet sudoRequestPanel(/** @type {string} */ nodeId)}
+                        {const sudo = $derived(sudoRequests.find(r => (r.node_id || '') === nodeId) || null)}
+                        {#if sudo}
+                            <div class="plan-approval-row sudo-request-row">
+                                <div class="plan-approval-message">🔑 sudo permission required</div>
+                                <code class="sudo-command">{sudo.command || '(no command)'}</code>
+                                <div class="sudo-hint">Type your password to run this command once with sudo. It is sent only to the command — never shown to the agent or stored.</div>
+                                <input
+                                    type="password"
+                                    class="plan-feedback-input sudo-password-input"
+                                    placeholder="Password..."
+                                    autocomplete="off"
+                                    bind:this={sudoInputEls[sudo.id]}
+                                    onkeydown={(e) => { if (e.key === 'Enter' && (sudoInputEls[sudo.id]?.value || '')) resolveSudoRequest(true, sudo); }}
+                                />
+                                <div class="plan-approval-buttons">
+                                    <button class="plan-submit-btn" onclick={(e) => resolveSudoRequest(true, sudo, e.currentTarget)}>Approve</button>
+                                    <button class="plan-submit-btn plan-reject-btn" onclick={() => resolveSudoRequest(false, sudo)}>Cancel</button>
+                                </div>
+                            </div>
+                        {/if}
+                    {/snippet}
                     {#snippet instructionProposalPanel(/** @type {string} */ nodeId)}
                         {const proposal = $derived(instructionProposals.find(r => r.node_id === nodeId) || null)}
                         {#if proposal}
                             <div class="plan-approval-row instruction-proposal-row">
-                                <div class="plan-approval-message">📌 {proposal.node_label || 'Agent'} wants to append a lesson to the instruction set{proposal.target_node_id && proposal.target_node_id !== proposal.node_id ? ` of node "${proposal.target_node_id}"` : ''}:</div>
+                                <div class="plan-approval-message">📌 {proposal.node_label || 'Agent'} wants to append a lesson to the instruction set{proposal.target_node_id && proposal.target_node_id !== proposal.node_id ? ` of node "${proposal.target_node_label || proposal.target_node_id}"` : ''}:</div>
                                 <div class="instruction-proposal-addition">{proposal.addition || '(no text)'}</div>
                                 {#if proposal.reason}
                                     <div class="instruction-proposal-reason">Why: {proposal.reason}</div>
@@ -2220,7 +2858,7 @@
                             </div>
                         </div>
                     {/if}
-                    {#if planApprovalRequests.some(r => !flowSteps.some(st => st.node_id === r.node_id)) || planFeedbackRequests.some(r => !flowSteps.some(st => st.node_id === r.node_id)) || planDocuments.some(d => !flowSteps.some(st => st.node_id === d.node_id)) || [...planRevisingNodes].some(id => !flowSteps.some(st => st.node_id === id)) || userConfirmationRequests.some(r => !flowSteps.some(st => st.node_id === r.node_id)) || instructionProposals.some(r => !flowSteps.some(st => st.node_id === r.node_id))}
+                    {#if planApprovalRequests.some(r => !flowSteps.some(st => st.node_id === r.node_id)) || planFeedbackRequests.some(r => !flowSteps.some(st => st.node_id === r.node_id)) || planDocuments.some(d => !flowSteps.some(st => st.node_id === d.node_id)) || [...planRevisingNodes].some(id => !flowSteps.some(st => st.node_id === id)) || userConfirmationRequests.some(r => !flowSteps.some(st => st.node_id === r.node_id)) || instructionProposals.some(r => !flowSteps.some(st => st.node_id === r.node_id)) || sudoRequests.some(r => !flowSteps.some(st => st.node_id === r.node_id))}
                         {#each planDocuments.filter(d => !flowSteps.some(st => st.node_id === d.node_id)) as doc (doc.node_id)}
                             {@render planDesignPanel(doc.node_id)}
                         {/each}
@@ -2238,6 +2876,9 @@
                         {/each}
                         {#each instructionProposals.filter(r => !flowSteps.some(st => st.node_id === r.node_id)) as proposal (proposal.id)}
                             {@render instructionProposalPanel(proposal.node_id)}
+                        {/each}
+                        {#each sudoRequests.filter(r => !flowSteps.some(st => st.node_id === r.node_id)) as sudo (sudo.id)}
+                            {@render sudoRequestPanel(sudo.node_id || '')}
                         {/each}
                     {/if}
                     {#each toolLimitPrompts.filter(prompt => !flowSteps.some(st => st.node_id === prompt.node_id)) as prompt (prompt.id || prompt.node_id)}
@@ -2277,6 +2918,15 @@
                 {/if}
             </div>
         {/if}
+        {#if chatToolActivity.length}
+            <!-- Regular-chat tool activity: shown while the turn runs; the
+                 finished reply's image strip carries the thumbnails. -->
+            <div class="chat-tool-activity">
+                {#each chatToolActivity as line, li (li)}
+                    <div class="chat-tool-activity-line">{line.message}</div>
+                {/each}
+            </div>
+        {/if}
         {#if streamingContent}
             <div class="message assistant">
                 <div class="content markdown">{@html renderMarkdown(streamingContent)}<span class="cursor">▊</span></div>
@@ -2286,7 +2936,13 @@
                 <div class="content thinking">Thinking...</div>
             </div>
         {/if}
-        {#if !flowSteps.length && !flowNarration.length && !toolLimitPrompts.length && !planQuestionRequests.length && !planApprovalRequests.length && !planFeedbackRequests.length && !userConfirmationRequests.length && !instructionProposals.length}
+        {#if !flowSteps.length && !flowNarration.length && !toolLimitPrompts.length && !planQuestionRequests.length && !planApprovalRequests.length && !planFeedbackRequests.length}
+            {#each userConfirmationRequests.filter(r => !r.node_id) as confirmation (confirmation.id)}
+                {@render userConfirmationPanel(confirmation.node_id)}
+            {/each}
+            {#each instructionProposals.filter(r => !r.node_id) as proposal (proposal.id)}
+                {@render instructionProposalPanel(proposal.node_id)}
+            {/each}
             {#each toolApprovals as toolApproval (toolApproval.id)}
             <div class="tool-approval-prompt">
                 <div class="tool-approval-text">
@@ -2544,15 +3200,18 @@
                 {#if chatToolPickerOpen}
                     <div class="chat-tool-dropdown">
                         {#each chatToolDefs as tool (tool.name)}
-                            {const enabled = $derived(!chatDisabledTools.has(tool.name))}
-                            <label class="chat-tool-option">
+                            {const enabled = $derived(!chatDisabledTools.has(tool.name) && tool.available !== false)}
+                            <label class={['chat-tool-option', { 'chat-tool-unavailable': tool.available === false }]}>
                                 <input
                                     type="checkbox"
-                                    disabled={dispatching || tabLoading}
+                                    disabled={dispatching || tabLoading || tool.available === false}
                                     checked={enabled}
                                     onchange={() => toggleChatTool(tool.name)}
                                 />
                                 <span class="chat-tool-name">{tool.name}</span>
+                                {#if tool.available === false}
+                                    <span class="chat-tool-warn" title="Dependencies missing — set up Browser tooling in Settings to enable this tool">⛔</span>
+                                {/if}
                                 {#if tool.dangerous}<span class="chat-tool-warn" title="Dangerous tool — prompts for approval in manual permission mode, unless forced to manual with 🔒">⚠</span>{/if}
                                 {#if enabled}
                                     <button
@@ -2650,6 +3309,65 @@
     </div>
 </div>
 
+{#if pdfPreviewHtml}
+    <div class="pdf-preview-overlay" onclick={closePdfPreview} role="presentation">
+        <div class="pdf-preview-modal" onclick={(e) => e.stopPropagation()}
+            onkeydown={(e) => { if (e.key === 'Escape') closePdfPreview(); }}
+            role="dialog" aria-modal="true" aria-label="PDF preview" tabindex="-1">
+            <div class="pdf-preview-header">
+                <span class="pdf-preview-title">PDF Preview</span>
+                <button class="pdf-preview-close" onclick={closePdfPreview} title="Close preview">✕ Close</button>
+            </div>
+            <iframe class="pdf-preview-frame" srcdoc={pdfPreviewHtml} title="PDF preview"></iframe>
+        </div>
+    </div>
+{/if}
+
+{#if imageViewer}
+    {@const viewerEntry = chatImages.get(imageViewer.id)}
+    <div class="image-viewer-overlay" onclick={closeImageViewer} role="presentation"
+        onmousedown={onViewerMouseDown}
+        onmousemove={onViewerMouseMove}
+        onmouseup={onViewerMouseUp}
+        onwheel={onViewerWheel}>
+        <div class="image-viewer-modal" onclick={(e) => e.stopPropagation()}
+            onkeydown={(e) => { if (e.key === 'Escape') closeImageViewer(); }}
+            role="dialog" aria-modal="true" aria-label="Image viewer" tabindex="-1">
+            <div class="image-viewer-header">
+                <span class="image-viewer-title">
+                    {viewerEntry?.meta?.caption || 'Image'}
+                    {#if viewerEntry?.meta}
+                        <span class="image-viewer-source">{viewerEntry.meta.source}</span>
+                    {/if}
+                </span>
+                <span class="image-viewer-controls">
+                    <button class="image-viewer-btn" onclick={() => { imageZoom = Math.max(0.25, imageZoom - 0.25); }} title="Zoom out">−</button>
+                    <span class="image-viewer-zoom">{Math.round(imageZoom * 100)}%</span>
+                    <button class="image-viewer-btn" onclick={() => { imageZoom = Math.min(4, imageZoom + 0.25); }} title="Zoom in">+</button>
+                    <button class="image-viewer-btn" onclick={() => { imageZoom = 1; }} title="Reset zoom">⤢</button>
+                    <button class="image-viewer-btn" onclick={downloadViewerImage} title="Download image">⬇</button>
+                    <button class="image-viewer-close" onclick={closeImageViewer} title="Close viewer">✕ Close</button>
+                </span>
+            </div>
+            <div class="image-viewer-body" bind:this={viewerBody}>
+                {#if viewerEntry?.dataUrl}
+                    <div class="image-viewer-sizer" style="width: {viewerEntry.naturalWidth ? viewerEntry.naturalWidth * imageZoom * viewerFitScale : 'auto'}px; height: {viewerEntry.naturalHeight ? viewerEntry.naturalHeight * imageZoom * viewerFitScale : 'auto'}px;">
+                        <img
+                            class="image-viewer-img"
+                            src={viewerEntry.dataUrl}
+                            alt={viewerEntry.meta?.caption || 'Captured image'}
+                        />
+                    </div>
+                {:else if viewerEntry}
+                    <div class="image-viewer-loading">Loading image…</div>
+                {:else}
+                    <div class="image-viewer-gone">🖼 Images are not shown after a restart for privacy and performance — only the last 50 per chat are kept, cleared when the chat is closed or deleted.</div>
+                {/if}
+            </div>
+        </div>
+    </div>
+{/if}
+
 <style>
     .chat-panel {
         display: flex;
@@ -2713,6 +3431,19 @@
     .chat-tab.active {
         background: var(--bg);
         border-color: var(--accent);
+    }
+    /* Per-tab activity dot: green when the chat is idle, yellow while it is
+       streaming/working. Scoped to this tab, not the global server status. */
+    .tab-status-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--success);
+        flex-shrink: 0;
+        margin-left: 6px;
+    }
+    .tab-status-dot.busy {
+        background: var(--warning);
     }
     .tab-label {
         background: transparent;
@@ -2930,6 +3661,323 @@
     .resend-btn:disabled {
         opacity: 0.4;
         cursor: default;
+    }
+
+    /* Export PDF button: circular, bottom-left of an assistant bubble on
+       hover — same treatment as the forward button. */
+    .export-pdf-btn {
+        position: absolute;
+        bottom: -11px;
+        left: 6px;
+        width: 18px;
+        height: 18px;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        background: var(--bg-tertiary);
+        border: 1px solid var(--btn-border);
+        border-radius: 50%;
+        color: var(--text-muted);
+        font-size: 10px;
+        line-height: 1;
+        cursor: pointer;
+        padding: 0;
+        box-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+    }
+    .message.assistant:hover .export-pdf-btn {
+        display: flex;
+    }
+    .export-pdf-btn:hover:not(:disabled) {
+        color: var(--accent);
+        border-color: var(--accent);
+    }
+    .export-pdf-btn:disabled {
+        opacity: 0.4;
+        cursor: default;
+    }
+
+    /* Small popup menu with Preview / Download choices. */
+    .pdf-menu {
+        position: absolute;
+        bottom: -34px;
+        left: 6px;
+        display: flex;
+        flex-direction: column;
+        background: var(--bg-tertiary);
+        border: 1px solid var(--btn-border);
+        border-radius: 6px;
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+        z-index: 20;
+        overflow: hidden;
+    }
+    .pdf-menu-item {
+        background: transparent;
+        border: none;
+        color: var(--text-muted);
+        font-size: 11px;
+        font-family: inherit;
+        padding: 5px 12px;
+        cursor: pointer;
+        text-align: left;
+        white-space: nowrap;
+    }
+    .pdf-menu-item:hover {
+        background: var(--bg-secondary);
+        color: var(--accent);
+    }
+
+    /* PDF preview modal: 90% of the viewport from all sides, gray backdrop
+       click closes it. */
+    .pdf-preview-overlay {
+        position: fixed;
+        inset: 5vh 5vw;
+        background: rgba(0, 0, 0, 0.6);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        z-index: 1000;
+        border-radius: 8px;
+    }
+    .pdf-preview-modal {
+        width: 100%;
+        height: 100%;
+        background: var(--bg-secondary);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+    }
+    .pdf-preview-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 8px 12px;
+        border-bottom: 1px solid var(--border);
+        background: var(--bg-tertiary);
+        flex-shrink: 0;
+    }
+    .pdf-preview-title {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--text);
+    }
+    .pdf-preview-close {
+        background: transparent;
+        border: 1px solid var(--btn-border);
+        border-radius: 4px;
+        color: var(--text-muted);
+        font-size: 11px;
+        font-family: inherit;
+        padding: 3px 10px;
+        cursor: pointer;
+    }
+    .pdf-preview-close:hover {
+        color: var(--text);
+        border-color: var(--accent);
+    }
+    .pdf-preview-frame {
+        flex: 1;
+        width: 100%;
+        border: none;
+        background: #fff;
+    }
+
+    /* Chat image thumbnails: small strip under assistant messages. */
+    .chat-image-strip {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 8px;
+        align-items: center;
+    }
+    .chat-image-thumb {
+        width: 120px;
+        height: 80px;
+        padding: 0;
+        border: 1px solid var(--btn-border);
+        border-radius: 6px;
+        overflow: hidden;
+        cursor: pointer;
+        background: var(--bg-tertiary);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+    }
+    .chat-image-thumb img {
+        width: 100%;
+        height: 100%;
+        object-fit: cover;
+        display: block;
+    }
+    .chat-image-thumb:hover {
+        border-color: var(--accent);
+    }
+    .chat-image-loading {
+        color: var(--text-muted);
+        font-size: 18px;
+    }
+    .chat-image-gone {
+        font-size: 10px;
+        color: var(--text-muted);
+        font-style: italic;
+        padding: 4px 8px;
+        border: 1px dashed var(--btn-border);
+        border-radius: 6px;
+    }
+    /* Clickable file paths in rendered markdown: opens the parent folder. */
+    .file-path-link {
+        cursor: pointer;
+        color: var(--accent);
+        border-bottom: 1px dotted color-mix(in srgb, var(--accent) 60%, transparent);
+    }
+    .file-path-link:hover {
+        border-bottom-style: solid;
+        cursor: pointer;
+    }
+    /* Pointer hand even when the path sits inside code/pre (UA styles can
+       otherwise reset the cursor to text). */
+    .markdown :global(code .file-path-link),
+    .markdown :global(pre .file-path-link) {
+        cursor: pointer;
+    }
+    .chat-image-vision-note {
+        width: 100%;
+        font-size: 10px;
+        color: var(--warning);
+    }
+
+    /* Full-size image viewer: 90% overlay, zoom + download controls. */
+    .image-viewer-overlay {
+        position: fixed;
+        inset: 5vh 5vw;
+        background: rgba(0, 0, 0, 0.75);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        z-index: 1000;
+        border-radius: 8px;
+    }
+    .image-viewer-modal {
+        width: 100%;
+        height: 100%;
+        background: var(--bg-secondary);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+    }
+    .image-viewer-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 12px;
+        border-bottom: 1px solid var(--border);
+        background: var(--bg-tertiary);
+        flex-shrink: 0;
+        flex-wrap: wrap;
+    }
+    .image-viewer-title {
+        font-size: 12px;
+        font-weight: 600;
+        color: var(--text);
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .image-viewer-source {
+        font-size: 9px;
+        font-weight: 400;
+        color: var(--text-muted);
+        border: 1px solid var(--btn-border);
+        border-radius: 4px;
+        padding: 1px 6px;
+        text-transform: uppercase;
+    }
+    .image-viewer-controls {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+    }
+    .image-viewer-btn {
+        background: transparent;
+        border: 1px solid var(--btn-border);
+        border-radius: 4px;
+        color: var(--text-muted);
+        font-size: 12px;
+        font-family: inherit;
+        width: 24px;
+        height: 24px;
+        cursor: pointer;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 0;
+    }
+    .image-viewer-btn:hover {
+        color: var(--accent);
+        border-color: var(--accent);
+    }
+    .image-viewer-zoom {
+        font-size: 10px;
+        color: var(--text-muted);
+        min-width: 36px;
+        text-align: center;
+    }
+    .image-viewer-close {
+        background: transparent;
+        border: 1px solid var(--btn-border);
+        border-radius: 4px;
+        color: var(--text-muted);
+        font-size: 11px;
+        font-family: inherit;
+        padding: 3px 10px;
+        cursor: pointer;
+    }
+    .image-viewer-close:hover {
+        color: var(--text);
+        border-color: var(--accent);
+    }
+    .image-viewer-body {
+        flex: 1;
+        overflow: auto;
+        display: flex;
+        /* flex-start (not center) so overflow is scrollable in both
+           directions when the image is zoomed beyond the viewport. */
+        align-items: flex-start;
+        justify-content: flex-start;
+        background: #111;
+        cursor: grab;
+    }
+    .image-viewer-body:active {
+        cursor: grabbing;
+    }
+    .image-viewer-sizer {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+        /* Auto margins center the sizer when it is smaller than the body
+           (fit-to-screen) while keeping overflow scrollable when larger. */
+        margin: auto;
+    }
+    .image-viewer-img {
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+        user-select: none;
+        -webkit-user-drag: none;
+    }
+    .image-viewer-loading,
+    .image-viewer-gone {
+        color: var(--text-muted);
+        font-size: 12px;
     }
 
     /* Forward target picker: appears at the bottom of the message list. */
@@ -3548,6 +4596,36 @@
         margin-bottom: 4px;
     }
 
+    /* Sudo password requests: the user approves the exact command and types
+       the password once; it goes only to the spawned sudo child's stdin. */
+    .sudo-request-row {
+        border-left: 2px solid #c07a8c;
+        padding-left: 8px;
+    }
+
+    .sudo-command {
+        display: block;
+        margin: 4px 0;
+        padding: 6px 8px;
+        background: var(--bg-tertiary);
+        border-radius: 4px;
+        font-family: var(--font-mono, monospace);
+        font-size: 12px;
+        white-space: pre-wrap;
+        word-break: break-word;
+    }
+
+    .sudo-hint {
+        font-size: 11px;
+        color: var(--text-muted);
+        margin-bottom: 4px;
+    }
+
+    .sudo-password-input {
+        width: 100%;
+        box-sizing: border-box;
+    }
+
     .plan-revising-status {
         font-size: 11px;
         color: var(--text-muted);
@@ -3638,6 +4716,10 @@
     }
     .chat-tool-option:hover {
         background: var(--bg-secondary);
+    }
+    .chat-tool-option.chat-tool-unavailable {
+        opacity: 0.55;
+        cursor: default;
     }
     .chat-tool-option input {
         accent-color: var(--accent);
@@ -3735,6 +4817,33 @@
         border-left: 2px solid var(--border);
         margin: 2px 0 2px 2px;
         padding-left: 8px;
+    }
+    /* Inline tool activity for regular (non-flow) chat: styled like the
+       flow panel's narration lines but rendered directly in the message
+       list between the user message and the assistant response. */
+    .chat-tool-activity {
+        margin: 4px 0 4px 2px;
+    }
+    .chat-tool-activity-line {
+        padding: 2px 0 2px 4px;
+        color: var(--text-muted);
+        font-style: italic;
+        border-left: 2px solid var(--border);
+        margin: 2px 0 2px 2px;
+        padding-left: 8px;
+        font-size: 12px;
+    }
+    .chat-tool-images {
+        margin: 4px 0 4px 2px;
+        padding-left: 10px;
+    }
+    /* Inline capture thumbnails in the flow progress: match the narration
+       line indentation (border-left + padding) and add extra separation so
+       the image reads as its own line under the tool call. */
+    .flow-inline-image {
+        margin: 6px 0 6px 2px;
+        padding: 4px 0 4px 10px;
+        border-left: 2px solid var(--border);
     }
     /* Loop-prevention interruption line: warning color so the user sees
        the agent was stopped for repeating itself. */

@@ -23,6 +23,10 @@ pub struct FlowRunResult {
     pub nodes_visited: usize,
     pub steps: Vec<FlowStepResult>,
     pub final_response: String,
+    /// Ids of images captured/presented during the run (registered in the
+    /// session image store). Used to stamp the persisted reply's had_images
+    /// flag so the UI can explain a missing image after the data is gone.
+    pub captured_image_ids: Vec<String>,
 }
 
 /// Per-node outcome recorded during a run.
@@ -56,17 +60,30 @@ struct VisionRoute {
     api_key: Option<String>,
 }
 
-struct CaptureRecord {
-    path: String,
-    route: Option<VisionRoute>,
+pub(crate) struct CaptureRecord {
+    pub(crate) path: String,
+    pub(crate) route: Option<VisionRoute>,
+    /// Set when the capture could not be sent to a vision model (e.g. the
+    /// routed model cannot process images). The chat shows an amber note.
+    pub(crate) vision_skipped: bool,
+}
+
+impl CaptureRecord {
+    pub(crate) fn new(path: String) -> Self {
+        Self { path, route: None, vision_skipped: false }
+    }
 }
 
 #[derive(Default)]
-struct ImageContext {
-    captures: Vec<CaptureRecord>,
-    preferred_server: Option<String>,
-    verified_this_step: bool,
-    error: Option<String>,
+pub(crate) struct ImageContext {
+    pub(crate) captures: Vec<CaptureRecord>,
+    pub(crate) preferred_server: Option<String>,
+    pub(crate) verified_this_step: bool,
+    pub(crate) error: Option<String>,
+    /// Ids of images registered in the session image store during this
+    /// context's lifetime. Collected so the persisted reply can be stamped
+    /// with the had_images flag (the image data itself is never persisted).
+    pub(crate) registered_image_ids: Vec<String>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -277,7 +294,7 @@ struct ToolLimitState {
     choice: Mutex<Option<ToolLimitChoice>>,
 }
 
-fn prompt_request_id(flow_id: &str, node_id: &str) -> String {
+pub(crate) fn prompt_request_id(flow_id: &str, node_id: &str) -> String {
     format!("{flow_id}:{node_id}:{}", uuid::Uuid::new_v4())
 }
 
@@ -317,8 +334,8 @@ fn resolve_tool_limit(flow_id: &str, request_id: Option<&str>, node_id: Option<&
     true
 }
 
-enum PromptKind { ToolLimit, Approval, Questions, PlanFeedback, PlanApproval, UserConfirmation, InstructionProposal }
-struct PendingPrompt { id: String, kind: PromptKind }
+pub(crate) enum PromptKind { ToolLimit, Approval, Questions, PlanFeedback, PlanApproval, UserConfirmation, InstructionProposal, SudoRequest }
+pub(crate) struct PendingPrompt { pub(crate) id: String, pub(crate) kind: PromptKind }
 impl Drop for PendingPrompt {
     fn drop(&mut self) {
         match self.kind {
@@ -329,15 +346,16 @@ impl Drop for PendingPrompt {
             PromptKind::PlanApproval => clear_plan_approvals(&self.id),
             PromptKind::UserConfirmation => clear_user_confirmations(&self.id),
             PromptKind::InstructionProposal => clear_instruction_proposals(&self.id),
+            PromptKind::SudoRequest => clear_sudo_requests(&self.id),
         }
     }
 }
 
-fn ensure_running(cancel: &AtomicBool) -> Result<(), String> {
+pub(crate) fn ensure_running(cancel: &AtomicBool) -> Result<(), String> {
     if cancel.load(Ordering::Relaxed) { Err("Stopped by user".into()) } else { Ok(()) }
 }
 
-async fn dispatch_tool<T, F: std::future::Future<Output = T>>(cancel: &AtomicBool, tool: impl FnOnce() -> F) -> Result<T, String> {
+pub(crate) async fn dispatch_tool<T, F: std::future::Future<Output = T>>(cancel: &AtomicBool, tool: impl FnOnce() -> F) -> Result<T, String> {
     dispatch_tool_with_timeout(cancel, std::time::Duration::from_secs(600), tool).await
 }
 
@@ -351,7 +369,7 @@ async fn dispatch_tool_with_timeout<T, F: std::future::Future<Output = T>>(cance
     }
 }
 
-async fn cancelled(cancel: &AtomicBool) {
+pub(crate) async fn cancelled(cancel: &AtomicBool) {
     while !cancel.load(Ordering::Relaxed) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
@@ -359,10 +377,17 @@ async fn cancelled(cancel: &AtomicBool) {
 
 // An inactivity bound, not a generation-duration cap: each complete model event
 // starts a fresh window. Allow slow local-model prefill/queueing five minutes.
-const MODEL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+pub(crate) const MODEL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 async fn model_io<T>(cancel: &AtomicBool, phase: &str, future: impl std::future::Future<Output = T>) -> Result<T, String> {
     model_io_with_timeout(cancel, phase, MODEL_IDLE_TIMEOUT, future).await
+}
+
+/// Public wrapper over `model_io` for the chat tool loop (chat_tools), which
+/// reuses the same cancellation + idle-timeout semantics without changing
+/// this function's behavior.
+pub(crate) async fn model_io_pub<T>(cancel: &AtomicBool, phase: &str, future: impl std::future::Future<Output = T>) -> Result<T, String> {
+    model_io(cancel, phase, future).await
 }
 
 async fn model_io_with_timeout<T>(cancel: &AtomicBool, phase: &str, idle: std::time::Duration, future: impl std::future::Future<Output = T>) -> Result<T, String> {
@@ -373,7 +398,7 @@ async fn model_io_with_timeout<T>(cancel: &AtomicBool, phase: &str, idle: std::t
     }
 }
 
-async fn next_model_event<S, B, E>(
+pub(crate) async fn next_model_event<S, B, E>(
     cancel: &AtomicBool,
     stream: &mut S,
     buffer: &mut Vec<u8>,
@@ -452,9 +477,9 @@ static CHAT_CANCELS: Mutex<Option<HashMap<String, Arc<AtomicBool>>>> = Mutex::ne
 /// verdict slot. `resolve_tool_approval` fills the verdict and notifies.
 static TOOL_APPROVALS: Mutex<Option<HashMap<String, Arc<ToolApprovalState>>>> = Mutex::new(None);
 
-struct ToolApprovalState {
-    notify: tokio::sync::Notify,
-    approved: AtomicBool,
+pub(crate) struct ToolApprovalState {
+    pub(crate) notify: tokio::sync::Notify,
+    pub(crate) approved: AtomicBool,
 }
 
 /// Pending plan-node question requests, keyed by request id. Each entry holds
@@ -481,9 +506,9 @@ fn lock_plan_map<T>(map: &Mutex<Option<HashMap<String, Arc<T>>>>) -> std::sync::
 /// verdict (approve/reject + optional feedback) fills the slot and notifies.
 static PLAN_APPROVALS: Mutex<Option<HashMap<String, Arc<PlanApprovalState>>>> = Mutex::new(None);
 
-struct PlanApprovalState {
-    notify: tokio::sync::Notify,
-    verdict: Mutex<Option<(bool, Option<String>)>>,
+pub(crate) struct PlanApprovalState {
+    pub(crate) notify: tokio::sync::Notify,
+    pub(crate) verdict: Mutex<Option<(bool, Option<String>)>>,
 }
 
 /// Pending user-confirmation requests raised by ANY node via the
@@ -491,7 +516,7 @@ struct PlanApprovalState {
 /// (confirm/reject + optional feedback) fills the slot and notifies.
 static USER_CONFIRMATIONS: Mutex<Option<HashMap<String, Arc<PlanApprovalState>>>> = Mutex::new(None);
 
-fn set_user_confirmation(id: &str) -> Arc<PlanApprovalState> {
+pub(crate) fn set_user_confirmation(id: &str) -> Arc<PlanApprovalState> {
     let state = Arc::new(PlanApprovalState {
         notify: tokio::sync::Notify::new(),
         verdict: Mutex::new(None),
@@ -532,6 +557,66 @@ pub async fn resolve_user_confirmation(id: String, approved: bool, feedback: Opt
     Ok(())
 }
 
+/// True when a shell command invokes sudo. Simple whitespace-delimited token
+/// scan over the whole string (no shell-grammar parsing): any token equal to
+/// `sudo` matches, so `sudo apt update` and `sudo -u root id` are detected,
+/// while `sudoers` and `mysudo` are not. Conservative by design: `echo sudo`
+/// also matches (the bare word IS a token) — a false positive only costs the
+/// user a password card, never a silent privilege escalation.
+pub(crate) fn command_needs_sudo(cmd: &str) -> bool {
+    cmd.split_whitespace().any(|token| token == "sudo")
+}
+
+/// Pending sudo password requests raised by the run_command sudo gate, keyed
+/// by request id. The user's verdict fills the slot and notifies:
+/// `(true, Some(password))` = approved with the password (delivered ONLY to
+/// the spawned `sudo -S` child's stdin — never logged, never in a tool
+/// result), `(false, None)` = rejected.
+static SUDO_REQUESTS: Mutex<Option<HashMap<String, Arc<PlanApprovalState>>>> = Mutex::new(None);
+
+pub(crate) fn set_sudo_request(id: &str) -> Arc<PlanApprovalState> {
+    let state = Arc::new(PlanApprovalState {
+        notify: tokio::sync::Notify::new(),
+        verdict: Mutex::new(None),
+    });
+    {
+        let mut map = lock_plan_map(&SUDO_REQUESTS);
+        map.get_or_insert_with(HashMap::new)
+            .insert(id.to_string(), state.clone());
+    }
+    state
+}
+
+pub(crate) fn clear_sudo_requests(id: &str) {
+    let mut map = lock_plan_map(&SUDO_REQUESTS);
+    if let Some(m) = map.as_mut() {
+        m.remove(id);
+    }
+}
+
+/// Resolve a pending sudo password request. `password` = the user typed it
+/// (approved: the command runs as `sudo -S -p '' <cmd>` with the password on
+/// the child's stdin); `None` = the user cancelled (the agent receives a
+/// BLOCKED result). Resolve-once: a second resolve for the same id fails.
+/// The password is never logged and never included in any returned value.
+#[tauri::command]
+pub async fn resolve_sudo_request(id: String, password: Option<String>) -> Result<(), String> {
+    let state = {
+        let mut map = lock_plan_map(&SUDO_REQUESTS);
+        let Some(m) = map.as_mut() else { return Err("No pending sudo requests".to_string()) };
+        match m.remove(&id) {
+            Some(s) => s,
+            None => return Err(format!("No pending sudo request: {id}")),
+        }
+    };
+    let password = password.filter(|p| !p.is_empty());
+    if let Ok(mut slot) = state.verdict.lock() {
+        *slot = Some((password.is_some(), password));
+    }
+    state.notify.notify_one();
+    Ok(())
+}
+
 /// Pending instruction-append proposals raised by a node via the
 /// `update_node_instruction` tool, keyed by request id. The user's verdict
 /// (approve / refine-with-addition / reject) fills the slot and notifies.
@@ -539,7 +624,7 @@ pub async fn resolve_user_confirmation(id: String, approved: bool, feedback: Opt
 /// grow, never be overwritten or removed.
 static INSTRUCTION_PROPOSALS: Mutex<Option<HashMap<String, Arc<PlanApprovalState>>>> = Mutex::new(None);
 
-fn set_instruction_proposal(id: &str) -> Arc<PlanApprovalState> {
+pub(crate) fn set_instruction_proposal(id: &str) -> Arc<PlanApprovalState> {
     let state = Arc::new(PlanApprovalState {
         notify: tokio::sync::Notify::new(),
         verdict: Mutex::new(None),
@@ -620,6 +705,70 @@ fn append_instruction_text(existing: Option<&str>, addition: &str) -> String {
     }
 }
 
+/// Validate an `update_node_instruction` target against the running flow's
+/// nodes BEFORE any user prompt is raised. Returns the target node when the
+/// id exists in the flow; otherwise an error listing the flow's real nodes
+/// so the model can self-correct (e.g. it passed "current" or a node id from
+/// a different flow).
+fn validate_instruction_target<'a>(flow: &'a Flow, target_id: &str) -> Result<&'a CanvasNode, String> {
+    flow.nodes
+        .iter()
+        .find(|n| n.id == target_id)
+        .ok_or_else(|| {
+            format!(
+                "Node not found: {target_id}. The running flow has these nodes: {}",
+                flow.nodes
+                    .iter()
+                    .map(|n| format!("\"{}\" [{}]", n.label, n.id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+}
+
+/// Resolve the display label for an instruction-append target. Falls back to
+/// the raw id when the node cannot be found, so the emit payload always
+/// carries something renderable.
+fn instruction_target_label<'a>(flow: &'a Flow, target_id: &str) -> String {
+    flow.nodes
+        .iter()
+        .find(|n| n.id == target_id)
+        .map(|n| n.label.clone())
+        .unwrap_or_else(|| target_id.to_string())
+}
+
+/// Look up the running flow's name for prompt context. Best-effort: a store
+/// read failure yields None and the flow-name line is simply omitted.
+fn flow_name_for(flow_id: &str) -> Option<String> {
+    crate::canvas::with_store(|| {
+        let store = crate::canvas::load_store()?;
+        Ok(store
+            .flows
+            .iter()
+            .find(|f| f.id == flow_id)
+            .map(|f| f.name.clone()))
+    })
+    .ok()
+    .flatten()
+}
+
+/// Prepend the running flow's name to a system prompt so the agent knows
+/// which flow it is executing instead of hallucinating one.
+fn with_flow_name(prompt: String, flow_name: Option<String>) -> String {
+    match flow_name {
+        Some(name) if !name.trim().is_empty() => {
+            format!("You are running in the flow \"{}\".\n\n{prompt}", name.trim())
+        }
+        _ => prompt,
+    }
+}
+
+/// Resolve the running flow's name and prepend it to a system prompt.
+/// Best-effort: a store read failure leaves the prompt unchanged.
+fn system_prompt_with_flow_name(flow_id: &str, prompt: String) -> String {
+    with_flow_name(prompt, flow_name_for(flow_id))
+}
+
 
 /// Running total of streamed output tokens for in-flight chat flow runs,
 /// keyed by session id. Every delta emitted during a chat-mode flow adds to
@@ -670,7 +819,7 @@ pub(crate) fn clear_chat_cancel_flag_if_current(session_id: &str, flag: &Arc<Ato
 /// emits `chat://tool-approval/{session_id}` with the request id, then awaits
 /// the notify; `resolve_tool_approval` (the frontend's Approve/Deny button)
 /// fills the verdict and wakes it.
-fn set_tool_approval(id: &str) -> Arc<ToolApprovalState> {
+pub(crate) fn set_tool_approval(id: &str) -> Arc<ToolApprovalState> {
     let state = Arc::new(ToolApprovalState {
         notify: tokio::sync::Notify::new(),
         approved: AtomicBool::new(false),
@@ -717,7 +866,7 @@ impl ToolPermissionMode {
     }
 
     /// True when this mode prompts for destructive calls.
-    fn prompts_destructive(self) -> bool {
+    pub(crate) fn prompts_destructive(self) -> bool {
         matches!(self, Self::Manual | Self::Assisted)
     }
 }
@@ -728,7 +877,7 @@ impl ToolPermissionMode {
 /// effect on the next tool call.
 static PERMISSION_MODES: Mutex<Option<HashMap<String, Arc<AtomicU8>>>> = Mutex::new(None);
 
-fn permission_mode_code(mode: ToolPermissionMode) -> u8 {
+pub(crate) fn permission_mode_code(mode: ToolPermissionMode) -> u8 {
     match mode {
         ToolPermissionMode::Manual => 0,
         ToolPermissionMode::Assisted => 1,
@@ -736,7 +885,7 @@ fn permission_mode_code(mode: ToolPermissionMode) -> u8 {
     }
 }
 
-fn permission_mode_from_code(code: u8) -> ToolPermissionMode {
+pub(crate) fn permission_mode_from_code(code: u8) -> ToolPermissionMode {
     match code {
         0 => ToolPermissionMode::Manual,
         1 => ToolPermissionMode::Assisted,
@@ -783,7 +932,7 @@ pub async fn set_tool_permission(session_id: String, mode: String) -> Result<(),
 /// next step. Canvas runs never register here (no chat filter).
 static CHAT_DISABLED_TOOLS: Mutex<Option<HashMap<String, Vec<String>>>> = Mutex::new(None);
 
-fn chat_disabled_tools(session_id: &str) -> Option<Vec<String>> {
+pub(crate) fn chat_disabled_tools(session_id: &str) -> Option<Vec<String>> {
     let map = CHAT_DISABLED_TOOLS.lock().ok()?;
     map.as_ref()?.get(session_id).cloned()
 }
@@ -832,7 +981,7 @@ fn chat_repo(session_id: &str) -> Option<crate::session::SessionRepo> {
 /// each tool call so mid-run changes apply immediately.
 static CHAT_FORCED_MANUAL_TOOLS: Mutex<Option<HashMap<String, Vec<String>>>> = Mutex::new(None);
 
-fn chat_forced_manual_tools(session_id: &str) -> Option<Vec<String>> {
+pub(crate) fn chat_forced_manual_tools(session_id: &str) -> Option<Vec<String>> {
     let map = CHAT_FORCED_MANUAL_TOOLS.lock().ok()?;
     map.as_ref()?.get(session_id).cloned()
 }
@@ -1263,7 +1412,12 @@ screenshot tool to capture the result and verify it visually before reporting \
 the work done. You receive a vision description, not raw pixels; use \
 query_screenshot for follow-up questions about the SAME image without \
 capturing again. Verify what the task actually changed — not that the app \
-merely launched. IMPORTANT: not every model can see images. If a screenshot \
+merely launched. Every capture is shown to the user automatically in the \
+progress breakdown — do NOT call present_image for an image you just \
+captured; that would show it twice. Only use present_image for images that \
+were NOT captured by the screenshot/browser_check tools (e.g. a diagram \
+file, or an image you want to re-show with a caption). \
+IMPORTANT: not every model can see images. If a screenshot \
 call comes back BLOCKED because the vision backend cannot process images, \
 do NOT retry it and do NOT guess the image contents — report that visual \
 verification was unavailable and why, and fall back to whatever non-visual \
@@ -1284,7 +1438,8 @@ a node's instruction set (yours or another node's). The user must approve the \
 proposal (they can add their own text alongside yours). Proposals are \
 APPEND-ONLY: never propose overwriting or removing an existing instruction. \
 Only propose when the lesson is genuinely reusable across future runs, not \
-for one-off details — keep instruction sets lean.";
+for one-off details — keep instruction sets lean. Propose AT MOST ONE lesson \
+per run unless you have clearly distinct, equally valuable lessons.";
 
 /// The validate-then-fix doctrine, hardcoded into every step-node prompt:
 /// problems must be reproduced and verified against real state before any
@@ -1390,7 +1545,7 @@ fn plan_state_prompt(state: PlanPhaseState) -> String {
 
 /// Human-friendly one-line description of a tool call for the approval
 /// prompt: plain text instead of raw JSON arguments.
-fn tool_call_summary(name: &str, args: &serde_json::Value) -> String {
+pub(crate) fn tool_call_summary(name: &str, args: &serde_json::Value) -> String {
     match name {
         "web_search" => {
             let q = args["query"].as_str().unwrap_or("");
@@ -1475,7 +1630,7 @@ fn tool_call_summary(name: &str, args: &serde_json::Value) -> String {
 /// loop. The runner then interrupts the node, tells the user, and restarts
 /// the node with a notice describing exactly where it was looping so it can
 /// continue without repeating the cycle.
-struct LoopGuard {
+pub(crate) struct LoopGuard {
     /// Fingerprint of each executed call, in order.
     history: Vec<String>,
     /// How many times the current fingerprint has occurred in a row.
@@ -1484,26 +1639,36 @@ struct LoopGuard {
     current: String,
     /// Consecutive loop interruptions for this node; the second one stops
     /// the node for good instead of restarting it again.
-    interruptions: usize,
+    pub(crate) interruptions: usize,
 }
 
 /// A tool call repeats this many times before the guard fires.
-const LOOP_REPEAT_LIMIT: usize = 3;
-/// Maximum loop interruptions per node before the run stops unverified.
-const LOOP_MAX_INTERRUPTIONS: usize = 2;
+pub(crate) const LOOP_REPEAT_LIMIT: usize = 3;
+/// Redirect attempts granted per node before the agent is killed and a
+/// fresh agent is spawned in its place with the pre-loop context.
+pub(crate) const LOOP_MAX_INTERRUPTIONS: usize = 3;
 /// Shortest and longest cycle lengths the cycle detector considers.
 const LOOP_CYCLE_MIN: usize = 2;
 const LOOP_CYCLE_MAX: usize = 5;
+/// Hard cap on TOTAL tool calls per node/turn when loop prevention is on.
+/// Hitting it does not stop the run: the node is redirected with a notice
+/// describing where it is, and gets a fresh chance to converge.
+pub(crate) const NODE_TOOL_CALL_CAP: usize = 50;
+/// Degenerate-text detection: a model that repeats the same short phrase
+/// (or a single word/character) over and over is stuck. After this many
+/// consecutive identical fragments the round is interrupted.
+const DEGENERATE_FRAGMENT_LIMIT: usize = 6;
+const DEGENERATE_MAX_FRAGMENT_LEN: usize = 40;
 
 impl LoopGuard {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         LoopGuard { history: Vec::new(), current_run: 0, current: String::new(), interruptions: 0 }
     }
 
     /// Record one executed tool call. Returns `Some((fingerprint, occurrence))`
     /// when this call is the LOOP_REPEAT_LIMIT-th repetition of the same
     /// fingerprint — the point where the runner must interrupt.
-    fn observe(&mut self, name: &str, args: &serde_json::Value) -> Option<(String, usize)> {
+    pub(crate) fn observe(&mut self, name: &str, args: &serde_json::Value) -> Option<(String, usize)> {
         let fingerprint = loop_fingerprint(name, args);
         if fingerprint == self.current && !self.current.is_empty() {
             self.current_run += 1;
@@ -1527,7 +1692,7 @@ impl LoopGuard {
     /// LOOP_REPEAT_LIMIT full cycles. Returns `Some(pattern)` when the agent
     /// is cycling through different calls (e.g. A→B→C→A→B→C) even though no
     /// single call repeats consecutively.
-    fn detect_cycle(&self) -> Option<Vec<String>> {
+    pub(crate) fn detect_cycle(&self) -> Option<Vec<String>> {
         let n = self.history.len();
         if n < LOOP_CYCLE_MIN * LOOP_REPEAT_LIMIT {
             return None;
@@ -1558,7 +1723,7 @@ impl LoopGuard {
 
     /// Called after an interruption: the next identical call must not fire
     /// again immediately, so the run counter resets.
-    fn after_interruption(&mut self) {
+    pub(crate) fn after_interruption(&mut self) {
         self.interruptions += 1;
         self.current_run = 0;
         self.current.clear();
@@ -1566,9 +1731,52 @@ impl LoopGuard {
     }
 }
 
+/// Degenerate-text monitor: catches a model stuck repeating the same short
+/// phrase, word, or character over and over (the "same word infinitely"
+/// failure mode). Feed it each streamed content fragment; it returns `true`
+/// when the same fragment has arrived DEGENERATE_FRAGMENT_LIMIT times in a
+/// row. Fragments longer than DEGENERATE_MAX_FRAGMENT_LEN are ignored (long
+/// prose legitimately repeats words); the fragment is normalized (trimmed,
+/// lowercased) so trivial casing/whitespace differences still match.
+pub(crate) struct DegenerateTextGuard {
+    current: String,
+    run: usize,
+}
+
+impl DegenerateTextGuard {
+    pub(crate) fn new() -> Self {
+        DegenerateTextGuard { current: String::new(), run: 0 }
+    }
+
+    /// Record one streamed content fragment. Returns `true` when the model
+    /// is stuck repeating the same short fragment.
+    pub(crate) fn observe(&mut self, fragment: &str) -> bool {
+        let normalized = fragment.trim().to_lowercase();
+        if normalized.is_empty() || normalized.chars().count() > DEGENERATE_MAX_FRAGMENT_LEN {
+            // Long or empty fragments break any repetition streak.
+            self.current.clear();
+            self.run = 0;
+            return false;
+        }
+        if normalized == self.current && !self.current.is_empty() {
+            self.run += 1;
+        } else {
+            self.current = normalized;
+            self.run = 1;
+        }
+        self.run >= DEGENERATE_FRAGMENT_LIMIT
+    }
+
+    /// Reset after an interruption so the next round starts fresh.
+    pub(crate) fn reset(&mut self) {
+        self.current.clear();
+        self.run = 0;
+    }
+}
+
 // A model may return several tool calls in one response. If a loop interrupts
 // that batch, acknowledge the unexecuted calls before sending another request.
-fn complete_interrupted_tool_batch(messages: &mut Vec<serde_json::Value>) {
+pub(crate) fn complete_interrupted_tool_batch(messages: &mut Vec<serde_json::Value>) {
     let Some(assistant) = messages.iter().rposition(|message| {
         message["role"] == "assistant" && message["tool_calls"].is_array()
     }) else {
@@ -1596,27 +1804,27 @@ fn complete_interrupted_tool_batch(messages: &mut Vec<serde_json::Value>) {
 /// Canonical fingerprint of a tool call: name plus its arguments serialized
 /// with sorted keys, so semantically identical calls match regardless of key
 /// order.
-fn loop_fingerprint(name: &str, args: &serde_json::Value) -> String {
+pub(crate) fn loop_fingerprint(name: &str, args: &serde_json::Value) -> String {
     format!("{name}:{}", serde_json::to_string(args).unwrap_or_default())
 }
 
 /// The notice injected when a node restarts after a loop interruption.
-fn loop_restart_notice(fingerprint: &str, occurrence: usize, interruptions: usize) -> String {
+pub(crate) fn loop_restart_notice(fingerprint: &str, occurrence: usize, interruptions: usize) -> String {
     let (tool, args) = fingerprint.split_once(':').unwrap_or((fingerprint, "{}"));
     let summary = tool_call_summary(tool, &serde_json::from_str(args).unwrap_or_default());
     format!(
         "LOOP PREVENTION: you were interrupted because you called the same \
          tool with the same arguments {occurrence} times in a row ({summary}). \
          Repeating it will not change the result. This is interruption \
-         {interruptions} of {LOOP_MAX_INTERRUPTIONS} — one more identical loop \
-         stops this node unverified. Continue from where you were with a \
+         {interruptions} of {LOOP_MAX_INTERRUPTIONS} — after the last one, a \
+         fresh agent takes over this node. Continue from where you were with a \
          different approach: change the arguments, use a different tool, or \
          conclude with what you already know. Do not repeat the interrupted call."
     )
 }
 
 /// The notice injected when a node restarts after a cycle interruption.
-fn loop_cycle_notice(pattern: &[String], interruptions: usize) -> String {
+pub(crate) fn loop_cycle_notice(pattern: &[String], interruptions: usize) -> String {
     let summaries: Vec<String> = pattern
         .iter()
         .map(|fp| {
@@ -1628,12 +1836,142 @@ fn loop_cycle_notice(pattern: &[String], interruptions: usize) -> String {
         "LOOP PREVENTION: you were interrupted because you are cycling through \
          the same sequence of tool calls repeatedly: {} → {} → ... (repeating \
          {} times). This pattern will not converge. This is interruption \
-         {interruptions} of {LOOP_MAX_INTERRUPTIONS} — one more identical cycle \
-         stops this node unverified. Break the cycle: try a completely \
+         {interruptions} of {LOOP_MAX_INTERRUPTIONS} — after the last one, a \
+         fresh agent takes over this node. Break the cycle: try a completely \
          different approach, use a different tool, or conclude with what you \
          already know. Do not repeat the same sequence."
         , summaries.join(" → "), summaries.len(), LOOP_REPEAT_LIMIT
     )
+}
+
+/// The redirect notice injected when a node/turn hits the hard tool-call cap
+/// (NODE_TOOL_CALL_CAP). The run is NOT stopped: the node gets a fresh chance
+/// to converge with an explicit "you seem to be looping" brief.
+pub(crate) fn tool_call_cap_notice(_label: &str, total_calls: usize) -> String {
+    format!(
+        "LOOP PREVENTION (redirect): you have made {total_calls} tool calls \
+         without producing a final answer. You seem to be looping — I checked \
+         your recent calls and they are repeating or cycling. You keep full \
+         tool access; the only rule is: do not call the same tool with the \
+         same arguments again, and do not cycle through the same sequence. \
+         Continue from where you are with a DIFFERENT approach, or conclude \
+         with what you already know. If you cannot make progress, say so and \
+         stop."
+    )
+}
+
+/// The notice injected when degenerate text repetition is detected (the model
+/// is stuck repeating the same phrase/word/character).
+pub(crate) fn degenerate_text_notice() -> String {
+    "LOOP PREVENTION: your last response was stuck repeating the same text \
+     over and over. That repetition is not progress. Stop, re-read the task, \
+     and produce a fresh, concise response or a different tool call. Do not \
+     repeat the same text.".to_string()
+}
+
+/// The brief given to a FRESH agent spawned in place of one that looped
+/// past all of its redirects. The conversation is reset to the node's
+/// starting context, so this notice is the fresh agent's first user message.
+pub(crate) fn respawn_notice(label: &str, attempts: usize, progress: &str) -> String {
+    let progress_section = if progress.trim().is_empty() {
+        "I scanned the previous agent's conversation and found no usable \
+         progress to hand over — you are starting from the original task."
+            .to_string()
+    } else {
+        format!(
+            "I scanned the previous agent's conversation before discarding \
+             it. Here is the last usable progress it made:\n\n{progress}\n\n\
+             Start from this standing. Do not redo work that is already \
+             captured above."
+        )
+    };
+    format!(
+        "MANAGER REDIRECT: the previous agent working on \"{label}\" kept \
+         looping and was stopped after {attempts} redirect attempts. You are \
+         the fresh agent taking over this node. {progress_section} \
+         You have full tool access — reading files, editing, running \
+         commands, everything. The warning is only this: do not call the \
+         same tool with the same arguments repeatedly, and do not cycle \
+         through the same sequence of calls. If you start looping you will \
+         be replaced too. Finish the step with what you have."
+    )
+}
+
+/// Scan a looping agent's conversation for the last usable progress before
+/// it is discarded: the most recent substantive assistant text (skipping
+/// degenerate repetition), trimmed to a size the fresh agent can absorb.
+/// Returns an empty string when nothing usable was found.
+pub(crate) fn extract_last_progress(messages: &[serde_json::Value]) -> String {
+    const MAX_CHARS: usize = 2000;
+    // Walk backwards for the most recent assistant message with substantive
+    // (non-empty, non-degenerate) content.
+    for m in messages.iter().rev() {
+        if m["role"] != "assistant" || !m["content"].is_string() {
+            continue;
+        }
+        let candidate = m["content"].as_str().unwrap_or("").trim();
+        if candidate.is_empty() || is_degenerate_tail(candidate) {
+            continue;
+        }
+        return truncate_progress(candidate, MAX_CHARS);
+    }
+    String::new()
+}
+
+/// True when the tail of `text` is stuck repeating a short fragment (the
+/// same degenerate pattern DegenerateTextGuard catches, applied to a
+/// finished string).
+fn is_degenerate_tail(text: &str) -> bool {
+    let tail: String = text.chars().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect();
+    let tail = tail.trim().to_lowercase();
+    if tail.chars().count() < 20 {
+        return false;
+    }
+    // Check for a repeated short fragment (word or short phrase) at the end.
+    let words: Vec<&str> = tail.split_whitespace().collect();
+    if words.len() < 6 {
+        return false;
+    }
+    // Look for the last word repeating 4+ times in a row, or a 2-4 word
+    // phrase repeating 3+ times.
+    let last = words[words.len() - 1];
+    let mut run = 1;
+    for w in words[..words.len() - 1].iter().rev() {
+        if *w == last {
+            run += 1;
+        } else {
+            break;
+        }
+    }
+    if run >= 4 {
+        return true;
+    }
+    // Check 2-word phrase repetition.
+    if words.len() >= 8 {
+        let phrase = format!("{} {}", words[words.len() - 2], words[words.len() - 1]);
+        let joined = words.join(" ");
+        let count = joined.matches(&phrase).count();
+        if count >= 3 {
+            return true;
+        }
+    }
+    false
+}
+
+fn truncate_progress(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    // Keep the TAIL of the text (most recent progress), prefixed with an
+    // ellipsis marker. Byte-offset from the end is safe here because the
+    // slice boundary lands on a char boundary only when the text is ASCII;
+    // for multi-byte text, back off to the nearest boundary.
+    let mut start = text.len().saturating_sub(max_chars);
+    while start < text.len() && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let tail = &text[start..];
+    format!("…{}", tail.trim_start())
 }
 
 /// Short human description of a node type, used in flow-position notices.
@@ -1774,7 +2112,7 @@ fn build_prompt(node: &CanvasNode, context: &str, brief: Option<&str>) -> String
 }
 
 /// One entry in the tool registry: metadata plus the OpenAI function schema.
-struct ToolDef {
+pub(crate) struct ToolDef {
     name: &'static str,
     description: &'static str,
     category: &'static str, // "web" | "terminal" | "filesystem" | "desktop" | "app"
@@ -1786,11 +2124,11 @@ struct ToolDef {
 }
 
 /// The full tool registry. Order here is the order shown in the UI.
-fn tool_registry() -> Vec<ToolDef> {
+pub(crate) fn tool_registry() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "web_search",
-            description: "Search the web and return a list of result pages (url, title).",
+            description: "Search the web (Bing-backed, 15-second timeout) and return a list of result pages as title + URL ONLY — no snippets or page content, so you cannot judge relevance from the results themselves. Follow up with fetch_url (static pages) or browser_check (JavaScript-heavy pages) to read the content of a result.",
             category: "web",
             dangerous: false,
             schema: serde_json::json!({
@@ -1805,7 +2143,7 @@ fn tool_registry() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "fetch_url",
-            description: "Fetch a URL and return its readable text content (title + body).",
+            description: "Fetch a URL and return its readable text content (title + body). Plain HTTP fetch with a 15-second timeout: JavaScript is NOT executed, so single-page apps (React/Vue/etc.) return near-empty content — use browser_check for those. Non-success HTTP status codes are reported as errors.",
             category: "web",
             dangerous: false,
             schema: serde_json::json!({
@@ -1819,7 +2157,7 @@ fn tool_registry() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "submit_coverage",
-            description: "Test nodes only: execute the real coverage command in the bound Git repository, require successful exit, and independently parse fresh LCOV/Cobertura reports against the original changed lines. Existing report files are removed first. Provide paths inside existing repository directories. No model claim is accepted as a metric. This executes a shell command; command isolation is not provided. Runtime pauses for user decision after three improvement attempts.",
+            description: "Test nodes only: execute the real coverage command in the bound Git repository, require successful exit, and independently parse fresh LCOV/Cobertura reports against the original changed lines. Existing report files are removed first. Provide paths inside existing repository directories. No model claim is accepted as a metric. This executes a shell command; command isolation is not provided. When measured coverage is below the threshold, the tool reports the shortfall and how many automatic improvement attempts remain (add focused tests, then call again); after those attempts are exhausted, the runtime pauses for a user decision (lower the threshold, accept measured coverage, or grant more attempts).",
             category: "terminal", dangerous: true, conditional: false,
             schema: serde_json::json!({"type":"object", "properties": {
                 "command":{"type":"string"},
@@ -1828,7 +2166,7 @@ fn tool_registry() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "run_command",
-            description: "Run a shell command and return its combined stdout/stderr output with the exit code.",
+            description: "Run a shell command via `sh -c` (POSIX shell, no login shell — user aliases and shell-init PATH additions are NOT available) and return its combined stdout/stderr output with the exit code. Limits: the command is killed after 30 seconds (a timeout is reported as an error, not a command failure), and output is truncated at 8000 characters. Do not use this for long-running builds or test suites that exceed 30s. Commands run as the app's user with no interactive terminal: interactive/TUI commands will not work. Sudo IS supported: when the command invokes `sudo`, the run pauses and the user is shown a password card in the chat; if they approve, the command runs as `sudo -S -p '' <cmd>` with their password delivered only to the command's stdin (you never see it), and if they cancel you receive a BLOCKED result. Do not embed passwords in the command string.",
             category: "terminal",
             dangerous: true,
             schema: serde_json::json!({
@@ -1842,7 +2180,7 @@ fn tool_registry() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "read_file",
-            description: "Read a UTF-8 text file. Returns the whole file when small; large files report their total line count and the first section, and can be re-read with start_line/end_line to page through them. Only paths inside the user's home directory or /tmp are allowed.",
+            description: "Read a UTF-8 text file. The file must already exist (this tool never creates files — use write_file for that). Returns the whole file when small; large files report their total line count and the first section (up to 12000 characters per read), and can be re-read with start_line/end_line to page through them. Lines longer than the per-read limit are paged by character with start_char/end_char instead. Only paths inside the user's home directory or /tmp are allowed.",
             category: "filesystem",
             dangerous: false,
             schema: serde_json::json!({
@@ -1860,7 +2198,7 @@ fn tool_registry() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search_files",
-            description: "Search file contents for a pattern and return each match with 5 context lines around it (the matching line is marked with >). The pattern is a regex (or set pattern=false for a literal substring). Optionally filter which files are searched with a glob (e.g. \"*.rs\", \"src/**/*.js\"). Skips binary files and common build/dependency directories. Only paths inside the user's home directory or /tmp are searched.",
+            description: "Search file contents for a pattern and return each match with 5 context lines around it (the matching line is marked with >). The pattern is a regex (or set pattern=false for a literal substring). Optionally filter which files are searched with a glob (e.g. \"*.rs\", \"src/**/*.js\"). Skips binary files and common build/dependency directories (.git, node_modules, target, build, dist, .svelte-kit, .next, .cache, __pycache__, venv, vendor, etc.). Results are capped at max_results (default 100, max 500); when truncated, narrow the pattern or glob. Only paths inside the user's home directory or /tmp are searched.",
             category: "filesystem",
             dangerous: false,
             schema: serde_json::json!({
@@ -1878,7 +2216,7 @@ fn tool_registry() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "list_directory",
-            description: "List the entries of a directory (name, whether it is a directory, and file size). Only paths inside the user's home directory or /tmp are allowed.",
+            description: "List the entries of a directory (name, whether it is a directory, and file size). The listing is capped at 200 entries (truncation is reported). Only paths inside the user's home directory or /tmp are allowed.",
             category: "filesystem",
             dangerous: false,
             schema: serde_json::json!({
@@ -1892,7 +2230,7 @@ fn tool_registry() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "write_file",
-            description: "Write UTF-8 text to a file, creating it (and parent directories) if needed or overwriting it entirely. Only paths inside the user's home directory or /tmp are allowed.",
+            description: "Write UTF-8 text to a file, creating it (and parent directories) if needed or overwriting it entirely — there is no append mode and no merge; the full content replaces whatever is there. Only paths inside the user's home directory or /tmp are allowed.",
             category: "filesystem",
             dangerous: true,
             schema: serde_json::json!({
@@ -1907,7 +2245,7 @@ fn tool_registry() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "edit_file",
-            description: "Replace an exact string in an existing UTF-8 text file. The old_string must match exactly one location in the file; the edit is refused otherwise. Only paths inside the user's home directory or /tmp are allowed.",
+            description: "Replace an exact string in an existing UTF-8 text file. The file must already exist, and old_string must match exactly one location in the file (whitespace and indentation included) — the edit is refused otherwise, so include enough surrounding context to be unique. Only paths inside the user's home directory or /tmp are allowed.",
             category: "filesystem",
             dangerous: true,
             schema: serde_json::json!({
@@ -1923,7 +2261,7 @@ fn tool_registry() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "screenshot",
-            description: "Capture the user's desktop screen to a PNG file and return its path plus a description of what is visible. Use this to visually verify the result of work — e.g. after launching an app, screenshot it to check the feature actually renders. Image analysis is routed separately; read_file does not provide image pixels to the reviewer.",
+            description: "Capture the user's desktop screen to a PNG file and return its path plus a description of what is visible. Use this to visually verify the result of work — e.g. after launching an app, screenshot it to check the feature actually renders. Image analysis is routed to the configured vision model; read_file does not provide image pixels to the reviewer. If capture or analysis fails, the result starts with BLOCKED: — treat that as a hard stop for visual verification and never guess what the screen shows. The captured image is shown to the user automatically in the progress breakdown.",
             category: "desktop",
             dangerous: false,
             schema: serde_json::json!({
@@ -1937,7 +2275,7 @@ fn tool_registry() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "query_screenshot",
-            description: "Ask a follow-up question about a screenshot captured earlier in this flow (by the screenshot tool). The saved image is re-sent to the vision model with your question, so you get a fresh, focused description of what is visible — e.g. 'is the login form visible in the screenshot?' or 'what text is shown in the window?'. Only available when a screenshot was captured earlier in the flow.",
+            description: "Ask a follow-up question about the MOST RECENT screenshot captured in this run (by the screenshot or browser_check tool). The saved image is re-sent to the SAME vision backend that analyzed the original capture, with your question, so you get a fresh, focused description of what is visible — e.g. 'is the login form visible in the screenshot?' or 'what text is shown in the window?'. Only the latest capture is queryable (earlier captures in the run are not). Only available when a screenshot was captured earlier in the flow.",
             category: "desktop",
             dangerous: false,
             schema: serde_json::json!({
@@ -1950,8 +2288,25 @@ fn tool_registry() -> Vec<ToolDef> {
             conditional: true,
         },
         ToolDef {
+            name: "present_image",
+            description: "Present an image to the user in the chat as a clickable thumbnail (they can open it full-size, zoom, and download it). Presents a specific image file by path, or captures a fresh desktop/browser screenshot to present. IMPORTANT: images captured by the screenshot/browser_check tools are ALREADY shown to the user automatically in the progress breakdown — do NOT use this tool for those, it would show them twice. Use this only for images that were not captured by those tools (e.g. a diagram or chart file on disk) that the user should see. WARNING: if called with neither path nor capture, it falls back to presenting the most recent capture from this run — which is usually a screenshot/browser_check image that is already shown, causing a duplicate. Always pass an explicit path or capture.",
+            category: "desktop",
+            dangerous: false,
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Optional: path to an existing image file (png/jpg/gif/webp) to present, e.g. a screenshot captured earlier in this flow." },
+                    "capture": { "type": "string", "enum": ["desktop", "browser"], "description": "Optional: capture a fresh image to present. 'desktop' takes a screen capture; 'browser' requires 'url' and screenshots that page (needs browser tooling)." },
+                    "url": { "type": "string", "description": "Required when capture is 'browser': the page URL to screenshot." },
+                    "caption": { "type": "string", "description": "Optional short caption describing the image for the user." }
+                },
+                "required": []
+            }),
+            conditional: false,
+        },
+        ToolDef {
             name: "browser_check",
-            description: "Drive a headless browser (Playwright) against a web page: navigate to a URL, interact with the page (click, type, wait), extract DOM state, capture console errors, and take a screenshot of the rendered page. PREFER THIS TOOL over the desktop screenshot tool for anything running in a browser — it gives precise DOM state, console logs, and clean page screenshots instead of coarse desktop captures. Returns the page state plus a screenshot path; the screenshot is analyzed by the vision model when one is available.",
+            description: "Drive a headless browser (Playwright) against a web page: navigate to a URL, interact with the page (click, type, wait), extract DOM state, capture console errors, and take a screenshot of the rendered page. PREFER THIS TOOL over the desktop screenshot tool for anything running in a browser — it gives precise DOM state, console logs, and clean page screenshots instead of coarse desktop captures. Returns the page state plus a screenshot path; the screenshot is analyzed by the vision model when one is available. Limits: each call has a 95-second total timeout (navigation + all actions + capture); actions are CSS-selector-based with no built-in wait for navigation to settle after click/type — add explicit wait actions when a click triggers a page load.",
             category: "desktop",
             dangerous: false,
             schema: serde_json::json!({
@@ -1976,6 +2331,21 @@ fn tool_registry() -> Vec<ToolDef> {
                     "full_page": { "type": "boolean", "description": "Capture the full scrollable page instead of just the viewport (default false)." }
                 },
                 "required": ["url"]
+            }),
+            conditional: false,
+        },
+        ToolDef {
+            name: "export_pdf",
+            description: "Export content as a PDF file the user can download. Provide the content as Markdown (it is rendered to styled HTML first) and an optional filename. The PDF is saved under ~/.local/share/proverb/pdf/<chat-id>/ and the absolute path is returned — report that path to the user. Use this when the user asks for research, recipes, reports, or any response as a downloadable PDF. Requires the browser tooling (Playwright/Chromium) to be set up; if it is missing the tool reports the failure and the user must set it up in Settings.",
+            category: "app",
+            dangerous: false,
+            schema: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "content": { "type": "string", "description": "The Markdown content to export as a PDF." },
+                    "filename": { "type": "string", "description": "Optional filename for the PDF (without or with .pdf). Defaults to a generated name." }
+                },
+                "required": ["content"]
             }),
             conditional: false,
         },
@@ -2007,7 +2377,7 @@ fn tool_registry() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "update_node_instruction",
-            description: "Propose appending a learned lesson to a node's instruction set so future runs of this flow benefit from it. Use this when you discovered something valuable during this run — a pitfall, a constraint, a fix that worked — that the node's instructions should carry forward. You construct the exact text to ADD; the user must approve it (they can also add their own text alongside yours). APPEND-ONLY: the existing instruction is never modified or removed, and the proposal BLOCKS until the user decides. Never propose overwriting an instruction set — only additions.",
+            description: "Propose appending a learned lesson to a node's instruction set so future runs of this flow benefit from it. Use this when you discovered something valuable during this run — a pitfall, a constraint, a fix that worked — that the node's instructions should carry forward. You construct the exact text to ADD; the user must approve it (they can also add their own text alongside yours). APPEND-ONLY: the existing instruction is never modified or removed, and the proposal BLOCKS until the user decides. Never propose overwriting an instruction set — only additions. The node_id must be a real node from the currently running flow (use get_flow_graph to see available nodes).",
             category: "app",
             dangerous: false,
             schema: serde_json::json!({
@@ -2023,7 +2393,7 @@ fn tool_registry() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search_chat_history",
-            description: "Search the conversation history across chats. Searches the CURRENT chat first, then all other chats. Use this to recall what was discussed or decided earlier — e.g. when the user references work done in another chat (\"I built that feature in the other chat, look it up\"), or to find past decisions, bug reports, or design discussions. Pass a query (case-insensitive substring); optionally a chat title or id to search only that chat. Read-only.",
+            description: "Search the conversation history across OPEN chats. Searches the CURRENT chat first, then all other open chats (most recently updated first). Use this to recall what was discussed or decided earlier — e.g. when the user references work done in another chat (\"I built that feature in the other chat, look it up\"), or to find past decisions, bug reports, or design discussions. Pass a query (case-insensitive substring); optionally a chat title or id to search only that chat. Results are capped at 5 matching messages per chat, each shown as a ~300-character snippet with role and timestamp — snippets are excerpts, not full messages. Read-only.",
             category: "app",
             dangerous: false,
             schema: serde_json::json!({
@@ -2038,7 +2408,7 @@ fn tool_registry() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "get_flow_graph",
-            description: "Get the structured graph of a flow: every node (id, type, label, position, instruction, and type-specific options) and every edge (from, to, label, parallel/fallback flags). Pass a flow name or id to inspect a specific flow; omit it for the active flow. Read-only. Use this to verify the flow's actual structure (positions, connections, flags) instead of guessing — e.g. when the user reports a problem with node alignment, connections, or routing.",
+            description: "Get the structured graph of a flow: every node (id, type, label, position, instruction, and type-specific options) and every edge (from, to, label, parallel/fallback flags). Pass a flow name or id to inspect a specific flow. If omitted, it returns the active flow — or, when no flow is active, the FIRST saved flow, which may NOT be the flow you are running. To be certain you are inspecting the flow you are running in, pass its name or id explicitly (the running flow's name is given in your system prompt). Read-only. Use this to verify the flow's actual structure (positions, connections, flags) instead of guessing — e.g. when the user reports a problem with node alignment, connections, or routing.",
             category: "app",
             dangerous: false,
             schema: serde_json::json!({
@@ -2064,6 +2434,9 @@ pub async fn list_tool_definitions() -> Vec<serde_json::Value> {
                 "description": t.description,
                 "category": t.category,
                 "dangerous": t.dangerous,
+                // Tools whose dependencies are missing are flagged so the UI
+                // can show them as unavailable instead of offering them.
+                "available": with_dependency_gating(vec![t.name.to_string()]).len() == 1,
             })
         })
         .collect()
@@ -2072,13 +2445,33 @@ pub async fn list_tool_definitions() -> Vec<serde_json::Value> {
 /// Tool names enabled by both the chat policy and the node's selection.
 /// `has_screenshot` gates conditional tools (query_screenshot) — they are only
 /// offered when a screenshot was captured earlier in the flow.
-fn enabled_tool_names(
+pub(crate) fn enabled_tool_names(
     node: Option<&CanvasNode>,
     chat_disabled: Option<&[String]>,
     has_screenshot: bool,
 ) -> Vec<String> {
     // Global tool filtering removed — tool permissions are now chat-based only.
-    filter_tool_names(node, chat_disabled, has_screenshot)
+    // Dependency gating: tools whose runtime dependencies are missing (e.g.
+    // browser_check without the Playwright/Chromium stack) are hidden from
+    // agents entirely, so a node never sees or attempts a tool it cannot run.
+    with_dependency_gating(filter_tool_names(node, chat_disabled, has_screenshot))
+}
+
+/// Drops tools whose dependencies are not installed. `browser_check` and
+/// `export_pdf` need the Playwright/Chromium stack; when it isn't set up,
+/// those tools are dropped.
+fn with_dependency_gating(names: Vec<String>) -> Vec<String> {
+    let tooling_ready = crate::tools::browser::browser_tooling_ready();
+    names
+        .into_iter()
+        .filter(|name| {
+            if name == "browser_check" || name == "export_pdf" {
+                tooling_ready
+            } else {
+                true
+            }
+        })
+        .collect()
 }
 
 fn filter_tool_names(node: Option<&CanvasNode>, chat_disabled: Option<&[String]>, has_screenshot: bool) -> Vec<String> {
@@ -2123,7 +2516,7 @@ fn agent_tools(
     tool_schemas(&enabled)
 }
 
-fn tool_schemas(enabled: &[String]) -> serde_json::Value {
+pub(crate) fn tool_schemas(enabled: &[String]) -> serde_json::Value {
     serde_json::Value::Array(
         tool_registry()
             .into_iter()
@@ -2175,13 +2568,371 @@ fn emit_tool_activity(
     );
 }
 
-/// Execute one tool call and return its result as a string.
-async fn execute_tool(
+/// Register freshly captured images in the ephemeral image store and emit
+/// them as inline narration entries so each thumbnail renders directly under
+/// the tool-call line that produced it in the node's progress section (not
+/// as a strip at the bottom). Every capture is presented for transparency,
+/// regardless of whether the model chooses to reference it in its response.
+/// `seq` orders images within the node's narration stream.
+fn emit_new_captures(
+    app: &tauri::AppHandle,
+    session_id: Option<&str>,
+    node: &CanvasNode,
+    captures: &[CaptureRecord],
+    seq: usize,
+    mut registered_image_ids: Option<&mut Vec<String>>,
+) {
+    let Some(sid) = session_id else { return };
+    for (i, record) in captures.iter().enumerate() {
+        let source = if record.path.contains("browser-") { "browser" } else { "screenshot" };
+        let Some(meta) = crate::tools::image_store::register(sid, &record.path, source) else { continue };
+        if let Some(ids) = registered_image_ids.as_deref_mut() {
+            ids.push(meta.id.clone());
+        }
+        let _ = app.emit(
+            &format!("chat://narration/{sid}"),
+            serde_json::json!({
+                "kind": "image",
+                "message": "",
+                "node_id": node.id,
+                "node_label": node.label,
+                "image": meta,
+                "vision_skipped": record.vision_skipped,
+                "seq": seq + i,
+            }),
+        );
+    }
+}
+
+/// The `present_image` tool: puts an image in front of the user in the chat.
+/// Defaults to the most recent capture from this run; can present a specific
+/// file, or capture a fresh desktop/browser screenshot. The image is always
+/// registered in the ephemeral store and emitted to the chat even when no
+/// vision model is available — the user sees it either way.
+async fn present_image_tool(
+    args: &serde_json::Value,
+    session_id: Option<&str>,
+    images: &mut ImageContext,
+    presented: Option<&mut Option<crate::tools::image_store::ImageMeta>>,
+) -> String {
+    let Some(sid) = session_id else {
+        return "BLOCKED: present_image requires a chat session.".to_string();
+    };
+    let caption = args["caption"].as_str().filter(|c| !c.trim().is_empty()).map(str::to_string);
+    let capture = args["capture"].as_str().unwrap_or("");
+
+    // Resolve the image path: explicit capture > explicit path > last capture.
+    let (path, source) = match capture {
+        "desktop" => match crate::tools::screenshot::capture_screen(Some(sid)).await {
+            Ok(shot) => (shot.path, "screenshot".to_string()),
+            Err(e) => return format!("BLOCKED: desktop capture failed: {e}"),
+        },
+        "browser" => {
+            let url = args["url"].as_str().unwrap_or("").to_string();
+            if url.trim().is_empty() {
+                return "BLOCKED: capture 'browser' requires a url.".to_string();
+            }
+            match crate::tools::browser::browser_check(Some(sid), &url, &[], false).await {
+                Ok(state) => (state.screenshot_path, "browser".to_string()),
+                Err(e) => return format!("BLOCKED: browser capture failed: {e}"),
+            }
+        }
+        _ => {
+            if let Some(path) = args["path"].as_str().filter(|p| !p.trim().is_empty()) {
+                (path.to_string(), "presented".to_string())
+            } else if let Some(last) = images.captures.last() {
+                (last.path.clone(), if last.path.contains("browser-") { "browser" } else { "screenshot" }.to_string())
+            } else {
+                return "No image to present: no capture in this run and no path given. Pass a path, or capture: 'desktop'/'browser'.".to_string();
+            }
+        }
+    };
+
+    let path_obj = std::path::Path::new(&path);
+    if !path_obj.is_file() {
+        return format!("BLOCKED: image file not found: {path}");
+    }
+    let ext = path_obj.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase());
+    if !ext.is_some_and(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")) {
+        return format!("BLOCKED: unsupported image type (use png/jpg/gif/webp): {path}");
+    }
+
+    let Some(meta) = crate::tools::image_store::register(sid, &path, &source) else {
+        return format!("BLOCKED: could not register image: {path}");
+    };
+    // Hand the metadata back so the caller can emit it inline in the node's
+    // narration stream (right under the tool-call line).
+    if let Some(slot) = presented {
+        *slot = Some(meta.clone());
+    }
+
+    let mut out = format!("Image presented to the user in the chat (id: {}). The user can click the thumbnail to view it full-size, zoom, and download it.", meta.id);
+    if let Some(caption) = &caption {
+        out.push_str(&format!(" Caption shown to the user: \"{caption}\"."));
+    }
+    out
+}
+
+/// Wrap Markdown-rendered content in a print-friendly HTML document for the
+/// PDF exporter. The exporter renders this in headless Chromium; the styling
+/// keeps headings, code blocks, and tables readable on A4 pages.
+fn markdown_to_pdf_html(markdown: &str) -> String {
+    // Minimal Markdown-to-HTML conversion covering the common cases the chat
+    // renderer handles: headings, lists, code blocks, inline code, bold,
+    // italic, links, and paragraphs. Full fidelity isn't required — the PDF
+    // is a readable export, not a pixel-perfect replica of the chat view.
+    let mut html = String::new();
+    let mut in_code_block = false;
+    let mut code_buffer = String::new();
+    let mut in_list = false;
+
+    let escape = |s: &str| s
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+
+    let inline = |s: &str| {
+        let s = escape(s);
+        let mut out = s;
+        // Inline code first so its contents aren't further formatted.
+        out = regex::Regex::new(r"`([^`]+)`").unwrap().replace_all(&out, "<code>$1</code>").to_string();
+        out = regex::Regex::new(r"\*\*([^*]+)\*\*").unwrap().replace_all(&out, "<strong>$1</strong>").to_string();
+        out = regex::Regex::new(r"\*([^*]+)\*").unwrap().replace_all(&out, "<em>$1</em>").to_string();
+        out
+    };
+
+    for line in markdown.lines() {
+        if line.trim_start().starts_with("```") {
+            if in_code_block {
+                html.push_str(&format!("<pre><code>{}</code></pre>\n", escape(&code_buffer)));
+                code_buffer.clear();
+                in_code_block = false;
+            } else {
+                in_code_block = true;
+            }
+            continue;
+        }
+        if in_code_block {
+            code_buffer.push_str(line);
+            code_buffer.push('\n');
+            continue;
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if in_list {
+                html.push_str("</ul>\n");
+                in_list = false;
+            }
+            continue;
+        }
+
+        // Headings
+        if let Some(level) = trimmed.strip_prefix("### ") {
+            html.push_str(&format!("<h3>{}</h3>\n", inline(level)));
+            continue;
+        }
+        if let Some(level) = trimmed.strip_prefix("## ") {
+            html.push_str(&format!("<h2>{}</h2>\n", inline(level)));
+            continue;
+        }
+        if let Some(level) = trimmed.strip_prefix("# ") {
+            html.push_str(&format!("<h1>{}</h1>\n", inline(level)));
+            continue;
+        }
+
+        // List items
+        if trimmed.starts_with("- ") || trimmed.starts_with("* ") {
+            if !in_list {
+                html.push_str("<ul>\n");
+                in_list = true;
+            }
+            html.push_str(&format!("<li>{}</li>\n", inline(&trimmed[2..])));
+            continue;
+        }
+        if in_list {
+            html.push_str("</ul>\n");
+            in_list = false;
+        }
+
+        // Horizontal rule
+        if trimmed == "---" || trimmed == "***" {
+            html.push_str("<hr>\n");
+            continue;
+        }
+
+        html.push_str(&format!("<p>{}</p>\n", inline(trimmed)));
+    }
+
+    if in_code_block && !code_buffer.is_empty() {
+        html.push_str(&format!("<pre><code>{}</code></pre>\n", escape(&code_buffer)));
+    }
+    if in_list {
+        html.push_str("</ul>\n");
+    }
+
+    format!(
+        "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<style>\n\
+body {{ font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; \
+font-size: 11pt; line-height: 1.6; color: #1a1a1a; max-width: 100%; margin: 0; padding: 0; }}\n\
+h1 {{ font-size: 18pt; margin: 0.5em 0 0.3em; }}\n\
+h2 {{ font-size: 14pt; margin: 0.8em 0 0.3em; }}\n\
+h3 {{ font-size: 12pt; margin: 0.6em 0 0.2em; }}\n\
+p {{ margin: 0.4em 0; }}\n\
+ul {{ margin: 0.4em 0; padding-left: 1.5em; }}\n\
+li {{ margin: 0.2em 0; }}\n\
+code {{ font-family: 'JetBrains Mono', 'Fira Code', monospace; font-size: 9pt; \
+background: #f4f4f4; padding: 1px 4px; border-radius: 3px; }}\n\
+pre {{ background: #f4f4f4; padding: 10px 12px; border-radius: 6px; overflow-x: auto; \
+font-size: 9pt; line-height: 1.4; }}\n\
+pre code {{ background: none; padding: 0; }}\n\
+hr {{ border: none; border-top: 1px solid #ccc; margin: 1em 0; }}\n\
+strong {{ font-weight: 700; }}\n\
+em {{ font-style: italic; }}\n\
+</style>\n</head>\n<body>\n{html}\n</body>\n</html>"
+    )
+}
+
+/// Spawn and run a shell command, optionally under sudo. The non-sudo path
+/// is byte-identical to the original `sh -c <cmd>` execution (30s timeout,
+/// 8000-char truncation). With a password, the command runs as
+/// `sudo -S -p '' <cmd>` with the password written to the child's stdin and
+/// the pipe dropped immediately after — the password never appears in the
+/// command string, the returned result, or any log.
+pub(crate) async fn run_command_with_optional_sudo(cmd: &str, password: Option<&str>) -> String {
+    let mut command = match password {
+        Some(_) => {
+            let mut c = tokio::process::Command::new("sudo");
+            c.arg("-S").arg("-p").arg("").arg(cmd).stdin(std::process::Stdio::piped());
+            c
+        }
+        None => {
+            let mut c = tokio::process::Command::new("sh");
+            c.arg("-c").arg(cmd);
+            c
+        }
+    };
+    command.kill_on_drop(true);
+    // Non-sudo path: byte-identical to the original spawn + .output() under
+    // the 30s timeout.
+    if password.is_none() {
+        return match tokio::time::timeout(std::time::Duration::from_secs(30), command.output()).await {
+            Err(_) => "Command timed out after 30s.".to_string(),
+            Ok(Err(e)) => format!("Command failed to start: {e}"),
+            Ok(Ok(out)) => format_command_output(out),
+        };
+    }
+    // Sudo path: spawn so the password can be written to stdin first, then
+    // reap with wait_with_output (the child's stdin pipe is already dropped,
+    // so no write can race the reaping).
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => return format!("Command failed to start: {e}"),
+    };
+    // The password exists ONLY in this pipe from here on. Write errors are
+    // ignored: the child may exit (and close its stdin) before the write
+    // completes, and the exit code + captured output report the real outcome.
+    if let Some(password) = password {
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(password.as_bytes()).await;
+            let _ = stdin.write_all(b"\n").await;
+            drop(stdin);
+        }
+    }
+    match tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output()).await {
+        Err(_) => "Command timed out after 30s.".to_string(),
+        Ok(Err(e)) => format!("Command failed to start: {e}"),
+        Ok(Ok(out)) => format_command_output(out),
+    }
+}
+
+/// Format a finished command's output: combined stdout/stderr with the exit
+/// code appended, truncated at 8000 characters. Shared by the sudo and
+/// non-sudo spawn paths so both report identically.
+fn format_command_output(out: std::process::Output) -> String {
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if !stderr.trim().is_empty() {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(&stderr.trim_end());
+    }
+    let code = out.status.code().unwrap_or(-1);
+    const LIMIT: usize = 8000;
+    let truncated = text.chars().count() > LIMIT;
+    let mut head: String = text.chars().take(LIMIT).collect();
+    if truncated {
+        head.push_str("\n… [output truncated]");
+    }
+    if head.trim().is_empty() {
+        head = "(no output)".to_string();
+    }
+    format!("{head}\n[exit code {code}]")
+}
+
+/// The sudo gate: pause the run and show the user a password card for a
+/// `run_command` call whose command invokes sudo. The user types the password
+/// (or cancels); it is delivered ONLY to the spawned `sudo -S` child's stdin.
+/// The password never appears in the event payload, the tool result, or any
+/// log. Returns the command's normal output, or a BLOCKED string when the
+/// user cancelled or the run was stopped while the card was open.
+pub(crate) async fn sudo_gate(
+    app: &tauri::AppHandle,
+    flow_id: &str,
+    session_id: Option<&str>,
+    node: &CanvasNode,
+    cmd: &str,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let req_id = prompt_request_id(flow_id, &node.id);
+    let waiter = set_sudo_request(&req_id);
+    let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::SudoRequest };
+    app.emit(
+        &match session_id {
+            Some(sid) => format!("chat://sudo-request/{sid}"),
+            None => format!("flow://sudo-request/{flow_id}"),
+        },
+        serde_json::json!({
+            "id": req_id,
+            "node_id": node.id,
+            "node_label": node.label,
+            "command": cmd,
+        }),
+    ).map_err(|error| format!("Failed to publish sudo prompt: {error}"))?;
+    tokio::select! {
+        _ = waiter.notify.notified() => {},
+        _ = cancelled(cancel) => {},
+    }
+    clear_sudo_requests(&req_id);
+    let _ = app.emit(
+        &match session_id {
+            Some(sid) => format!("chat://sudo-request/{sid}"),
+            None => format!("flow://sudo-request/{flow_id}"),
+        },
+        serde_json::json!({ "id": req_id, "node_id": node.id, "resolved": true }),
+    );
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Stopped by user".to_string());
+    }
+    let (approved, password) = waiter.verdict.lock().ok().and_then(|slot| slot.clone()).unwrap_or((false, None));
+    if !approved {
+        return Ok("BLOCKED: sudo command was not approved by the user.".to_string());
+    }
+    Ok(run_command_with_optional_sudo(cmd, password.as_deref()).await)
+}
+
+/// Execute one tool call and return its result as a string. `presented`
+/// receives the image metadata when the tool is `present_image`, so the
+/// caller can emit it inline in the node's narration stream.
+pub(crate) async fn execute_tool(
     name: &str,
     args: &serde_json::Value,
     session_id: Option<&str>,
     images: &mut ImageContext,
     vision_server: Option<&str>,
+    mut presented: Option<&mut Option<crate::tools::image_store::ImageMeta>>,
 ) -> String {
     match name {
         "web_search" => {
@@ -2217,36 +2968,10 @@ async fn execute_tool(
             if cmd.trim().is_empty() {
                 return "No command provided.".to_string();
             }
-            let child = tokio::process::Command::new("sh")
-                .kill_on_drop(true)
-                .arg("-c")
-                .arg(&cmd)
-                .output();
-            match tokio::time::timeout(std::time::Duration::from_secs(30), child).await {
-                Err(_) => "Command timed out after 30s.".to_string(),
-                Ok(Err(e)) => format!("Command failed to start: {e}"),
-                Ok(Ok(out)) => {
-                    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    if !stderr.trim().is_empty() {
-                        if !text.is_empty() {
-                            text.push('\n');
-                        }
-                        text.push_str(&stderr.trim_end());
-                    }
-                    let code = out.status.code().unwrap_or(-1);
-                    const LIMIT: usize = 8000;
-                    let truncated = text.chars().count() > LIMIT;
-                    let mut head: String = text.chars().take(LIMIT).collect();
-                    if truncated {
-                        head.push_str("\n… [output truncated]");
-                    }
-                    if head.trim().is_empty() {
-                        head = "(no output)".to_string();
-                    }
-                    format!("{head}\n[exit code {code}]")
-                }
-            }
+            // The sudo gate intercepts BEFORE execute_tool at every dispatch
+            // site, so this path never sees a sudo command; the password
+            // argument stays None here.
+            run_command_with_optional_sudo(&cmd, None).await
         }
         "read_file" => {
             let path = args["path"].as_str().unwrap_or("").to_string();
@@ -2376,7 +3101,7 @@ async fn execute_tool(
             match crate::tools::screenshot::capture_screen(session_id).await {
                 Ok(shot) => {
                     eprintln!("[screenshot capture] method={} bytes={} path={}", shot.method, shot.bytes, shot.path.chars().take(300).collect::<String>());
-                    let mut record = CaptureRecord { path: shot.path, route: None };
+                    let mut record = CaptureRecord::new(shot.path);
                     let result = describe_screenshot(&mut record, question, vision_server, images.preferred_server.as_deref()).await;
                     let path = record.path.clone();
                     images.captures.push(record);
@@ -2415,7 +3140,7 @@ async fn execute_tool(
                 Ok(state) => {
                     // Route the page screenshot through the same vision
                     // analysis as the desktop screenshot tool.
-                    let mut record = CaptureRecord { path: state.screenshot_path, route: None };
+                    let mut record = CaptureRecord::new(state.screenshot_path);
                     let shot_path = record.path.clone();
                     let result = describe_screenshot(&mut record, &question, vision_server, images.preferred_server.as_deref()).await;
                     images.captures.push(record);
@@ -2442,6 +3167,20 @@ async fn execute_tool(
                 Err(e) => format!("BLOCKED: browser_check failed: {e}"),
             }
         }
+        "export_pdf" => {
+            let content = args["content"].as_str().unwrap_or("").to_string();
+            if content.trim().is_empty() {
+                return "BLOCKED: export_pdf requires content to export.".to_string();
+            }
+            let filename = args["filename"].as_str().map(|s| s.to_string());
+            // Render the Markdown to styled HTML the same way the chat does,
+            // then hand it to the headless-Chromium PDF exporter.
+            let html = markdown_to_pdf_html(&content);
+            match crate::tools::pdf::export_session_pdf(session_id.map(|s| s.to_string()), html, filename).await {
+                Ok(path) => format!("PDF exported to {path}. Report this exact path to the user so they can open or download it."),
+                Err(e) => format!("BLOCKED: export_pdf failed: {e}"),
+            }
+        }
         "query_screenshot" => {
             let question = args["question"].as_str().unwrap_or("");
             if question.trim().is_empty() {
@@ -2462,6 +3201,9 @@ async fn execute_tool(
                     format!("BLOCKED: Image query unavailable: {e}")
                 }
             }
+        }
+        "present_image" => {
+            present_image_tool(args, session_id, images, presented.as_deref_mut()).await
         }
         "get_proverb_state" => get_proverb_state_summary().await,
         "search_chat_history" => {
@@ -2590,7 +3332,7 @@ fn search_chat_history_summary(current_session: Option<&str>, query: &str, chat:
                 .ok();
             match row {
                 Some(id) => Some(id),
-                None => return format!("No open chat matches \"{c}\". Use list_sessions or get_proverb_state to see chat titles."),
+                None => return format!("No open chat matches \"{c}\". Ask the user for the exact chat title, or search without the chat filter to scan all open chats."),
             }
         }
         None => None,
@@ -2673,7 +3415,7 @@ fn search_chat_history_summary(current_session: Option<&str>, query: &str, chat:
     if total == 0 {
         out.push_str("No messages matched the query.\n");
     } else {
-        out.push_str(&format!("\n{total} matching message(s). Use get_session_messages or forward tools to read a full chat if needed.\n"));
+        out.push_str(&format!("\n{total} matching message(s). These are snippets only — ask the user to open the chat for full context if needed.\n"));
     }
     out
 }
@@ -2840,6 +3582,9 @@ async fn describe_screenshot(record: &mut CaptureRecord, question: &str, server:
         };
         let capable = vision_capability(&route).await.unwrap_or_else(|| known_vision_model(&route.model));
         if !capable {
+            // The model cannot view images: remember so the chat can warn the
+            // user the image was not sent to the model.
+            record.vision_skipped = true;
             last_error = format!("{} / {}: image support not confirmed", route.server, route.model);
             eprintln!("[vision selection] {last_error}");
             continue;
@@ -3455,10 +4200,12 @@ async fn run_ai_step(
     let agent = node.agent.as_deref().unwrap_or("main").to_string();
     // Test nodes get the coverage envelope; step nodes get the downstream
     // test-node hint when the flow graph has a test node after them.
+    // The running flow's name is prepended so the agent never has to guess
+    // (or hallucinate) which flow it is executing.
     let system = if node.node_type == "test" {
-        test_node_prompt(node, prev, next)
+        system_prompt_with_flow_name(flow_id, test_node_prompt(node, prev, next))
     } else {
-        with_test_hint(system_prompt(node, &agent, prev, next), test_hint)
+        system_prompt_with_flow_name(flow_id, with_test_hint(system_prompt(node, &agent, prev, next), test_hint))
     };
     let system = if node.node_type == "test" { format!("{system}\nMANDATORY RUNTIME EVIDENCE: Call submit_coverage with a real coverage command and report_paths (LCOV or Cobertura). The runtime executes the command and measures Git changed lines from the flow-start revision, including initial dirty source changes. Final TESTS ADDED/SKIPPED claims cannot pass. Initial measurement plus at most three improvement attempts, then ask the user via the runtime gate; never chase an unattainable threshold indefinitely. N/A is explicit when no executable changed lines exist.") } else { system };
     let mut messages: Vec<serde_json::Value> = vec![
@@ -3489,6 +4236,9 @@ async fn run_ai_step(
             ));
         }
     }
+    // Re-snapshot after the test-node context is appended so the respawn
+    // seed includes it.
+    let initial_messages = messages.clone();
 
     let client = reqwest::Client::new();
     let url = crate::server::completions_url(&base_url);
@@ -3512,10 +4262,16 @@ async fn run_ai_step(
     let mut round = 0usize;
     // Text produced across all rounds, returned if the user ends at the limit.
     let mut full_response_so_far = String::new();
+    // Orders inline image narration entries within this node's stream.
+    let mut image_seq = 0usize;
     // Loop prevention: this node's own monitor, independent of every other
     // node and flow. Off by default; enabled in Settings.
     let loop_prevention = crate::server::load_settings().loop_prevention;
     let mut loop_guard = LoopGuard::new();
+    // Hard cap on total tool calls for this node (loop-prevention setting).
+    let mut total_calls = 0usize;
+    // Degenerate-text monitor: catches the model repeating the same phrase.
+    let mut degenerate_guard = DegenerateTextGuard::new();
     // Set when a loop interrupts the node: the next round restarts with this
     // notice instead of continuing the cycle.
     let mut loop_notice: Option<String> = None;
@@ -3654,6 +4410,23 @@ async fn run_ai_step(
             };
             if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
                 if !content.is_empty() {
+                    // Degenerate-text detection: if the model is stuck
+                    // repeating the same phrase, interrupt the round.
+                    if loop_prevention && degenerate_guard.observe(content) {
+                        let _ = app.emit(
+                            "flow://activity",
+                            serde_json::json!({
+                                "flow_id": flow_id,
+                                "node_id": node.id,
+                                "node_label": node.label,
+                                "message": "🔁 Degenerate text repetition detected — interrupting round",
+                            }),
+                        );
+                        loop_notice = Some(degenerate_text_notice());
+                        degenerate_guard.reset();
+                        complete_interrupted_tool_batch(&mut messages);
+                        break;
+                    }
                     full_response.push_str(content);
                     let channel = match session_id {
                         Some(sid) => {
@@ -3761,6 +4534,23 @@ async fn run_ai_step(
 
         for (id, name, args) in &tool_calls {
             ensure_running(cancel)?;
+            // Hard cap on total tool calls for this node (loop-prevention
+            // setting). Hitting the cap does NOT stop the run: the node is
+            // redirected with a notice describing where it is, and gets a
+            // fresh chance to converge.
+            if loop_prevention {
+                total_calls += 1;
+                if total_calls >= NODE_TOOL_CALL_CAP {
+                    manager_narration_kind(
+                        app, flow_id, session_id, node,
+                        format!("🔁 \"{}\" hit the {NODE_TOOL_CALL_CAP}-call cap — redirecting.", node.label),
+                        "loop-warning",
+                    );
+                    loop_notice = Some(tool_call_cap_notice(&node.label, total_calls));
+                    total_calls = 0;
+                    break;
+                }
+            }
             let current_chat_disabled = session_id.and_then(chat_disabled_tools);
             if !enabled_tool_names(Some(node), current_chat_disabled.as_deref(), !images.captures.is_empty())
                 .iter().any(|enabled| enabled == name) {
@@ -3841,6 +4631,27 @@ async fn run_ai_step(
                 }
                 let target_id = args["node_id"].as_str().unwrap_or(&node.id).to_string();
                 let reason = args["reason"].as_str().unwrap_or("").trim().to_string();
+                // Validate the target against the running flow BEFORE asking
+                // the user: an unknown id (e.g. "current" or a node from
+                // another flow) would fail the append after approval.
+                let target_label = match crate::canvas::with_store(|| {
+                    let store = crate::canvas::load_store()?;
+                    let flow = store.flows.iter()
+                        .find(|f| f.id == flow_id)
+                        .ok_or_else(|| format!("Flow not found: {flow_id}"))?;
+                    validate_instruction_target(flow, &target_id)?;
+                    Ok(instruction_target_label(flow, &target_id))
+                }) {
+                    Ok(label) => label,
+                    Err(error) => {
+                        messages.push(serde_json::json!({
+                            "role": "tool",
+                            "tool_call_id": id,
+                            "content": format!("{error} Pick a node_id from the list above (or omit node_id to target this node), then call the tool again."),
+                        }));
+                        continue;
+                    }
+                };
                 let req_id = prompt_request_id(flow_id, &node.id);
                 let waiter = set_instruction_proposal(&req_id);
                 let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::InstructionProposal };
@@ -3854,6 +4665,7 @@ async fn run_ai_step(
                         "node_id": node.id,
                         "node_label": node.label,
                         "target_node_id": target_id,
+                        "target_node_label": target_label,
                         "addition": addition,
                         "reason": reason,
                     }),
@@ -4055,7 +4867,46 @@ async fn run_ai_step(
                     }
                 }
             }
-            let result = dispatch_tool(cancel, || execute_tool(name, args, session_id, images, vision_server)).await?;
+            // Sudo gate: a run_command whose command invokes sudo pauses for
+            // the user's password card BEFORE execute_tool. The password goes
+            // only to the spawned `sudo -S` child's stdin — never into the
+            // agent-visible result.
+            if name == "run_command" {
+                let cmd = args["command"].as_str().unwrap_or("");
+                if command_needs_sudo(cmd) {
+                    let result = sudo_gate(app, flow_id, session_id, node, cmd, cancel).await?;
+                    messages.push(serde_json::json!({
+                        "role": "tool", "tool_call_id": id, "content": result,
+                    }));
+                    continue;
+                }
+            }
+            let captures_before = images.captures.len();
+            let mut presented_image = None;
+            let result = dispatch_tool(cancel, || execute_tool(name, args, session_id, images, vision_server, Some(&mut presented_image))).await?;
+            if name == "present_image" {
+                // present_image registers its own image (not via CaptureRecord);
+                // emit it inline so the thumbnail lands right under the
+                // tool-call line.
+                if let Some(meta) = presented_image.take() {
+                    let _ = app.emit(
+                        &format!("chat://narration/{}", session_id.unwrap_or_default()),
+                        serde_json::json!({
+                            "kind": "image",
+                            "message": "",
+                            "node_id": node.id,
+                            "node_label": node.label,
+                            "image": meta,
+                            "vision_skipped": false,
+                            "seq": image_seq,
+                        }),
+                    );
+                    image_seq += 1;
+                }
+            } else {
+                emit_new_captures(app, session_id, node, &images.captures[captures_before..], image_seq, Some(&mut images.registered_image_ids));
+                image_seq += images.captures.len() - captures_before;
+            }
             if node.node_type == "review" {
                 if let Some(error) = &images.error { return Ok(format!("BLOCKED: {error}. Review is unverified; flow stopped.")); }
             }
@@ -4076,18 +4927,26 @@ async fn run_ai_step(
             }));
             // Loop prevention: watch every executed call. On the third
             // identical call, interrupt the node and restart it with a notice
-            // instead of letting the cycle burn tokens.
+            // instead of letting the cycle burn tokens. After the last
+            // redirect, kill the agent and respawn a fresh one seeded with
+            // the pre-loop context.
             if loop_prevention {
                 if let Some((fingerprint, occurrence)) = loop_guard.observe(name, args) {
                     let interruptions = loop_guard.interruptions + 1;
                     if interruptions >= LOOP_MAX_INTERRUPTIONS {
-                        return Err(format!(
-                            "LOOP PREVENTION: \"{}\" kept repeating the same tool call \
-                             ({}) after {LOOP_MAX_INTERRUPTIONS} interruptions; the node \
-                             stopped unverified.",
-                            node.label,
-                            tool_call_summary(name, args),
-                        ));
+                        manager_narration_kind(
+                            app, flow_id, session_id, node,
+                            format!("🔁 \"{}\" looped past all {LOOP_MAX_INTERRUPTIONS} redirects — respawning a fresh agent.", node.label),
+                            "loop-warning",
+                        );
+                        messages = initial_messages.clone();
+                        round = 0;
+                        max_tool_rounds = crate::server::load_settings().max_tool_calls_per_node.max(1) as usize;
+                        total_calls = 0;
+                        loop_guard = LoopGuard::new();
+                        degenerate_guard.reset();
+                        loop_notice = Some(respawn_notice(&node.label, LOOP_MAX_INTERRUPTIONS, &extract_last_progress(&messages)));
+                        break;
                     }
                     loop_guard.after_interruption();
                     let notice = loop_restart_notice(&fingerprint, occurrence, interruptions);
@@ -4105,12 +4964,19 @@ async fn run_ai_step(
                 if let Some(pattern) = loop_guard.detect_cycle() {
                     let interruptions = loop_guard.interruptions + 1;
                     if interruptions >= LOOP_MAX_INTERRUPTIONS {
-                        return Err(format!(
-                            "LOOP PREVENTION: \"{}\" kept cycling through the same \
-                             sequence of tool calls after {LOOP_MAX_INTERRUPTIONS} \
-                             interruptions; the node stopped unverified.",
-                            node.label,
-                        ));
+                        manager_narration_kind(
+                            app, flow_id, session_id, node,
+                            format!("🔁 \"{}\" cycled past all {LOOP_MAX_INTERRUPTIONS} redirects — respawning a fresh agent.", node.label),
+                            "loop-warning",
+                        );
+                        messages = initial_messages.clone();
+                        round = 0;
+                        max_tool_rounds = crate::server::load_settings().max_tool_calls_per_node.max(1) as usize;
+                        total_calls = 0;
+                        loop_guard = LoopGuard::new();
+                        degenerate_guard.reset();
+                        loop_notice = Some(respawn_notice(&node.label, LOOP_MAX_INTERRUPTIONS, &extract_last_progress(&messages)));
+                        break;
                     }
                     loop_guard.after_interruption();
                     let notice = loop_cycle_notice(&pattern, interruptions);
@@ -4198,6 +5064,9 @@ async fn run_finish_step(
 
     let mut round_usage = None;
     let mut full_response = String::new();
+    // Degenerate-text monitor: catches the model repeating the same phrase.
+    let loop_prevention = crate::server::load_settings().loop_prevention;
+    let mut degenerate_guard = DegenerateTextGuard::new();
     let mut stream = resp.bytes_stream();
     let mut buffer = Vec::new();
     while let Some(data) = next_model_event(cancel, &mut stream, &mut buffer, MODEL_IDLE_TIMEOUT).await? {
@@ -4218,6 +5087,16 @@ async fn run_finish_step(
         };
         if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
             if !content.is_empty() {
+                // Degenerate-text detection: if the model is stuck repeating
+                // the same phrase, stop and return what we have.
+                if loop_prevention && degenerate_guard.observe(content) {
+                    manager_narration_kind(
+                        app, flow_id, session_id, node,
+                        format!("🔁 Degenerate text repetition detected in \"{}\" — stopping.", node.label),
+                        "loop-warning",
+                    );
+                    break;
+                }
                 full_response.push_str(content);
                 let channel = match session_id {
                     Some(sid) => {
@@ -4233,7 +5112,7 @@ async fn run_finish_step(
                     }
                     None => format!("flow://delta/{flow_id}"),
                 };
-                let _ = app.emit(&channel, serde_json::json!({ "content": content }));
+                let _ = app.emit(&channel, serde_json::json!({ "content": content, "node_id": node.id }));
             }
         }
     }
@@ -4606,11 +5485,19 @@ async fn plan_tool_round(
     reported_usage: &mut Option<u64>,
 ) -> Result<String, String> {
     let mut budget = PLAN_TOOL_BUDGET;
+    // Orders inline image narration entries within this node's stream.
+    let mut image_seq = 0usize;
     // Loop prevention: this planning round's own monitor, independent of
     // every other node and flow. Off by default; enabled in Settings.
     let loop_prevention = crate::server::load_settings().loop_prevention;
     let mut loop_guard = LoopGuard::new();
+    // Hard cap on total tool calls for this planning round (loop-prevention
+    // setting). Hitting the cap redirects rather than stopping.
+    let mut total_calls = 0usize;
     let mut loop_notice: Option<String> = None;
+    // Snapshot of the conversation at the start of this round: the respawn
+    // seed for a fresh agent if the round loops past its redirects.
+    let initial_messages = messages.clone();
     loop {
         ensure_running(cancel)?;
         // A loop interruption restarts the round: inject the notice first.
@@ -4664,6 +5551,22 @@ async fn plan_tool_round(
         messages.push(assistant_msg);
         for (id, name, args) in &tool_calls {
             ensure_running(cancel)?;
+            // Hard cap on total tool calls for this planning round
+            // (loop-prevention setting). Hitting the cap redirects rather
+            // than stopping.
+            if loop_prevention {
+                total_calls += 1;
+                if total_calls >= NODE_TOOL_CALL_CAP {
+                    manager_narration_kind(
+                        app, flow_id, session_id, node,
+                        format!("🔁 \"{}\" hit the {NODE_TOOL_CALL_CAP}-call cap — redirecting.", node.label),
+                        "loop-warning",
+                    );
+                    loop_notice = Some(tool_call_cap_notice(&node.label, total_calls));
+                    total_calls = 0;
+                    break;
+                }
+            }
             if budget == 0 || !PLAN_EXPLORATION_TOOLS.contains(&name.as_str()) {
                 messages.push(serde_json::json!({
                     "role": "tool",
@@ -4687,6 +5590,26 @@ async fn plan_tool_round(
                 }
                 let target_id = args["node_id"].as_str().unwrap_or(&node.id).to_string();
                 let reason = args["reason"].as_str().unwrap_or("").trim().to_string();
+                // Validate the target against the running flow BEFORE asking
+                // the user (same gate as run_ai_step).
+                let target_label = match crate::canvas::with_store(|| {
+                    let store = crate::canvas::load_store()?;
+                    let flow = store.flows.iter()
+                        .find(|f| f.id == flow_id)
+                        .ok_or_else(|| format!("Flow not found: {flow_id}"))?;
+                    validate_instruction_target(flow, &target_id)?;
+                    Ok(instruction_target_label(flow, &target_id))
+                }) {
+                    Ok(label) => label,
+                    Err(error) => {
+                        messages.push(serde_json::json!({
+                            "role": "tool",
+                            "tool_call_id": id,
+                            "content": format!("{error} Pick a node_id from the list above (or omit node_id to target this node), then call the tool again."),
+                        }));
+                        continue;
+                    }
+                };
                 let req_id = prompt_request_id(flow_id, &node.id);
                 let waiter = set_instruction_proposal(&req_id);
                 let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::InstructionProposal };
@@ -4700,6 +5623,7 @@ async fn plan_tool_round(
                         "node_id": node.id,
                         "node_label": node.label,
                         "target_node_id": target_id,
+                        "target_node_label": target_label,
                         "addition": addition,
                         "reason": reason,
                     }),
@@ -4751,7 +5675,9 @@ async fn plan_tool_round(
             };
             emit_tool_activity(app, flow_id, session_id, node, &activity);
             let mut images = ImageContext::default();
-            let result = dispatch_tool(cancel, || execute_tool(name, args, session_id, &mut images, None)).await?;
+            let result = dispatch_tool(cancel, || execute_tool(name, args, session_id, &mut images, None, None)).await?;
+            emit_new_captures(app, session_id, node, &images.captures, image_seq, Some(&mut images.registered_image_ids));
+            image_seq += images.captures.len();
             messages.push(serde_json::json!({
                 "role": "tool",
                 "tool_call_id": id,
@@ -4759,17 +5685,23 @@ async fn plan_tool_round(
             }));
             // Loop prevention: watch every executed call. On the third
             // identical call, interrupt the round and restart it with a notice.
+            // After the last redirect, kill the agent and respawn a fresh one
+            // seeded with the round's starting context.
             if loop_prevention {
                 if let Some((fingerprint, occurrence)) = loop_guard.observe(name, args) {
                     let interruptions = loop_guard.interruptions + 1;
                     if interruptions >= LOOP_MAX_INTERRUPTIONS {
-                        return Err(format!(
-                            "LOOP PREVENTION: \"{}\" kept repeating the same tool call \
-                             ({}) after {LOOP_MAX_INTERRUPTIONS} interruptions; the node \
-                             stopped unverified.",
-                            node.label,
-                            tool_call_summary(name, args),
-                        ));
+                        manager_narration_kind(
+                            app, flow_id, session_id, node,
+                            format!("🔁 \"{}\" looped past all {LOOP_MAX_INTERRUPTIONS} redirects — respawning a fresh agent.", node.label),
+                            "loop-warning",
+                        );
+                        *messages = initial_messages.clone();
+                        budget = PLAN_TOOL_BUDGET;
+                        total_calls = 0;
+                        loop_guard = LoopGuard::new();
+                        loop_notice = Some(respawn_notice(&node.label, LOOP_MAX_INTERRUPTIONS, &extract_last_progress(&messages)));
+                        continue;
                     }
                     loop_guard.after_interruption();
                     let notice = loop_restart_notice(&fingerprint, occurrence, interruptions);
@@ -4787,12 +5719,17 @@ async fn plan_tool_round(
                 if let Some(pattern) = loop_guard.detect_cycle() {
                     let interruptions = loop_guard.interruptions + 1;
                     if interruptions >= LOOP_MAX_INTERRUPTIONS {
-                        return Err(format!(
-                            "LOOP PREVENTION: \"{}\" kept cycling through the same \
-                             sequence of tool calls after {LOOP_MAX_INTERRUPTIONS} \
-                             interruptions; the node stopped unverified.",
-                            node.label,
-                        ));
+                        manager_narration_kind(
+                            app, flow_id, session_id, node,
+                            format!("🔁 \"{}\" cycled past all {LOOP_MAX_INTERRUPTIONS} redirects — respawning a fresh agent.", node.label),
+                            "loop-warning",
+                        );
+                        *messages = initial_messages.clone();
+                        budget = PLAN_TOOL_BUDGET;
+                        total_calls = 0;
+                        loop_guard = LoopGuard::new();
+                        loop_notice = Some(respawn_notice(&node.label, LOOP_MAX_INTERRUPTIONS, &extract_last_progress(&messages)));
+                        continue;
                     }
                     loop_guard.after_interruption();
                     let notice = loop_cycle_notice(&pattern, interruptions);
@@ -4834,7 +5771,7 @@ async fn run_plan_step(
             .ok_or("No default AI server selected — choose one in Settings")?,
     };
     let (base_url, model_id, api_key) = resolve_plan_server(cancel, target).await?;
-    let base_prompt = system_prompt(node, agent, prev_node, next_node);
+    let base_prompt = system_prompt_with_flow_name(flow_id, system_prompt(node, agent, prev_node, next_node));
     let user_prompt = match session_id.and_then(chat_repo) {
         Some(repo) => format!(
             "{}\n\nWorking context: this chat is bound to the local repository \"{}\" \
@@ -5162,7 +6099,10 @@ SCREENSHOT VERIFICATION is enabled for this node: when the reported problem invo
 the UI (visual defects, layout issues, rendering bugs), use the screenshot tool to \
 capture the current state and visually verify the problem before reporting it. You \
 receive a vision description, not raw pixels; use query_screenshot for follow-up \
-questions about the SAME image. IMPORTANT: not every model can see images. If a \
+questions about the SAME image. Every capture is shown to the user automatically in \
+the progress breakdown — do NOT call present_image for an image you just captured; \
+that would show it twice. Only use present_image for images that were NOT captured \
+by the screenshot/browser_check tools. IMPORTANT: not every model can see images. If a \
 screenshot call comes back BLOCKED because the vision backend cannot process images, \
 do NOT retry it and do NOT guess the image contents — report that visual verification \
 was unavailable and fall back to whatever non-visual evidence you can gather."
@@ -5275,7 +6215,7 @@ async fn run_diagnose_step(
     let model_id = resolved["model_id"].as_str().unwrap_or_default().to_string();
     let api_key = resolved["api_key"].as_str().filter(|s| !s.is_empty()).map(|s| s.to_string());
 
-    let system = diagnose_system_prompt(node, prev_node, next_node);
+    let system = system_prompt_with_flow_name(flow_id, diagnose_system_prompt(node, prev_node, next_node));
     let mut prompt = build_prompt(node, context, None);
     if let Some(repo) = session_id.and_then(chat_repo) {
         prompt.push_str(&format!(
@@ -5293,6 +6233,9 @@ async fn run_diagnose_step(
         serde_json::json!({ "role": "system", "content": system }),
         serde_json::json!({ "role": "user", "content": prompt }),
     ];
+    // Snapshot of the conversation before this node started working: the
+    // respawn seed for a fresh agent if the node loops past its redirects.
+    let initial_messages = messages.clone();
     images.preferred_server = Some(target.clone());
     let narration = |app: &tauri::AppHandle, message: String| {
         manager_narration(app, flow_id, session_id, node, message);
@@ -5305,10 +6248,16 @@ async fn run_diagnose_step(
     let mut confirmed = false;
     let mut max_rounds = crate::server::load_settings().max_tool_calls_per_node.max(1) as usize;
     let mut round = 0usize;
+    // Orders inline image narration entries within this node's stream.
+    let mut image_seq = 0usize;
     // Loop prevention: this node's own monitor, independent of every other
     // node and flow. Off by default; enabled in Settings.
     let loop_prevention = crate::server::load_settings().loop_prevention;
     let mut loop_guard = LoopGuard::new();
+    // Hard cap on total tool calls for this node (loop-prevention setting).
+    let mut total_calls = 0usize;
+    // Degenerate-text monitor: catches the model repeating the same phrase.
+    let mut degenerate_guard = DegenerateTextGuard::new();
     let mut loop_notice: Option<String> = None;
     let client = reqwest::Client::new();
     let url = crate::server::completions_url(&base_url);
@@ -5373,6 +6322,15 @@ async fn run_diagnose_step(
             let Some(delta) = parsed.get("choices").and_then(|c| c.as_array()).and_then(|c| c.first()).and_then(|c| c.get("delta")).and_then(|d| d.as_object()) else { continue };
             if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
                 if !content.is_empty() {
+                    // Degenerate-text detection: if the model is stuck
+                    // repeating the same phrase, interrupt the round.
+                    if loop_prevention && degenerate_guard.observe(content) {
+                        narration(app, format!("🔁 Degenerate text repetition detected in \"{}\" — interrupting round.", node.label));
+                        loop_notice = Some(degenerate_text_notice());
+                        degenerate_guard.reset();
+                        complete_interrupted_tool_batch(&mut messages);
+                        break;
+                    }
                     full_response.push_str(content);
                     let channel = match session_id {
                         Some(sid) => format!("chat://delta/{sid}"),
@@ -5442,6 +6400,17 @@ async fn run_diagnose_step(
         messages.push(assistant_msg);
         for (id, name, args) in &tool_calls {
             ensure_running(cancel)?;
+            // Hard cap on total tool calls for this node (loop-prevention
+            // setting). Hitting the cap redirects rather than stopping.
+            if loop_prevention {
+                total_calls += 1;
+                if total_calls >= NODE_TOOL_CALL_CAP {
+                    narration(app, format!("🔁 \"{}\" hit the {NODE_TOOL_CALL_CAP}-call cap — redirecting.", node.label));
+                    loop_notice = Some(tool_call_cap_notice(&node.label, total_calls));
+                    total_calls = 0;
+                    break;
+                }
+            }
             let current_chat_disabled = session_id.and_then(chat_disabled_tools);
             if !enabled_tool_names(Some(node), current_chat_disabled.as_deref(), !images.captures.is_empty())
                 .iter().any(|enabled| enabled == name) {
@@ -5520,6 +6489,25 @@ async fn run_diagnose_step(
                 }
                 let target_id = args["node_id"].as_str().unwrap_or(&node.id).to_string();
                 let reason = args["reason"].as_str().unwrap_or("").trim().to_string();
+                // Validate the target against the running flow BEFORE asking
+                // the user (same gate as run_ai_step).
+                let target_label = match crate::canvas::with_store(|| {
+                    let store = crate::canvas::load_store()?;
+                    let flow = store.flows.iter()
+                        .find(|f| f.id == flow_id)
+                        .ok_or_else(|| format!("Flow not found: {flow_id}"))?;
+                    validate_instruction_target(flow, &target_id)?;
+                    Ok(instruction_target_label(flow, &target_id))
+                }) {
+                    Ok(label) => label,
+                    Err(error) => {
+                        messages.push(serde_json::json!({
+                            "role": "tool", "tool_call_id": id,
+                            "content": format!("{error} Pick a node_id from the list above (or omit node_id to target this node), then call the tool again."),
+                        }));
+                        continue;
+                    }
+                };
                 narration(app, format!("Diagnose \"{}\": proposing an instruction addition — awaiting user approval.", node.label));
                 let req_id = prompt_request_id(flow_id, &node.id);
                 let waiter = set_instruction_proposal(&req_id);
@@ -5531,7 +6519,8 @@ async fn run_diagnose_step(
                     },
                     serde_json::json!({
                         "id": req_id, "node_id": node.id, "node_label": node.label,
-                        "target_node_id": target_id, "addition": addition, "reason": reason,
+                        "target_node_id": target_id, "target_node_label": target_label,
+                        "addition": addition, "reason": reason,
                     }),
                 ).map_err(|error| format!("Failed to publish user prompt: {error}"))?;
                 tokio::select! {
@@ -5604,7 +6593,22 @@ async fn run_diagnose_step(
             if matches!(name.as_str(), "screenshot" | "query_screenshot") {
                 record_usage_coverage(session_id, None);
             }
-            let result = dispatch_tool(cancel, || execute_tool(name, args, session_id, images, vision_server)).await?;
+            // Sudo gate: same password-card pause as run_ai_step, before
+            // execute_tool. The password never reaches the agent.
+            if name == "run_command" {
+                let cmd = args["command"].as_str().unwrap_or("");
+                if command_needs_sudo(cmd) {
+                    let result = sudo_gate(app, flow_id, session_id, node, cmd, cancel).await?;
+                    messages.push(serde_json::json!({
+                        "role": "tool", "tool_call_id": id, "content": result,
+                    }));
+                    continue;
+                }
+            }
+            let captures_before = images.captures.len();
+            let result = dispatch_tool(cancel, || execute_tool(name, args, session_id, images, vision_server, None)).await?;
+            emit_new_captures(app, session_id, node, &images.captures[captures_before..], image_seq, Some(&mut images.registered_image_ids));
+            image_seq += images.captures.len() - captures_before;
             messages.push(serde_json::json!({
                 "role": "tool", "tool_call_id": id, "content": result,
             }));
@@ -5614,13 +6618,16 @@ async fn run_diagnose_step(
                 if let Some((fingerprint, occurrence)) = loop_guard.observe(name, args) {
                     let interruptions = loop_guard.interruptions + 1;
                     if interruptions >= LOOP_MAX_INTERRUPTIONS {
-                        return Err(format!(
-                            "LOOP PREVENTION: \"{}\" kept repeating the same tool call \
-                             ({}) after {LOOP_MAX_INTERRUPTIONS} interruptions; the node \
-                             stopped unverified.",
-                            node.label,
-                            tool_call_summary(name, args),
-                        ));
+                        narration(app, format!("🔁 \"{}\" looped past all {LOOP_MAX_INTERRUPTIONS} redirects — respawning a fresh agent.", node.label));
+                        messages = initial_messages.clone();
+                        round = 0;
+                        max_rounds = crate::server::load_settings().max_tool_calls_per_node.max(1) as usize;
+                        confirmed = false;
+                        total_calls = 0;
+                        loop_guard = LoopGuard::new();
+                        degenerate_guard.reset();
+                        loop_notice = Some(respawn_notice(&node.label, LOOP_MAX_INTERRUPTIONS, &extract_last_progress(&messages)));
+                        continue;
                     }
                     loop_guard.after_interruption();
                     let notice = loop_restart_notice(&fingerprint, occurrence, interruptions);
@@ -5638,12 +6645,16 @@ async fn run_diagnose_step(
                 if let Some(pattern) = loop_guard.detect_cycle() {
                     let interruptions = loop_guard.interruptions + 1;
                     if interruptions >= LOOP_MAX_INTERRUPTIONS {
-                        return Err(format!(
-                            "LOOP PREVENTION: \"{}\" kept cycling through the same \
-                             sequence of tool calls after {LOOP_MAX_INTERRUPTIONS} \
-                             interruptions; the node stopped unverified.",
-                            node.label,
-                        ));
+                        narration(app, format!("🔁 \"{}\" cycled past all {LOOP_MAX_INTERRUPTIONS} redirects — respawning a fresh agent.", node.label));
+                        messages = initial_messages.clone();
+                        round = 0;
+                        max_rounds = crate::server::load_settings().max_tool_calls_per_node.max(1) as usize;
+                        confirmed = false;
+                        total_calls = 0;
+                        loop_guard = LoopGuard::new();
+                        degenerate_guard.reset();
+                        loop_notice = Some(respawn_notice(&node.label, LOOP_MAX_INTERRUPTIONS, &extract_last_progress(&messages)));
+                        continue;
                     }
                     loop_guard.after_interruption();
                     let notice = loop_cycle_notice(&pattern, interruptions);
@@ -5963,6 +6974,11 @@ pub async fn run_flow_for_chat(
             {
                 let db = state.db.lock().unwrap();
                 crate::session::store_message(&db, &session_id, "assistant", &final_response)?;
+                // Flag the reply when the run captured images, so the UI can
+                // explain a missing image after the data is gone.
+                if !res.captured_image_ids.is_empty() {
+                    crate::session::mark_last_assistant_message_had_images(&db, &session_id)?;
+                }
             }
             clear_flow_token_total(&session_id);
             let _ = app.emit(
@@ -6594,6 +7610,7 @@ async fn run_flow_inner(
             return Ok(FlowRunResult {
                 nodes_visited: steps.len(),
                 steps,
+                captured_image_ids: images.registered_image_ids.clone(),
                 // The Finish node's output is the chat's assistant reply —
                 // not the raw accumulated context (which is step metadata).
                 final_response: final_response_out,
@@ -6844,6 +7861,7 @@ async fn run_flow_inner(
         if matches!(dispatch, NextDispatch::StopUnverified) {
             return Ok(FlowRunResult {
                 nodes_visited: steps.len(), steps,
+                captured_image_ids: images.registered_image_ids.clone(),
                 final_response: format!("BLOCKED: {} unverified; flow stopped.\n{response}",
                     if node.node_type == "test" { "Test" } else if node.node_type == "diagnose" { "Diagnosis" } else { "Review" }),
             });
@@ -7078,7 +8096,7 @@ mod loop_prevention_tests {
         let notice = loop_restart_notice(&fingerprint, 3, 1);
         assert!(notice.contains("LOOP PREVENTION"));
         assert!(notice.contains("cargo build"));
-        assert!(notice.contains("interruption 1 of 2"));
+        assert!(notice.contains("interruption 1 of 3"));
     }
 
     #[test]
@@ -7123,7 +8141,9 @@ mod loop_prevention_tests {
             guard.observe("read_file", &serde_json::json!({ "path": path }));
         }
         assert!(guard.detect_cycle().is_some());
-        assert!(guard.interruptions + 1 >= LOOP_MAX_INTERRUPTIONS);
+        // Two interruptions so far; the next fire triggers the respawn.
+        assert_eq!(guard.interruptions, 1);
+        assert!(guard.interruptions + 1 < LOOP_MAX_INTERRUPTIONS);
     }
 
     #[test]
@@ -7154,6 +8174,308 @@ mod loop_prevention_tests {
         assert!(notice.contains("cycling"));
         assert!(notice.contains("a.rs"));
         assert!(notice.contains("b.rs"));
+    }
+
+    /// DegenerateTextGuard fires after DEGENERATE_FRAGMENT_LIMIT identical
+    /// short fragments and resets on different or long fragments.
+    #[test]
+    fn degenerate_text_guard_fires_on_repeated_fragment() {
+        let mut guard = DegenerateTextGuard::new();
+        for _ in 0..(DEGENERATE_FRAGMENT_LIMIT - 1) {
+            assert!(!guard.observe("the"), "should not fire before limit");
+        }
+        assert!(guard.observe("the"), "should fire at limit");
+    }
+
+    #[test]
+    fn degenerate_text_guard_resets_on_different_fragment() {
+        let mut guard = DegenerateTextGuard::new();
+        for _ in 0..(DEGENERATE_FRAGMENT_LIMIT - 1) {
+            guard.observe("the");
+        }
+        // A different fragment resets the streak (run becomes 1, not 6).
+        assert!(!guard.observe("cat"), "different fragment resets");
+        // Now we need DEGENERATE_FRAGMENT_LIMIT-1 more "cat" to reach the limit.
+        for _ in 0..(DEGENERATE_FRAGMENT_LIMIT - 2) {
+            assert!(!guard.observe("cat"));
+        }
+        assert!(guard.observe("cat"));
+    }
+
+    #[test]
+    fn degenerate_text_guard_ignores_long_fragments() {
+        let mut guard = DegenerateTextGuard::new();
+        let long = "a".repeat(DEGENERATE_MAX_FRAGMENT_LEN + 1);
+        for _ in 0..(DEGENERATE_FRAGMENT_LIMIT * 3) {
+            assert!(!guard.observe(&long), "long fragments must not fire");
+        }
+    }
+
+    #[test]
+    fn degenerate_text_guard_reset_clears_streak() {
+        let mut guard = DegenerateTextGuard::new();
+        for _ in 0..(DEGENERATE_FRAGMENT_LIMIT - 1) {
+            guard.observe("the");
+        }
+        guard.reset();
+        for _ in 0..(DEGENERATE_FRAGMENT_LIMIT - 1) {
+            assert!(!guard.observe("the"));
+        }
+        assert!(guard.observe("the"));
+    }
+
+    #[test]
+    fn degenerate_text_guard_normalizes_case_and_whitespace() {
+        let mut guard = DegenerateTextGuard::new();
+        for _ in 0..(DEGENERATE_FRAGMENT_LIMIT - 1) {
+            assert!(!guard.observe("The"));
+        }
+        assert!(guard.observe(" the "), "whitespace/case normalization must match");
+    }
+
+    #[test]
+    fn node_tool_call_cap_is_fifty() {
+        assert_eq!(NODE_TOOL_CALL_CAP, 50);
+        let notice = tool_call_cap_notice("test-node", 50);
+        assert!(notice.contains("50"), "notice must mention the cap count");
+        assert!(notice.contains("looping"), "notice must mention looping");
+    }
+
+    #[test]
+    fn degenerate_text_notice_mentions_repetition() {
+        let notice = degenerate_text_notice();
+        assert!(notice.contains("repeating"), "notice must mention repeating");
+    }
+
+    /// The respawn brief names the node, the attempt count, carries the
+    /// scanned progress, and warns against looping.
+    #[test]
+    fn respawn_notice_briefs_the_fresh_agent() {
+        let notice = respawn_notice("Build step", 3, "Created the auth module and passed 12 tests.");
+        assert!(notice.contains("Build step"), "notice must name the node");
+        assert!(notice.contains("3"), "notice must mention the attempt count");
+        assert!(notice.contains("fresh agent"), "notice must identify the respawn");
+        assert!(notice.contains("Created the auth module"), "notice must carry the progress");
+        assert!(notice.contains("looping"), "notice must warn against looping");
+        assert!(notice.contains("replaced"), "notice must mention replacement");
+        // The brief must NOT imply tools are restricted — only that
+        // identical repeated calls are the problem.
+        assert!(notice.contains("full tool access"), "notice must confirm tools stay available");
+        assert!(notice.contains("same arguments"), "notice must scope the warning to identical calls");
+    }
+
+    #[test]
+    fn respawn_notice_without_progress_says_so() {
+        let notice = respawn_notice("Build step", 3, "");
+        assert!(notice.contains("no usable"), "empty progress must be acknowledged");
+        assert!(!notice.contains("Here is the last usable"), "no progress section when empty");
+    }
+
+    /// Three redirects are granted before the respawn fires.
+    #[test]
+    fn loop_max_interruptions_is_three() {
+        assert_eq!(LOOP_MAX_INTERRUPTIONS, 3);
+    }
+
+    // ---- Progress extraction for the respawn handoff ----
+
+    #[test]
+    fn extract_progress_finds_last_assistant_message() {
+        let messages = vec![
+            serde_json::json!({"role": "system", "content": "sys"}),
+            serde_json::json!({"role": "user", "content": "do the task"}),
+            serde_json::json!({"role": "assistant", "content": "I read the config file and found the bug."}),
+            serde_json::json!({"role": "tool", "tool_call_id": "x", "content": "file contents"}),
+            serde_json::json!({"role": "assistant", "content": "Fixed the parser and tests pass."}),
+        ];
+        let progress = extract_last_progress(&messages);
+        assert_eq!(progress, "Fixed the parser and tests pass.");
+    }
+
+    #[test]
+    fn extract_progress_skips_degenerate_tail() {
+        let messages = vec![
+            serde_json::json!({"role": "assistant", "content": "Analyzed the codebase and identified three issues."}),
+            serde_json::json!({"role": "assistant", "content": "the the the the the the the the the the"}),
+        ];
+        let progress = extract_last_progress(&messages);
+        assert_eq!(progress, "Analyzed the codebase and identified three issues.");
+    }
+
+    #[test]
+    fn extract_progress_empty_when_no_assistant_messages() {
+        let messages = vec![
+            serde_json::json!({"role": "system", "content": "sys"}),
+            serde_json::json!({"role": "user", "content": "task"}),
+        ];
+        assert_eq!(extract_last_progress(&messages), "");
+    }
+
+    #[test]
+    fn extract_progress_empty_when_all_degenerate() {
+        let messages = vec![
+            serde_json::json!({"role": "assistant", "content": "ok ok ok ok ok ok ok ok"}),
+            serde_json::json!({"role": "assistant", "content": "ha ha ha ha ha ha ha ha ha"}),
+        ];
+        assert_eq!(extract_last_progress(&messages), "");
+    }
+
+    #[test]
+    fn extract_progress_truncates_long_text_keeping_tail() {
+        let long = "x".repeat(5000);
+        let messages = vec![
+            serde_json::json!({"role": "assistant", "content": long}),
+        ];
+        let progress = extract_last_progress(&messages);
+        assert!(progress.chars().count() <= 2100, "truncated progress must be bounded");
+        assert!(progress.starts_with('…'), "truncation keeps the tail with an ellipsis");
+    }
+
+    #[test]
+    fn extract_progress_skips_empty_assistant_messages() {
+        let messages = vec![
+            serde_json::json!({"role": "assistant", "content": "Real progress here."}),
+            serde_json::json!({"role": "assistant", "content": ""}),
+        ];
+        assert_eq!(extract_last_progress(&messages), "Real progress here.");
+    }
+
+    #[test]
+    fn is_degenerate_tail_detects_word_repetition() {
+        assert!(is_degenerate_tail("some normal text before the loop the the the the the the"));
+        assert!(!is_degenerate_tail("This is a perfectly normal sentence with varied words in it."));
+    }
+
+    #[test]
+    fn is_degenerate_tail_detects_phrase_repetition() {
+        assert!(is_degenerate_tail("blah blah blah checking the file the file the file the file"));
+        assert!(!is_degenerate_tail("Reading the file, then editing the file, then testing the file again now."));
+    }
+
+    #[test]
+    fn is_degenerate_tail_ignores_short_text() {
+        assert!(!is_degenerate_tail("the the"));
+        assert!(!is_degenerate_tail(""));
+    }
+
+    // ---- Loop scenario edge cases ----
+
+    #[test]
+    fn loop_guard_handles_interleaved_different_calls() {
+        let mut guard = LoopGuard::new();
+        let args_a = serde_json::json!({ "path": "a.rs" });
+        let args_b = serde_json::json!({ "path": "b.rs" });
+        // Alternating A/B forever should trigger cycle detection, not repeat.
+        for _ in 0..5 {
+            assert_eq!(guard.observe("read_file", &args_a), None);
+            assert_eq!(guard.observe("read_file", &args_b), None);
+        }
+        assert!(guard.detect_cycle().is_some(), "A/B alternation must fire cycle detection");
+    }
+
+    #[test]
+    fn loop_guard_different_tools_same_args_do_not_fire_repeat() {
+        let mut guard = LoopGuard::new();
+        let args = serde_json::json!({ "query": "same" });
+        // Different tool names with identical args must not fire the
+        // repeat detector (the fingerprint includes the tool name).
+        for _ in 0..10 {
+            assert_eq!(guard.observe("web_search", &args), None);
+            assert_eq!(guard.observe("search_files", &args), None);
+        }
+        // NOTE: the cycle detector legitimately fires on a strict A→B
+        // alternation — that IS a loop pattern. The repeat detector is what
+        // must stay silent here.
+    }
+
+    #[test]
+    fn loop_guard_reset_after_respawn_allows_fresh_start() {
+        let mut guard = LoopGuard::new();
+        let args = serde_json::json!({ "command": "ls" });
+        // Burn through a full loop.
+        for _ in 0..3 { guard.observe("run_command", &args); }
+        assert!(guard.observe("run_command", &args).is_some());
+        // Simulate the respawn: brand-new guard.
+        let mut fresh = LoopGuard::new();
+        assert_eq!(fresh.interruptions, 0);
+        assert_eq!(fresh.observe("run_command", &args), None);
+    }
+
+    #[test]
+    fn degenerate_guard_single_character_repetition() {
+        let mut guard = DegenerateTextGuard::new();
+        // Single characters are short fragments — they should fire.
+        for _ in 0..(DEGENERATE_FRAGMENT_LIMIT - 1) {
+            assert!(!guard.observe("a"));
+        }
+        assert!(guard.observe("a"));
+    }
+
+    #[test]
+    fn degenerate_guard_empty_fragments_never_fire() {
+        let mut guard = DegenerateTextGuard::new();
+        for _ in 0..100 {
+            assert!(!guard.observe(""), "empty fragments must never fire");
+            assert!(!guard.observe("   "), "whitespace-only fragments must never fire");
+        }
+    }
+
+    #[test]
+    fn degenerate_guard_alternating_fragments_never_fire() {
+        let mut guard = DegenerateTextGuard::new();
+        // A/B/A/B alternation of short fragments must not fire (that is
+        // normal prose rhythm, not degeneration).
+        for _ in 0..50 {
+            assert!(!guard.observe("the"));
+            assert!(!guard.observe("cat"));
+        }
+    }
+
+    #[test]
+    fn degenerate_guard_mixed_case_still_fires() {
+        let mut guard = DegenerateTextGuard::new();
+        for _ in 0..(DEGENERATE_FRAGMENT_LIMIT - 1) {
+            assert!(!guard.observe("OK"));
+        }
+        assert!(guard.observe("ok"), "case-insensitive match must fire");
+    }
+
+    #[test]
+    fn tool_call_cap_notice_resets_counter_semantics() {
+        // The cap notice is informational; the counter reset happens at the
+        // call site. Verify the notice text for a mid-run cap hit.
+        let notice = tool_call_cap_notice("node", 50);
+        assert!(notice.contains("50"));
+        assert!(notice.contains("different approach") || notice.contains("DIFFERENT approach"));
+    }
+
+    #[test]
+    fn loop_notices_escalate_with_interruption_count() {
+        let fp = loop_fingerprint("read_file", &serde_json::json!({ "path": "x.rs" }));
+        let n1 = loop_restart_notice(&fp, 3, 1);
+        let n2 = loop_restart_notice(&fp, 3, 2);
+        let n3 = loop_restart_notice(&fp, 3, 3);
+        assert!(n1.contains("interruption 1 of 3"));
+        assert!(n2.contains("interruption 2 of 3"));
+        assert!(n3.contains("interruption 3 of 3"));
+        // All mention the fresh-agent takeover after the last one.
+        assert!(n3.contains("fresh agent"));
+    }
+
+    #[test]
+    fn complete_interrupted_batch_on_empty_messages_is_safe() {
+        let mut messages: Vec<serde_json::Value> = vec![];
+        complete_interrupted_tool_batch(&mut messages);
+        assert!(messages.is_empty(), "empty messages must not panic");
+    }
+
+    #[test]
+    fn complete_interrupted_batch_with_no_tool_calls_is_safe() {
+        let mut messages = vec![
+            serde_json::json!({"role": "user", "content": "hello"}),
+        ];
+        complete_interrupted_tool_batch(&mut messages);
+        assert_eq!(messages.len(), 1, "no assistant tool_calls means nothing to complete");
     }
 }
 
@@ -7776,7 +9098,7 @@ mod review_screenshot_tests {
             args: serde_json::Value,
             images: &mut ImageContext,
         ) -> String {
-            execute_tool(name, &args, None, images, None).await
+            execute_tool(name, &args, None, images, None, None).await
         }
         let path = dir.join("notes.txt");
         let created = run("write_file", json!({"path": path.display().to_string(), "content": "alpha\nbeta\n"}), &mut images).await;
@@ -7803,7 +9125,7 @@ mod review_screenshot_tests {
     async fn run_command_tool_captures_output_and_enforces_limits() {
         let mut images = ImageContext::default();
         async fn run(cmd: &str, images: &mut ImageContext) -> String {
-            execute_tool("run_command", &json!({"command": cmd}), None, images, None).await
+            execute_tool("run_command", &json!({"command": cmd}), None, images, None, None).await
         }
         // Empty command is rejected without spawning a shell.
         assert_eq!(run("   ", &mut images).await, "No command provided.");
@@ -7820,6 +9142,77 @@ mod review_screenshot_tests {
         let long = run("printf 'a%.0s' $(seq 1 20000)", &mut images).await;
         assert!(long.contains("… [output truncated]"), "{long}");
         assert!(long.chars().count() < 8100, "{} chars", long.chars().count());
+    }
+
+    /// Sudo detection: a whitespace-delimited token scan for `sudo`. Bare
+    /// `sudo` tokens match (including after separators and in `sudo -u user`
+    /// form); longer words containing "sudo" do not. Conservative by design:
+    /// `echo sudo` matches too — a false positive only costs the user a
+    /// password card, never a silent privilege escalation.
+    #[test]
+    fn command_needs_sudo_detects_sudo_tokens() {
+        assert!(command_needs_sudo("sudo apt update"));
+        assert!(command_needs_sudo("sudo -u root id"));
+        assert!(command_needs_sudo("ls && sudo systemctl restart nginx"));
+        assert!(command_needs_sudo("cat x | sudo tee y"));
+        assert!(command_needs_sudo("echo sudo"), "bare token match is intentionally conservative");
+        assert!(!command_needs_sudo("sudoers"));
+        assert!(!command_needs_sudo("mysudo build"));
+        assert!(!command_needs_sudo("/usr/bin/sudo-ish"));
+        assert!(!command_needs_sudo("echo hello"));
+        assert!(!command_needs_sudo(""));
+    }
+
+    /// The sudo waiter resolves once: the first resolve fills the verdict and
+    /// notifies; a second resolve for the same id fails.
+    #[tokio::test]
+    async fn sudo_waiter_resolve_once() {
+        let id = prompt_request_id("fixture", "sudo");
+        let state = set_sudo_request(&id);
+        resolve_sudo_request(id.clone(), Some("hunter2".into())).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), state.notify.notified()).await.unwrap();
+        assert_eq!(*state.verdict.lock().unwrap(), Some((true, Some("hunter2".into()))));
+        assert!(resolve_sudo_request(id, Some("hunter2".into())).await.is_err());
+    }
+
+    /// A cancelled sudo request (null password) is a rejection, and a dropped
+    /// waiter rejects late replies.
+    #[tokio::test]
+    async fn sudo_waiter_cancel_is_rejection_and_drop_clears() {
+        let id = prompt_request_id("fixture", "sudo-cancel");
+        let state = set_sudo_request(&id);
+        resolve_sudo_request(id.clone(), None).await.unwrap();
+        assert_eq!(*state.verdict.lock().unwrap(), Some((false, None)));
+        let id = prompt_request_id("fixture", "sudo-drop");
+        set_sudo_request(&id);
+        drop(PendingPrompt { id: id.clone(), kind: PromptKind::SudoRequest });
+        assert!(resolve_sudo_request(id, Some("late".into())).await.is_err());
+    }
+
+    /// The spawn helper's result formatting never includes the password
+    /// argument: run a command that echoes its stdin (`cat`) with a fake
+    /// password and assert the password appears nowhere in the returned
+    /// string. (With sudo unavailable the command fails before reading stdin;
+    /// either way the password must not leak into the result.)
+    #[tokio::test]
+    async fn sudo_password_never_in_result() {
+        const PASSWORD: &str = "sup3r-s3cret-never-leak";
+        let result = run_command_with_optional_sudo("cat", Some(PASSWORD)).await;
+        assert!(!result.contains(PASSWORD), "password leaked into result: {result}");
+        // The non-sudo path is unchanged: no password involved, normal output.
+        let plain = run_command_with_optional_sudo("echo plain", None).await;
+        assert!(plain.contains("plain"), "{plain}");
+        assert!(plain.contains("[exit code 0]"), "{plain}");
+    }
+
+    /// The run_command tool description mentions sudo support and the
+    /// password card (guards against description drift).
+    #[test]
+    fn run_command_description_mentions_sudo() {
+        let def = tool_registry().into_iter().find(|t| t.name == "run_command").expect("run_command in registry");
+        let description = def.description.to_lowercase();
+        assert!(description.contains("sudo"), "description must mention sudo: {}", def.description);
+        assert!(description.contains("password card"), "description must mention the password card: {}", def.description);
     }
 
     #[test]
@@ -7906,7 +9299,7 @@ mod review_screenshot_tests {
         bytes.extend_from_slice(&480u32.to_be_bytes());
         let path = format!(".review-test-image-{}.png", uuid::Uuid::new_v4());
         std::fs::write(&path, &bytes).unwrap();
-        let mut record = CaptureRecord { path: path.clone(), route: Some(VisionRoute { server: "pinned".into(), base_url: url, model: "original-model".into(), api_key: None }) };
+        let mut record = CaptureRecord { path: path.clone(), route: Some(VisionRoute { server: "pinned".into(), base_url: url, model: "original-model".into(), api_key: None }), vision_skipped: false };
         let result = describe_screenshot(&mut record, "is there a form?", Some("different-server"), Some("other")).await;
         std::fs::remove_file(path).unwrap();
         assert_eq!(result.unwrap(), "The saved image has a form");
@@ -8343,7 +9736,7 @@ mod parallel_tests {
                 if self.seen.insert(node.id.clone()) {
                     if let Some(barrier) = self.state.barriers.get(&node.id) { barrier.wait().await; }
                 }
-                self.images.captures.push(CaptureRecord { path: node.id.clone(), route: None });
+                self.images.captures.push(CaptureRecord::new(node.id.clone()));
                 self.add_usage(Some(7));
                 let response = self.state.responses.lock().unwrap().get_mut(&node.id)
                     .and_then(|answers| answers.pop_front())
@@ -9189,6 +10582,70 @@ mod app_state_tool_tests {
         assert_eq!(append_instruction_text(Some("   "), "First lesson."), "First lesson.");
         // Trailing whitespace on the existing text is trimmed, content kept.
         assert_eq!(append_instruction_text(Some("Line one.\n\n"), "Added."), "Line one.\n\nAdded.");
+    }
+
+    fn instruction_flow() -> Flow {
+        serde_json::from_value(serde_json::json!({
+            "id": "f1", "name": "Screenshot test",
+            "nodes": [
+                { "id": "start", "type": "input", "label": "Start", "x": 0, "y": 0 },
+                { "id": "dev", "type": "step", "label": "Build the thing", "x": 1, "y": 0 },
+            ],
+            "edges": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn instruction_target_validation_rejects_unknown_ids() {
+        let flow = instruction_flow();
+        // A real node id is accepted and resolves to that node.
+        let target = validate_instruction_target(&flow, "dev").unwrap();
+        assert_eq!(target.id, "dev");
+        // "current" (the literal string a model passed) is rejected, and the
+        // error lists the flow's real nodes so the model can self-correct.
+        let error = validate_instruction_target(&flow, "current").unwrap_err();
+        assert!(error.contains("Node not found: current"), "{error}");
+        assert!(error.contains("\"Build the thing\" [dev]"), "error lists real nodes: {error}");
+        assert!(error.contains("\"Start\" [start]"), "error lists real nodes: {error}");
+        // A node id from a DIFFERENT flow is rejected too.
+        let error = validate_instruction_target(&flow, "n_myacsr10_7_tugffoa0").unwrap_err();
+        assert!(error.contains("Node not found: n_myacsr10_7_tugffoa0"), "{error}");
+    }
+
+    #[test]
+    fn instruction_target_label_resolves_or_falls_back() {
+        let flow = instruction_flow();
+        // Valid id: the node's label is returned for the proposal card.
+        assert_eq!(instruction_target_label(&flow, "dev"), "Build the thing");
+        // Unknown id: the raw id is the fallback, never a panic or empty string.
+        assert_eq!(instruction_target_label(&flow, "current"), "current");
+    }
+
+    #[test]
+    fn instruction_learning_note_limits_proposals_to_one() {
+        assert!(INSTRUCTION_LEARNING_NOTE.contains("AT MOST ONE lesson"));
+        assert!(INSTRUCTION_LEARNING_NOTE.contains("clearly distinct"));
+        // The note still carries the append-only contract.
+        assert!(INSTRUCTION_LEARNING_NOTE.contains("APPEND-ONLY"));
+    }
+
+    #[test]
+    fn flow_name_is_prepended_to_system_prompts() {
+        let prompt = with_flow_name("Body text.".to_string(), Some("Screenshot test".into()));
+        assert!(prompt.starts_with("You are running in the flow \"Screenshot test\"."));
+        assert!(prompt.contains("Body text."));
+        // Missing or blank names leave the prompt untouched.
+        assert_eq!(with_flow_name("Body.".into(), None), "Body.");
+        assert_eq!(with_flow_name("Body.".into(), Some("  ".into())), "Body.");
+    }
+
+    #[test]
+    fn update_node_instruction_tool_description_requires_real_node_ids() {
+        let registry = tool_registry();
+        let tool = registry.iter().find(|t| t.name == "update_node_instruction").unwrap();
+        assert!(tool.description.contains("must be a real node from the currently running flow"));
+        assert!(tool.description.contains("get_flow_graph"));
     }
 
     #[test]

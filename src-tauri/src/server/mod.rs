@@ -337,14 +337,171 @@ async fn check_basalt_update_at(dir: &std::path::Path) -> Result<ServerUpdateInf
     Ok(ServerUpdateInfo { current, latest, commits_behind: Some(commits_behind) })
 }
 
+/// Fetch the commit log between HEAD and origin/main for a server that has
+/// an available update. Returns a list of {hash, subject, author, date} for
+/// each commit the update would bring in.
+#[tauri::command]
+pub async fn get_server_update_log(name: String) -> Result<Vec<serde_json::Value>, String> {
+    match name.as_str() {
+        "Basalt" => {
+            let dir = basalt_dir();
+            if !dir.exists() {
+                return Err("Basalt is not installed".to_string());
+            }
+            // Ensure we have a fresh fetch (same throttle as check_basalt_update).
+            let _ = check_basalt_update_at(&dir).await; // ignore error; we just want the fetch
+            // %x1f = unit separator between fields, %x1e = record separator
+            // between commits, so multi-line commit bodies can't break parsing.
+            let log = git_output(&dir, &[
+                "log", "--format=%H%x1f%s%x1f%an%x1f%aI%x1f%b%x1e", "HEAD..origin/main", "--reverse",
+            ]).await?;
+            let commits: Vec<serde_json::Value> = log.split('\x1e')
+                .map(|rec| rec.trim())
+                .filter(|rec| !rec.is_empty())
+                .map(|rec| {
+                    let mut parts = rec.split('\x1f');
+                    serde_json::json!({
+                        "hash": parts.next().unwrap_or(""),
+                        "subject": parts.next().unwrap_or(""),
+                        "author": parts.next().unwrap_or(""),
+                        "date": parts.next().unwrap_or(""),
+                        "body": parts.next().unwrap_or("").trim(),
+                    })
+                }).collect();
+            Ok(commits)
+        }
+        _ => Err(format!("Update log not supported for {name}")),
+    }
+}
+
 /// Update an internal server to the latest version.
 /// Currently supports Basalt (git pull + rebuild).
 #[tauri::command]
-pub async fn update_server(app: tauri::AppHandle, name: String) -> Result<String, String> {
+pub async fn update_server(app: tauri::AppHandle, state: tauri::State<'_, ServerState>, name: String) -> Result<String, String> {
+    use tauri::Emitter;
     let _operation = server_operation(&name)?;
+    // If the server is running (whether started by Proverb or externally),
+    // stop it before updating so the rebuild doesn't conflict with the
+    // running binary, then restart it afterwards.
+    let (_, url, _) = known_servers()
+        .into_iter()
+        .find(|(n, _, _)| *n == name)
+        .ok_or_else(|| format!("Unknown server: {name}"))?;
+    let was_running = probe(url).await;
+    if was_running {
+        let _ = app.emit("install-progress", serde_json::json!({
+            "server": name, "phase": "stopping", "message": "Stopping the running server before update..."
+        }));
+        stop_server_inner(&state, &name).await?;
+    }
     let result = update_server_inner(&app, &name).await;
+    // Restart if it was running before the update.
+    if result.is_ok() && was_running {
+        let _ = app.emit("install-progress", serde_json::json!({
+            "server": name, "phase": "restarting", "message": "Restarting the server with the new build..."
+        }));
+        if let Err(e) = start_server_inner(&state, &name).await {
+            // Update succeeded but restart failed — report the update success
+            // with a warning about the restart.
+            emit_operation_result(&app, &name, &Ok(format!(
+                "Updated successfully, but restart failed: {e}. Start it manually."
+            )));
+            return Ok(format!("Updated successfully, but restart failed: {e}. Start it manually."));
+        }
+    }
     emit_operation_result(&app, &name, &result);
     result
+}
+
+/// Stop a server by name, handling both Proverb-owned and external processes.
+/// Extracted from stop_server so update_server can reuse it without the
+/// Tauri State wrapper.
+async fn stop_server_inner(state: &tauri::State<'_, ServerState>, name: &str) -> Result<(), String> {
+    if find_custom_server(name).is_some() {
+        return Ok(());
+    }
+    {
+        let mut procs = state.processes.lock().unwrap();
+        if let Some(mut proc) = procs.remove(name) {
+            let _ = proc.child.kill();
+            let _ = proc.child.wait();
+            return Ok(());
+        }
+    }
+    let (_, url, _) = known_servers()
+        .into_iter()
+        .find(|(n, _, _)| *n == name)
+        .ok_or_else(|| format!("Unknown server: {name}"))?;
+    let port: u16 = url.rsplit(':').next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let pid = find_pid_by_port(port).ok_or_else(|| format!("No process found listening on port {port}"))?;
+    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(100));
+        if find_pid_by_port(port).is_none() {
+            return Ok(());
+        }
+    }
+    unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+    Ok(())
+}
+
+/// Start a server by name. Extracted from start_server so update_server can
+/// reuse it without the Tauri State wrapper.
+async fn start_server_inner(state: &tauri::State<'_, ServerState>, name: &str) -> Result<(), String> {
+    let _operation = server_operation(name)?;
+    {
+        let mut processes = state.processes.lock().unwrap();
+        if let Some(process) = processes.get_mut(name) {
+            if process.child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                return Ok(()); // already running
+            }
+            processes.remove(name);
+        }
+    }
+    let basalt_config = if name == "Basalt" { Some(resolve_basalt_config()?) } else { None };
+    let basalt_bin = basalt_dir().join("bin").join("basalt");
+    let whisper_bin = whisper_dir().join("build").join("bin").join("whisper-server");
+    let whisper_model = whisper_models_dir().join("ggml-small.en.bin");
+    let whisper_vad_model = whisper_models_dir().join("ggml-silero-v6.2.0.bin");
+    let (cmd, args, url) = match name {
+        "Basalt" => (basalt_bin.to_string_lossy().to_string(),
+            vec!["serve".to_string(), "--config".to_string(), basalt_config.as_deref().unwrap().to_string()],
+            "http://127.0.0.1:8080"),
+        "Ollama" => ("ollama".to_string(), vec!["serve".to_string()], "http://127.0.0.1:11434"),
+        "Whisper" => (whisper_bin.to_string_lossy().to_string(),
+            vec!["-m".to_string(), whisper_model.to_string_lossy().to_string(),
+                 "--host".to_string(), "127.0.0.1".to_string(), "--port".to_string(), "8178".to_string(), "-t".to_string(), "8".to_string(), "--no-gpu".to_string(),
+                 "--vad".to_string(),
+                 "-vm".to_string(), whisper_vad_model.to_string_lossy().to_string(),
+                 "-vspd".to_string(), "250".to_string(), "-vsd".to_string(), "500".to_string(), "-vmsd".to_string(), "8".to_string()],
+            "http://127.0.0.1:8178"),
+        _ => return Err(format!("Unknown server: {name}")),
+    };
+    if probe(url).await {
+        return Ok(()); // already running
+    }
+    let mut command = Command::new(cmd);
+    command.args(&args);
+    if name == "Basalt" {
+        command.current_dir(basalt_dir());
+    }
+    command.env_remove("LD_LIBRARY_PATH");
+    command.env_remove("CARGO_MANIFEST_PATH");
+    let log_path = std::env::temp_dir().join(format!("proverb-{name}-server.log")).to_string_lossy().to_string();
+    let log_file = std::fs::File::create(&log_path)
+        .unwrap_or_else(|_| std::fs::File::create(std::env::temp_dir().join("proverb-server.log")).unwrap());
+    let log_copy = log_file.try_clone().ok();
+    let child = command
+        .stdout(Stdio::from(log_file))
+        .stderr(Stdio::from(log_copy.unwrap_or_else(|| std::fs::File::create("/dev/null").unwrap())))
+        .spawn()
+        .map_err(|e| format!("Failed to spawn {name}: {e}"))?;
+    state
+        .processes
+        .lock()
+        .unwrap()
+        .insert(name.to_string(), ServerProcess { child });
+    Ok(())
 }
 
 async fn update_server_inner(app: &tauri::AppHandle, name: &str) -> Result<String, String> {

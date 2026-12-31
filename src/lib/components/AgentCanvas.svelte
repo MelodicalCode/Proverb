@@ -1800,6 +1800,10 @@
         editingInstructionId = null;
         nodeOptionsId = null;
         showSystemPrompt = false;
+        // Refresh dependency availability each time the panel opens so the
+        // ⛔ flags match the current browser-tooling state (the backend's
+        // browser_tooling_ready check is the single source of truth).
+        loadToolDefs();
     }
 
     // Which node's instruction editor to reopen when the tool panel closes.
@@ -1819,20 +1823,26 @@
     // A tool is enabled on the node when node.tools is unset (all allowed)
     // or contains the tool name.
     function isToolEnabled(node, name) {
+        // Tools with missing dependencies are never shown as enabled.
+        const def = toolDefs.find(t => t.name === name);
+        if (def?.available === false) return false;
         return !node.tools || node.tools.includes(name);
     }
 
     function toggleNodeTool(node, name) {
         const enabled = isToolEnabled(node, name);
+        // Tools with missing dependencies can't be selected; treat the
+        // "all tools" default as excluding them.
+        const selectable = toolDefs.filter(t => t.available !== false).map(t => t.name);
         nodes = nodes.map(n => {
             if (n.id !== node.id) return n;
             const next = { ...n };
             if (enabled) {
-                const remaining = (n.tools || toolDefs.map(t => t.name)).filter(t => t !== name);
-                if (remaining.length === toolDefs.length) delete next.tools;
+                const remaining = (n.tools || selectable).filter(t => t !== name);
+                if (remaining.length === selectable.length) delete next.tools;
                 else next.tools = remaining;
             } else {
-                next.tools = [...(n.tools || toolDefs.map(t => t.name)), name];
+                next.tools = [...(n.tools || selectable), name];
             }
             return next;
         });
@@ -3132,14 +3142,18 @@
                         <div class="tool-panel-title">Tools</div>
                         <div class="tool-panel-list">
                             {#each toolDefs as tool (tool.name)}
-                                <label class="tool-panel-row">
+                                <label class={['tool-panel-row', { 'tool-panel-unavailable': tool.available === false }]}>
                                     <input
                                         type="checkbox"
+                                        disabled={tool.available === false}
                                         checked={isToolEnabled(toolsNode, tool.name)}
                                         onchange={() => toggleNodeTool(toolsNode, tool.name)}
                                     />
                                     <span class="tool-panel-name">{tool.name}</span>
                                     <span class="tool-panel-category">{tool.category}</span>
+                                    {#if tool.available === false}
+                                        <span class="tool-panel-danger" title="Dependencies missing — set up Browser tooling in Settings to enable this tool">⛔</span>
+                                    {/if}
                                     {#if tool.dangerous}
                                         <span class="tool-panel-danger" title="Dangerous tool — prompts for approval in manual permission mode, unless forced to manual with 🔒">⚠</span>
                                     {/if}
@@ -5258,6 +5272,11 @@
         font-size: 11px;
         color: var(--text);
         cursor: pointer;
+    }
+
+    .tool-panel-row.tool-panel-unavailable {
+        opacity: 0.55;
+        cursor: default;
     }
 
     .tool-panel-row input {

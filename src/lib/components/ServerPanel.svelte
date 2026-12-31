@@ -13,6 +13,9 @@
     let collapsed = $state(false);
     let sectionCollapsed = $state({ internal: false, external: false });
     let modelDetails = $state(/** @type {Record<string, { model: string, ctx: string }>} */ ({}));
+    // Basalt: filename of the config the server card should display (the one
+    // the running server was started with, or the active config otherwise).
+    let basaltConfigName = $state('');
     let serverLogs = $state(/** @type {Record<string, string>} */ ({}));
     /** @type {Record<string, ReturnType<typeof setInterval>>} */
     let logTimers = {};
@@ -420,6 +423,27 @@
         capFilters = [];
     }
 
+    // --- Update log modal ---
+    let updateLogModal = $state(/** @type {{ name: string, commits: any[], loading: boolean, error: string } | null} */ (null));
+
+    async function openUpdateLogModal(name) {
+        updateLogModal = { name, commits: [], loading: true, error: '' };
+        try {
+            const commits = await api.getServerUpdateLog(name);
+            if (updateLogModal?.name === name) {
+                updateLogModal = { ...updateLogModal, commits, loading: false };
+            }
+        } catch (e) {
+            if (updateLogModal?.name === name) {
+                updateLogModal = { ...updateLogModal, loading: false, error: String(e) };
+            }
+        }
+    }
+
+    function closeUpdateLogModal() {
+        updateLogModal = null;
+    }
+
     async function downloadModel() {
         if (!modelModal || !downloadSelected) return;
         downloading = true;
@@ -638,6 +662,7 @@
         try {
             await api.setBasaltConfig(filename);
             basaltActiveConfig = filename;
+            await refreshBasaltConfigName();
             const config = await api.getServerConfig('Basalt');
             configModal = { name: 'Basalt', config };
         } catch (e) {
@@ -667,6 +692,7 @@
         try {
             await api.saveServerConfigAsNew(configModal.name, configModal.config, name.trim());
             await refreshBasaltConfigs();
+            await refreshBasaltConfigName();
             const config = await api.getServerConfig(configModal.name);
             configModal = { name: configModal.name, config };
         } catch (e) {
@@ -690,6 +716,10 @@
                 : undefined;
             await api.switchServerModel(name, selected, name === 'Basalt' ? basaltConfig : undefined);
             activeModel[name] = selected;
+            // The switch restarts the server with a (possibly new) config —
+            // refresh the displayed config name and drop stale model details.
+            if (name === 'Basalt') await refreshBasaltConfigName();
+            delete modelDetails[name];
             const server = app.servers.find(s => s.name === name);
             if (server) {
                 loading[name] = true;
@@ -742,6 +772,7 @@
         refresh().then(() => {
             for (const s of app.servers) loadModels(s.name);
         });
+        refreshBasaltConfigName();
         pollTimer = setInterval(refresh, 5000);
         listen('download-progress', (event) => {
             downloadProgress = event.payload;
@@ -804,6 +835,9 @@
             if (server.running) {
                 await api.stopServer(name);
             } else {
+                // Capture the config the server is about to start with before
+                // starting it, so the card can show which config is in use.
+                if (name === 'Basalt') await refreshBasaltConfigName();
                 await api.startServer(name);
                 // Show loading bar until the server actually responds
                 loading[name] = true;
@@ -815,9 +849,20 @@
             alert(String(e));
             loading[name] = false;
         }
+        // Drop cached model details so the next probe re-reads the live
+        // model/context from the server instead of showing stale values.
+        delete modelDetails[name];
         starting[name] = false;
         app.serverStarting[name] = false;
         await refresh();
+    }
+
+    async function refreshBasaltConfigName() {
+        try {
+            basaltConfigName = (await api.getActiveBasaltConfig()) || '';
+        } catch (e) {
+            basaltConfigName = '';
+        }
     }
 
     async function waitForReady(name, url, timeoutMs = 60000) {
@@ -857,14 +902,16 @@
                             </span>
                         {/if}
                     </span>
-                    <span class="server-status {loading[server.name] || installing[server.name] ? 'starting' : server.running ? 'running' : server.installed === false ? 'stopped' : 'stopped'}">
-                        {installing[server.name] ? '◐ Installing' : loading[server.name] ? '◐ Starting' : server.running ? '● ' + server.status_message : server.installed === false ? '○ Not installed' : '○ ' + (server.status_message || 'Stopped')}
-                    </span>
-                    {#if server.update_available}
-                        <span class="server-update-badge" title="Update available: {server.update_available.commits_behind} commits behind">
-                            ↑ Update
+                    <span class="server-status-row">
+                        <span class="server-status {loading[server.name] || installing[server.name] ? 'starting' : server.running ? 'running' : server.installed === false ? 'stopped' : 'stopped'}">
+                            {installing[server.name] ? '◐ Installing' : loading[server.name] ? '◐ Starting' : server.running ? '● ' + server.status_message : server.installed === false ? '○ Not installed' : '○ ' + (server.status_message || 'Stopped')}
                         </span>
-                    {/if}
+                        {#if server.update_available}
+                            <button type="button" class="server-update-badge" title="Click to view update details" onclick={(e) => { e.stopPropagation(); openUpdateLogModal(server.name); }}>
+                                ↑ Update ({server.update_available.commits_behind})
+                            </button>
+                        {/if}
+                    </span>
                 </div>
                 <div class="server-actions">
                     {#if server.installed !== false || server.name === 'Whisper'}
@@ -888,7 +935,8 @@
                     {:else if server.update_available}
                     <button
                         onclick={(e) => { e.stopPropagation(); updateServer(server.name); }}
-                        disabled={updating[server.name] || installing[server.name] || starting[server.name] || server.running}
+                        disabled={updating[server.name] || installing[server.name] || starting[server.name]}
+                        title={server.running ? 'Server is running — the update will pull and rebuild; restart the server afterwards to use the new build.' : ''}
                         class="start"
                     >
                         {updating[server.name] ? '...' : 'Update'}
@@ -928,6 +976,12 @@
                         <div class="detail-row">
                             <span class="detail-label">Context</span>
                             <span class="detail-value">{modelDetails[server.name].ctx} tokens</span>
+                        </div>
+                    {/if}
+                    {#if server.name === 'Basalt' && basaltConfigName}
+                        <div class="detail-row">
+                            <span class="detail-label">Config</span>
+                            <span class="detail-value">{basaltConfigName}</span>
                         </div>
                     {/if}
                     {#if server.running && server.started_by}
@@ -1210,6 +1264,37 @@
     </div>
 {/if}
 
+{#if updateLogModal}
+    <div class="modal-overlay">
+        <button type="button" class="modal-dismiss" aria-label="Close update log" onclick={closeUpdateLogModal}></button>
+        <div class="modal update-log-modal" onclick={(e) => e.stopPropagation()} role="dialog" tabindex="-1" aria-label="Update log" onkeydown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); closeUpdateLogModal(); } }}>
+            <h4>Update details — {updateLogModal.name}</h4>
+            {#if updateLogModal.loading}
+                <div class="update-log-loading">Loading commit log...</div>
+            {:else if updateLogModal.error}
+                <div class="update-log-error">{updateLogModal.error}</div>
+            {:else}
+                <div class="update-log-list">
+                    {#each updateLogModal.commits as commit (commit.hash)}
+                        <div class="update-log-entry">
+                            <span class="update-log-hash" title={commit.hash}>{commit.hash.slice(0, 7)}</span>
+                            <span class="update-log-subject" title={commit.body ? `${commit.subject}\n\n${commit.body}` : commit.subject}>{commit.subject}</span>
+                            <span class="update-log-meta">{commit.author} · {commit.date.slice(0, 10)}</span>
+                        </div>
+                    {/each}
+                    {#if updateLogModal.commits.length === 0}
+                        <div class="update-log-loading">No commits found (already up to date?).</div>
+                    {/if}
+                </div>
+            {/if}
+            <div class="modal-actions">
+                <button class="modal-cancel" onclick={closeUpdateLogModal}>Close</button>
+                <button class="modal-confirm" onclick={() => { closeUpdateLogModal(); updateServer(updateLogModal.name); }}>Update now</button>
+            </div>
+        </div>
+    </div>
+{/if}
+
 {#if customModal}
     <div class="modal-overlay">
         <button type="button" class="modal-dismiss" aria-label="Close custom server config" onclick={closeCustomModal}></button>
@@ -1467,7 +1552,7 @@
     }
     .server-info { position: relative; pointer-events: none; }
     .server-actions { position: relative; }
-    .rename-input, button.rename-trigger { pointer-events: auto; }
+    .rename-input, button.rename-trigger, .server-update-badge { pointer-events: auto; }
     button.rename-trigger {
         padding: 0;
         background: transparent;
@@ -1965,6 +2050,50 @@
         max-width: 420px;
         min-width: 360px;
     }
+    .update-log-modal {
+        width: 56vw;
+        max-width: 720px;
+        min-width: 420px;
+    }
+    .update-log-loading, .update-log-error {
+        padding: 12px;
+        color: var(--text-muted);
+        font-size: 12px;
+    }
+    .update-log-error { color: var(--error); }
+    .update-log-list {
+        max-height: 300px;
+        overflow-y: auto;
+        margin-bottom: 12px;
+        border: 1px solid var(--border);
+        border-radius: 4px;
+    }
+    .update-log-entry {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        padding: 6px 10px;
+        border-bottom: 1px solid var(--border);
+        font-size: 12px;
+    }
+    .update-log-entry:last-child { border-bottom: none; }
+    .update-log-hash {
+        font-family: monospace;
+        color: var(--accent);
+        flex-shrink: 0;
+    }
+    .update-log-subject {
+        flex: 1;
+        color: var(--text);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+    .update-log-meta {
+        color: var(--text-muted);
+        font-size: 10px;
+        flex-shrink: 0;
+    }
     .config-form {
         display: flex;
         flex-direction: column;
@@ -2115,14 +2244,26 @@
     .server-status.running { color: var(--success); }
     .server-status.stopped { color: var(--text-muted); }
     .server-status.starting { color: var(--warning); }
+    .server-status-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+    }
     .server-update-badge {
-        font-size: 10px;
-        padding: 2px 6px;
+        font-size: 8px;
+        padding: 3px 19px;
         background: var(--accent);
         color: var(--bg);
         border-radius: 3px;
-        margin-left: 6px;
         font-weight: 600;
+        border: none;
+        cursor: pointer;
+        white-space: nowrap;
+        flex-shrink: 0;
+    }
+    .server-update-badge:hover {
+        filter: brightness(1.2);
     }
     button {
         padding: 4px 12px;

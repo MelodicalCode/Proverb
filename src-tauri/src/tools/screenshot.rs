@@ -39,6 +39,30 @@ pub fn cleanup_session_screenshots(session_id: &str) {
     }
 }
 
+/// Delete screenshot folders left behind by sessions that no longer exist
+/// (e.g. the app crashed before close_session could clean up). Called once
+/// at startup. `known` holds every session id currently in the database.
+pub fn cleanup_orphaned_screenshots(known: &[String]) {
+    let root = match dirs::data_dir() {
+        Some(dir) => dir.join("proverb").join("screenshots"),
+        None => return,
+    };
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if known.iter().any(|id| id == name) {
+            continue;
+        }
+        if entry.path().is_dir() {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 fn png_path(session_id: Option<&str>) -> Result<String, String> {
     let dir = session_screenshot_dir(session_id.unwrap_or("canvas"))
         .ok_or("Cannot determine screenshot storage directory")?;

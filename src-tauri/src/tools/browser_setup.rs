@@ -101,7 +101,7 @@ pub(super) fn managed_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "Cannot determine the user application data directory".into())
 }
 
-pub(super) fn playwright_root() -> Option<PathBuf> {
+pub(crate) fn playwright_root() -> Option<PathBuf> {
     let mut candidates = vec![];
     if let Some(root) = std::env::var_os("PROVERB_NODE_MODULES") {
         candidates.push(root.into());
@@ -126,7 +126,7 @@ fn select_root(candidates: Vec<PathBuf>) -> Option<PathBuf> {
     })
 }
 
-pub(super) fn browser_cache(root: &Path) -> Option<PathBuf> {
+pub(crate) fn browser_cache(root: &Path) -> Option<PathBuf> {
     let managed = managed_dir().ok()?;
     (root == managed.join("node_modules")).then(|| managed.join("browsers"))
 }
@@ -146,7 +146,7 @@ fn executable_on_path(name: &str) -> Option<PathBuf> {
     })
 }
 
-pub(super) fn node_program() -> String {
+pub(crate) fn node_program() -> String {
     let name = if cfg!(windows) { "node.exe" } else { "node" };
     executable_on_path(name)
         .map(|p| p.to_string_lossy().into_owned())
@@ -234,6 +234,54 @@ pub(super) async fn browser_readiness() -> Result<BrowserReadiness, String> {
         .as_ref()
         .is_some_and(|root| *root == dir.join("node_modules"));
     Ok(readiness(&ProcessRunner, &dir, root, managed).await)
+}
+
+/// Cheap, synchronous check used to gate agent tool lists: are the Playwright
+/// package and its Chromium executable present on disk? Never spawns a
+/// process or downloads anything — it only inspects the filesystem, so it is
+/// safe to call on every tool-list build.
+///
+/// Mirrors what the async readiness probe asks Playwright: the Chromium
+/// executable must exist at the path Playwright itself would resolve. The
+/// managed install keeps browsers under <managed>/browsers; anything else
+/// (e.g. a project's node_modules) uses Playwright's default cache, which is
+/// ~/.cache/ms-playwright on Linux.
+pub fn browser_tooling_ready() -> bool {
+    let Some(root) = playwright_root() else {
+        return false;
+    };
+    let has_package = ["playwright", "playwright-core"]
+        .iter()
+        .any(|package| root.join(package).join("package.json").is_file());
+    if !has_package {
+        return false;
+    }
+    // Playwright resolves the executable as <cache>/chromium-<rev>/chrome-linux/chrome
+    // (older layouts use chrome-linux64). The revision number varies per
+    // Playwright version, so scan the cache for any chromium-* directory
+    // containing an executable. Check the managed cache first, then the
+    // default cache.
+    let mut caches: Vec<PathBuf> = Vec::new();
+    if let Ok(managed) = managed_dir() {
+        caches.push(managed.join("browsers"));
+    }
+    if let Some(cache) = dirs::cache_dir() {
+        caches.push(cache.join("ms-playwright"));
+    }
+    caches.into_iter().any(|cache| {
+        std::fs::read_dir(cache).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !name.starts_with("chromium") {
+                    return false;
+                }
+                ["chrome-linux", "chrome-linux64"].iter().any(|dir| {
+                    entry.path().join(dir).join("chrome").is_file()
+                        || entry.path().join(dir).join("chrome-headless-shell").is_file()
+                })
+            })
+        })
+    })
 }
 
 struct InstallGuard;

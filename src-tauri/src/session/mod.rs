@@ -51,6 +51,9 @@ pub struct StoredMessage {
     pub forwarded_count: i64,
     /// JSON array of target chat titles it was forwarded to.
     pub forwarded_to: Option<String>,
+    /// True when this message had images attached during its run (the image
+    /// data itself is not stored — see the had_images migration).
+    pub had_images: bool,
 }
 
 pub struct SessionState {
@@ -73,6 +76,18 @@ pub fn global_session_state() -> Option<Arc<SessionState>> {
 }
 
 impl SessionState {
+    /// Every session id currently in the database (open or closed). Used at
+    /// startup to sweep screenshot folders left behind by crashed sessions.
+    pub fn all_session_ids(&self) -> Vec<String> {
+        let db = self.db.lock().unwrap();
+        db.prepare("SELECT id FROM sessions")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |row| row.get::<_, String>(0))
+                    .map(|rows| rows.filter_map(|r| r.ok()).collect())
+                    .map_err(|e| e.into())
+            })
+            .unwrap_or_default()
+    }
     pub fn new() -> Result<Self, String> {
         let dir = dirs::data_dir()
             .ok_or("No data dir")?
@@ -110,6 +125,10 @@ impl SessionState {
         let _ = conn.execute_batch("ALTER TABLE messages ADD COLUMN forwarded INTEGER NOT NULL DEFAULT 0");
         let _ = conn.execute_batch("ALTER TABLE messages ADD COLUMN forwarded_count INTEGER NOT NULL DEFAULT 0");
         let _ = conn.execute_batch("ALTER TABLE messages ADD COLUMN forwarded_to TEXT");
+        // Image provenance flag: 1 when this message had images attached during
+        // its run. Image data itself is never persisted (privacy/performance);
+        // the flag lets the UI explain why an image is no longer rendered.
+        let _ = conn.execute_batch("ALTER TABLE messages ADD COLUMN had_images INTEGER NOT NULL DEFAULT 0");
         Ok(Self {
             db: Mutex::new(conn),
         })
@@ -288,8 +307,9 @@ pub async fn close_session(
     crate::flow_runner::stop_chat(session_id.clone()).await.ok();
     crate::flow_runner::stop_session_runs_and_wait(&session_id, Duration::from_secs(2)).await;
     // Remove the session's screenshot folder so captures don't outlive the
-    // chat that took them.
+    // chat that took them, and drop its in-memory image metadata.
     crate::tools::screenshot::cleanup_session_screenshots(&session_id);
+    crate::tools::image_store::clear(&session_id);
     Ok(())
 }
 
@@ -350,7 +370,7 @@ pub async fn get_session_messages(
 ) -> Result<Vec<StoredMessage>, String> {
     let db = state.db.lock().unwrap();
     let mut stmt = db
-        .prepare("SELECT id, role, content, timestamp, forwarded_from, forwarded, forwarded_count, forwarded_to FROM messages WHERE session_id = ?1 ORDER BY id")
+        .prepare("SELECT id, role, content, timestamp, forwarded_from, forwarded, forwarded_count, forwarded_to, had_images FROM messages WHERE session_id = ?1 ORDER BY id")
         .map_err(|e| e.to_string())?;
     let rows = stmt
         .query_map(rusqlite::params![session_id], |row| {
@@ -363,6 +383,7 @@ pub async fn get_session_messages(
                 forwarded: row.get(5)?,
                 forwarded_count: row.get(6)?,
                 forwarded_to: row.get(7)?,
+                had_images: row.get(8)?,
             })
         })
         .map_err(|e| e.to_string())?;
@@ -665,6 +686,19 @@ fn persist_response(db: &Connection, session_id: &str, response: &str) -> Result
     Ok(())
 }
 
+/// Stamp the most recent assistant message in the session with the
+/// had_images flag (used when a run's captured images are attached to the
+/// final response). No-op when there is no assistant message to flag.
+pub(crate) fn mark_last_assistant_message_had_images(db: &Connection, session_id: &str) -> Result<(), String> {
+    db.execute(
+        "UPDATE messages SET had_images = 1 WHERE id = \
+         (SELECT id FROM messages WHERE session_id = ?1 AND role = 'assistant' ORDER BY id DESC LIMIT 1)",
+        [session_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// Compact a session's history when it approaches the model's context
 /// window. If the estimated tokens exceed 85% of the window, the older half
 /// of the conversation is summarized by the model and replaced with a single
@@ -905,29 +939,87 @@ pub async fn send_message(
     // regular message so it survives restarts.
     let history = maybe_compact_history(&state, &session_id, history, config.context_window, &cancel).await;
 
-    // Inject a system message with current date/time context
+    // Inject a system message with current date/time context. The prompt now
+    // carries tool-usage guidance so the chat tool loop's model knows when to
+    // call tools (the VALIDATE BEFORE FIXING doctrine is unchanged).
     let now = chrono::Local::now();
+    let system_content = crate::chat_tools::chat_system_prompt(
+        &now.format("%A, %B %d, %Y at %I:%M %p %Z").to_string(),
+    );
     let system_msg = ChatMessage {
         role: "system".to_string(),
-        content: format!(
-            "You are a helpful AI assistant running in Proverb, a desktop AI agent app. \
-             Current date and time: {}. \
-             You have tools available: you can be given web page content or search results \
-             by the user. When the user shares a URL or asks you to search, use the provided \
-             content to answer accurately. Format responses in Markdown. \
-             VALIDATE BEFORE FIXING: this applies ONLY when the user reports a problem, \
-             bug, or defect — not when they ask you to build or create something new. When \
-             a problem is reported, first reproduce and verify it against the actual \
-             application state — inspect the real data, run the code, or use the \
-             state-inspection tools (get_proverb_state, get_flow_graph) to observe what is \
-             really happening. Acknowledge the user's report with the concrete evidence you \
-             observed, then fix it. Never make speculative changes based on an unverified \
-             description of the problem; guessing causes fix loops.",
-            now.format("%A, %B %d, %Y at %I:%M %p %Z")
-        ),
+        content: system_content,
     };
     let mut messages_with_system = vec![system_msg];
     messages_with_system.extend(history);
+
+    // Tool-calling loop: regular chat gets the same tool engine the flow
+    // runner uses. If the server rejects the tools field (no function
+    // calling support), fall back to the plain completion path below.
+    let start = std::time::Instant::now();
+    let reported_usage: Option<(u64, u64)> = None;
+    let permission_flag = crate::flow_runner::set_permission_mode(&session_id, permission);
+    let mut tool_messages: Vec<serde_json::Value> = messages_with_system
+        .iter()
+        .map(|m| serde_json::json!({ "role": m.role, "content": m.content }))
+        .collect();
+    let mut chat_tool_images: Vec<String> = Vec::new();
+    let tool_turn = crate::chat_tools::run_chat_turn(
+        &app,
+        &session_id,
+        &mut tool_messages,
+        &config,
+        is_custom_server,
+        &cancel,
+        &permission_flag,
+        &mut chat_tool_images,
+    ).await;
+    crate::flow_runner::clear_permission_mode(&session_id);
+    match tool_turn {
+        Ok(full_response) => {
+            // Stop and transport failures keep every delta already shown.
+            {
+                let db = state.db.lock().unwrap();
+                persist_response(&db, &session_id, &full_response)?;
+                // Flag the reply when the turn's tools captured images, so the
+                // UI can explain a missing image after the data is gone.
+                if !chat_tool_images.is_empty() {
+                    crate::session::mark_last_assistant_message_had_images(&db, &session_id)?;
+                }
+            }
+            let elapsed = start.elapsed().as_secs_f64().max(0.001);
+            let (tokens, estimated) = match reported_usage {
+                Some((_, completion)) => (completion as usize, false),
+                None => (estimate_tokens(&full_response), true),
+            };
+            let _ = app.emit(
+                &format!("chat://done/{session_id}"),
+                serde_json::json!({
+                    "tokens": tokens,
+                    "tokens_per_sec": (tokens as f64 / elapsed),
+                    "elapsed_secs": elapsed,
+                    "estimated": estimated,
+                }),
+            );
+            return Ok(full_response);
+        }
+        Err(error) if error == "Stopped by user" => {
+            let _ = app.emit(&format!("chat://done/{session_id}"), serde_json::json!({ "tokens": 0, "elapsed_secs": 0.0, "tokens_per_sec": 0.0 }));
+            return Ok(String::new());
+        }
+        Err(error) => {
+            // Fallback: servers without function-calling support reject the
+            // tools field. Retry once on the plain path (log a warning); any
+            // other error (transport, cancellation) surfaces as-is.
+            let looks_like_tools_rejection = error.starts_with("Model error 4")
+                || error.to_lowercase().contains("tools")
+                || error.to_lowercase().contains("function");
+            if !looks_like_tools_rejection {
+                return Err(error);
+            }
+            eprintln!("[chat] tools field rejected ({error}); falling back to plain completion");
+        }
+    }
 
     let client = reqwest::Client::new();
     let url = crate::server::completions_url(&config.base_url);

@@ -631,6 +631,7 @@
         <div class="settings-modal" onclick={(e) => e.stopPropagation()} onkeydown={(e) => { e.stopPropagation(); if (e.key === 'Escape') settingsOpen = false; }} role="dialog" aria-modal="true" aria-label="Settings" tabindex="-1">
             <h4>Settings</h4>
             <BrowserSetup />
+            <div class="settings-divider"></div>
             <div class="settings-section">
                 <label for="settings-voice-input"
                     class="settings-label tip-target"
@@ -661,6 +662,7 @@
                 <div class="level-hint">Talk into the mic — the bar bounces with your voice above the noise floor.</div>
                 {/if}
             </div>
+            <div class="settings-divider"></div>
             <div class="settings-section">
                 <label for="settings-default-server"
                     class="settings-label tip-target"
@@ -678,6 +680,7 @@
                     {/each}
                 </select>
             </div>
+            <div class="settings-divider"></div>
             <div class="settings-section">
                 <label for="settings-color-scheme"
                     class="settings-label tip-target"
@@ -708,6 +711,7 @@
                     {/each}
                 </div>
             </div>
+            <div class="settings-divider"></div>
             <div class="settings-section">
                 <div role="note"
                     class="settings-label tip-target"
@@ -1083,6 +1087,13 @@
         flex-direction: column;
         gap: 8px;
         margin-bottom: 16px;
+    }
+    /* Section separator: a hairline with breathing room above and below so
+       adjacent settings groups never run together. */
+    .settings-divider {
+        border: none;
+        border-top: 1px solid var(--border);
+        margin: 16px 0;
     }
     .settings-label {
         font-size: 12px;

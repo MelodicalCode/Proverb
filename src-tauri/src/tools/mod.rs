@@ -6,3 +6,5 @@ pub mod agents;
 pub mod speech;
 pub mod screenshot;
 pub mod browser;
+pub mod pdf;
+pub mod image_store;
