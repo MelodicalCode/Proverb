@@ -4,6 +4,29 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::Duration;
 
+// Installation, updates, model downloads and update checks must not mutate the
+// same checkout concurrently (including across multiple app windows).
+fn server_operation(name: &str) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+    use std::sync::{Arc, OnceLock};
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    let lock = LOCKS.get_or_init(Mutex::default).lock().unwrap()
+        .entry(name.to_string()).or_default().clone();
+    lock.try_lock_owned().map_err(|_| format!("{name}: another operation is in progress"))
+}
+
+fn nonempty_file(path: &std::path::Path) -> bool {
+    path.metadata().map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+}
+
+fn whisper_download_url(model: &str) -> Result<String, String> {
+    if !model.starts_with("ggml-") || !model.ends_with(".bin")
+        || model.contains(['/', '\\']) || model.contains("..") {
+        return Err("Expected a Whisper model filename (ggml-*.bin)".into());
+    }
+    let repo = if model.starts_with("ggml-silero-") { "ggml-org/whisper-vad" } else { "ggerganov/whisper.cpp" };
+    Ok(format!("https://huggingface.co/{repo}/resolve/main/{model}"))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerStatus {
     pub name: String,
@@ -24,16 +47,36 @@ struct ServerProcess {
     child: Child,
 }
 
-/// Directory holding Basalt config files.
-const BASALT_DIR: &str = "/home/dylan/basalt";
+/// Directory holding Basalt config files. Resolved at runtime from the home directory.
+fn basalt_dir() -> std::path::PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("basalt")
+}
+
 /// File tracking which Basalt config is currently active (contains a path).
-const BASALT_ACTIVE_CONFIG_FILE: &str = "/home/dylan/basalt/.proverb_active_config";
+fn basalt_active_config_file() -> std::path::PathBuf {
+    basalt_dir().join(".proverb_active_config")
+}
+
+/// Directory holding whisper.cpp source and build. Resolved at runtime from the home directory.
+fn whisper_dir() -> std::path::PathBuf {
+    dirs::home_dir()
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+        .join("src")
+        .join("whisper.cpp")
+}
+
+/// Directory holding whisper.cpp model files.
+fn whisper_models_dir() -> std::path::PathBuf {
+    whisper_dir().join("models")
+}
 
 /// Discover available Basalt config files (basalt_config*.json, excluding .totals.json).
 /// Returns a sorted list of full paths.
 fn discover_basalt_configs() -> Vec<String> {
     let mut out = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(BASALT_DIR) {
+    if let Ok(entries) = std::fs::read_dir(basalt_dir()) {
         for entry in entries.flatten() {
             let path = entry.path();
             if !path.is_file() {
@@ -60,7 +103,7 @@ fn discover_basalt_configs() -> Vec<String> {
 /// Read the active Basalt config path from the tracker file.
 /// Returns None if the file is missing, empty, or points at a nonexistent file.
 fn get_active_basalt_config() -> Option<String> {
-    let content = std::fs::read_to_string(BASALT_ACTIVE_CONFIG_FILE).ok()?;
+    let content = std::fs::read_to_string(basalt_active_config_file()).ok()?;
     let path = content.trim();
     if path.is_empty() {
         return None;
@@ -74,8 +117,8 @@ fn get_active_basalt_config() -> Option<String> {
 
 /// Write the active Basalt config path to the tracker file.
 fn set_active_basalt_config(path: &str) -> Result<(), String> {
-    std::fs::write(BASALT_ACTIVE_CONFIG_FILE, path)
-        .map_err(|e| format!("Cannot write {}: {e}", BASALT_ACTIVE_CONFIG_FILE))
+    std::fs::write(basalt_active_config_file(), path)
+        .map_err(|e| format!("Cannot write {}: {e}", basalt_active_config_file().to_string_lossy()))
 }
 
 /// Resolve the Basalt config to use: the active one, or the first discovered.
@@ -88,7 +131,7 @@ fn resolve_basalt_config() -> Result<String, String> {
         .next()
         .ok_or_else(|| {
             format!(
-                "No Basalt config files found in {BASALT_DIR}/ — expected files like basalt_config_modelname.json"
+                "No Basalt config files found in {} — expected files like basalt_config_modelname.json", basalt_dir().to_string_lossy()
             )
         })
 }
@@ -145,7 +188,7 @@ pub struct ServerUpdateInfo {
 /// Whisper: whisper.cpp build + the default model files.
 fn server_installed(name: &str) -> bool {
     match name {
-        "Basalt" => std::path::Path::new("/home/dylan/basalt/bin/basalt").exists(),
+        "Basalt" => basalt_dir().join("bin").join("basalt").exists(),
         "Ollama" => Command::new("ollama")
             .arg("--version")
             .stdout(Stdio::null())
@@ -154,8 +197,9 @@ fn server_installed(name: &str) -> bool {
             .map(|s| s.success())
             .unwrap_or(false),
         "Whisper" => {
-            std::path::Path::new("/home/dylan/src/whisper.cpp/build/bin/whisper-server").exists()
-                && std::path::Path::new("/home/dylan/src/whisper.cpp/models/ggml-small.en.bin").exists()
+            whisper_dir().join("build").join("bin").join("whisper-server").is_file()
+                && ["ggml-small.en.bin", "ggml-silero-v6.2.0.bin"].iter()
+                    .all(|model| nonempty_file(&whisper_models_dir().join(model)))
         }
         _ => true,
     }
@@ -167,6 +211,13 @@ fn server_installed(name: &str) -> bool {
 /// Whisper: git clone + cmake build + default model downloads.
 #[tauri::command]
 pub async fn install_server(app: tauri::AppHandle, name: String) -> Result<String, String> {
+    let _operation = server_operation(&name)?;
+    let result = install_server_inner(&app, &name).await;
+    emit_operation_result(&app, &name, &result);
+    result
+}
+
+async fn install_server_inner(app: &tauri::AppHandle, name: &str) -> Result<String, String> {
     use tauri::Emitter;
 
     let emit = |phase: &str, message: &str| {
@@ -175,17 +226,21 @@ pub async fn install_server(app: tauri::AppHandle, name: String) -> Result<Strin
         }));
     };
 
-    match name.as_str() {
+    match name {
         "Basalt" => {
-            let dir = "/home/dylan/basalt";
+            let dir = basalt_dir().to_string_lossy().to_string();
             if std::path::Path::new(&format!("{dir}/bin/basalt")).exists() {
                 return Ok("Basalt is already installed".to_string());
             }
-            emit("cloning", "Cloning Basalt repository...");
-            run_step(&app, "git", &["clone", "https://github.com/MelodicalCode/Basalt", dir], &name).await?;
+            if !std::path::Path::new(&dir).exists() {
+                emit("cloning", "Cloning Basalt repository...");
+                run_step(app, "git", &["clone", "https://github.com/MelodicalCode/Basalt", &dir], name).await?;
+            } else {
+                git_output(std::path::Path::new(&dir), &["rev-parse", "--show-toplevel"]).await?;
+            }
             emit("building", "Building Basalt (this can take a while)...");
-            run_step(&app, "cmake", &["--workflow", "preset", "release", "-S", dir, "-B", &format!("{dir}/build")], &name).await?;
-            emit("done", "Basalt installed");
+            run_step(app, "cmake", &["--workflow", "--preset", "release"], name).await?;
+            if !server_installed("Basalt") { return Err("Basalt build finished but bin/basalt is missing".into()); }
             Ok("Basalt installed".to_string())
         }
         "Ollama" => {
@@ -193,136 +248,106 @@ pub async fn install_server(app: tauri::AppHandle, name: String) -> Result<Strin
                 return Ok("Ollama is already installed".to_string());
             }
             emit("installing", "Running the official Ollama install script...");
-            // The official script needs sudo; run it through sudo -A so the
-            // user gets a password prompt in the terminal if required.
-            run_step(&app, "sh", &["-c", "curl -fsSL https://ollama.com/install.sh | sh"], &name).await?;
-            emit("done", "Ollama installed");
+            // Download first: a shell pipeline would hide a failed curl exit status.
+            let script = reqwest::Client::builder().timeout(Duration::from_secs(60))
+                .build().map_err(|e| e.to_string())?
+                .get("https://ollama.com/install.sh").send().await
+                .map_err(|e| e.to_string())?.error_for_status()
+                .map_err(|e| e.to_string())?.text().await.map_err(|e| e.to_string())?;
+            run_step(app, "sh", &["-c", &script], name).await?;
+            if !server_installed("Ollama") {
+                return Err("Ollama installer finished but ollama is not available on PATH".into());
+            }
             Ok("Ollama installed".to_string())
         }
         "Whisper" => {
-            let dir = "/home/dylan/src/whisper.cpp";
+            let dir = whisper_dir().to_string_lossy().to_string();
             let bin = format!("{dir}/build/bin/whisper-server");
-            if std::path::Path::new(&bin).exists() {
+            if server_installed("Whisper") {
                 return Ok("Whisper is already installed".to_string());
             }
-            if !std::path::Path::new(dir).exists() {
-                emit("cloning", "Cloning whisper.cpp...");
-                run_step(&app, "git", &["clone", "--depth", "1", "https://github.com/ggml-org/whisper.cpp", dir], &name).await?;
+            if let Some(parent) = std::path::Path::new(&dir).parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
-            emit("building", "Building whisper.cpp...");
-            run_step(&app, "cmake", &["-S", dir, "-B", &format!("{dir}/build")], &name).await?;
-            run_step(&app, "cmake", &["--build", &format!("{dir}/build"), "--parallel"], &name).await?;
+            if !std::path::Path::new(&dir).exists() {
+                emit("cloning", "Cloning whisper.cpp...");
+                run_step(&app, "git", &["clone", "--depth", "1", "https://github.com/ggml-org/whisper.cpp", &dir], &name).await?;
+            }
+            if !std::path::Path::new(&bin).is_file() {
+                emit("building", "Building whisper.cpp...");
+                run_step(app, "cmake", &["-S", &dir, "-B", &format!("{dir}/build")], name).await?;
+                run_step(app, "cmake", &["--build", &format!("{dir}/build"), "--parallel"], name).await?;
+            }
             // Download the default model + VAD model so the server can start.
             for model in ["ggml-small.en.bin", "ggml-silero-v6.2.0.bin"] {
                 let dest = format!("{dir}/models/{model}");
-                if std::path::Path::new(&dest).exists() {
+                if nonempty_file(std::path::Path::new(&dest)) {
                     continue;
                 }
                 emit("models", &format!("Downloading {model}..."));
-                let url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{model}");
-                let client = reqwest::Client::builder()
-                    .timeout(Duration::from_secs(600))
-                    .build()
-                    .map_err(|e| e.to_string())?;
-                let resp = client.get(&url).send().await
-                    .map_err(|e| format!("Download failed: {e}"))?;
-                if !resp.status().is_success() {
-                    return Err(format!("HTTP {}: {url}", resp.status()));
-                }
-                let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
-                std::fs::create_dir_all(format!("{dir}/models")).map_err(|e| e.to_string())?;
-                std::fs::write(&dest, &bytes).map_err(|e| format!("Failed to write {dest}: {e}"))?;
+                download_whisper_model(app, model, "install-progress").await?;
             }
-            emit("done", "Whisper installed");
+            if !server_installed("Whisper") { return Err("Whisper installation is incomplete".into()); }
             Ok("Whisper installed".to_string())
         }
         _ => Err(format!("Unknown server: {name}")),
     }
 }
 
-/// Check if Basalt has updates available by comparing local HEAD to origin/main.
+/// Check only after a successful fetch, serialized with checkout mutations.
 async fn check_basalt_update() -> Result<ServerUpdateInfo, String> {
-    use tokio::process::Command;
+    let _operation = server_operation("Basalt")?;
+    check_basalt_update_at(&basalt_dir()).await
+}
+
+async fn git_output(dir: &std::path::Path, args: &[&str]) -> Result<String, String> {
+    let output = tokio::time::timeout(Duration::from_secs(20),
+        tokio::process::Command::new("git").args(args).current_dir(dir)
+            .kill_on_drop(true).output()).await
+        .map_err(|_| "git timed out".to_string())?
+        .map_err(|e| format!("Failed to run git: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("git {} failed ({}): {}", args.join(" "), output.status,
+            String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn fetch_due(now: u64, last: Option<u64>) -> bool {
+    last.map(|last| last > now || now.saturating_sub(last) >= 60).unwrap_or(true)
+}
+
+async fn check_basalt_update_at(dir: &std::path::Path) -> Result<ServerUpdateInfo, String> {
     use std::time::{SystemTime, UNIX_EPOCH};
-
-    let dir = "/home/dylan/basalt";
-    if !std::path::Path::new(dir).exists() {
-        return Err("Basalt directory not found".to_string());
+    let cache_path = git_output(dir, &["rev-parse", "--git-path", "PROVERB_LAST_FETCH"]).await?;
+    let cache_file = dir.join(cache_path);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
+    let last = std::fs::read_to_string(&cache_file).ok().and_then(|s| s.trim().parse().ok());
+    if fetch_due(now, last) {
+        git_output(dir, &["fetch", "origin", "refs/heads/main:refs/remotes/origin/main"]).await?;
+        std::fs::write(&cache_file, now.to_string()).map_err(|e| e.to_string())?;
     }
-
-    // Rate limit: only fetch from origin once per minute to avoid excessive network calls.
-    let cache_file = std::path::Path::new(dir).join(".git").join("PROVERB_LAST_FETCH");
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
-    let should_fetch = match std::fs::read_to_string(&cache_file) {
-        Ok(content) => {
-            let last_fetch: u64 = content.trim().parse().unwrap_or(0);
-            now - last_fetch >= 60 // 60 seconds
-        }
-        Err(_) => true, // No cache file, fetch now
-    };
-
-    if should_fetch {
-        // Fetch latest from origin (don't fail if offline).
-        let _ = Command::new("git")
-            .args(["fetch", "origin", "main"])
-            .current_dir(dir)
-            .output()
-            .await;
-        // Record fetch time.
-        let _ = std::fs::write(&cache_file, now.to_string());
+    let current = git_output(dir, &["rev-parse", "HEAD"]).await?;
+    let latest = git_output(dir, &["rev-parse", "origin/main"]).await?;
+    let count = git_output(dir, &["rev-list", "--count", "HEAD..origin/main"]).await?;
+    let commits_behind: u32 = count.parse().map_err(|e| format!("Invalid commit count: {e}"))?;
+    if commits_behind == 0 {
+        return Err("Already up to date".into());
     }
-
-    // Get current HEAD commit.
-    let head_output = Command::new("git")
-        .args(["rev-parse", "HEAD"])
-        .current_dir(dir)
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !head_output.status.success() {
-        return Err("Failed to get HEAD commit".to_string());
-    }
-    let current = String::from_utf8_lossy(&head_output.stdout).trim().to_string();
-
-    // Get origin/main commit.
-    let origin_output = Command::new("git")
-        .args(["rev-parse", "origin/main"])
-        .current_dir(dir)
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
-    if !origin_output.status.success() {
-        return Err("Failed to get origin/main commit".to_string());
-    }
-    let latest = String::from_utf8_lossy(&origin_output.stdout).trim().to_string();
-
-    if current == latest {
-        return Err("Already up to date".to_string());
-    }
-
-    // Count commits behind.
-    let count_output = Command::new("git")
-        .args(["rev-list", "--count", &format!("HEAD..origin/main")])
-        .current_dir(dir)
-        .output()
-        .await
-        .map_err(|e| e.to_string())?;
-    let commits_behind = String::from_utf8_lossy(&count_output.stdout)
-        .trim()
-        .parse()
-        .unwrap_or(0);
-
-    Ok(ServerUpdateInfo {
-        current,
-        latest,
-        commits_behind: Some(commits_behind),
-    })
+    Ok(ServerUpdateInfo { current, latest, commits_behind: Some(commits_behind) })
 }
 
 /// Update an internal server to the latest version.
 /// Currently supports Basalt (git pull + rebuild).
 #[tauri::command]
 pub async fn update_server(app: tauri::AppHandle, name: String) -> Result<String, String> {
+    let _operation = server_operation(&name)?;
+    let result = update_server_inner(&app, &name).await;
+    emit_operation_result(&app, &name, &result);
+    result
+}
+
+async fn update_server_inner(app: &tauri::AppHandle, name: &str) -> Result<String, String> {
     use tauri::Emitter;
 
     let emit = |phase: &str, message: &str| {
@@ -331,78 +356,118 @@ pub async fn update_server(app: tauri::AppHandle, name: String) -> Result<String
         }));
     };
 
-    match name.as_str() {
+    match name {
         "Basalt" => {
-            let dir = "/home/dylan/basalt";
-            if !std::path::Path::new(dir).exists() {
+            let dir = basalt_dir().to_string_lossy().to_string();
+            if !std::path::Path::new(&dir).exists() {
                 return Err("Basalt is not installed".to_string());
             }
 
+            if git_output(std::path::Path::new(&dir), &["branch", "--show-current"]).await? != "main" {
+                return Err("Switch the Basalt checkout to main before updating".into());
+            }
             emit("pulling", "Pulling latest changes from origin...");
-            run_step(&app, "git", &["pull", "origin", "main"], &name).await?;
+            run_step(&app, "git", &["pull", "--ff-only", "origin", "main"], &name).await?;
 
             emit("building", "Rebuilding Basalt (this can take a while)...");
-            run_step(&app, "cmake", &["--build", &format!("{dir}/build"), "--parallel"], &name).await?;
+            run_step(&app, "cmake", &["--workflow", "--preset", "release"], &name).await?;
 
-            emit("done", "Basalt updated successfully");
             Ok("Basalt updated successfully".to_string())
         }
         _ => Err(format!("Update not supported for {name}")),
     }
 }
 
-/// Run one install step, streaming its output as progress messages.
+fn emit_operation_result(app: &tauri::AppHandle, server: &str, result: &Result<String, String>) {
+    use tauri::Emitter;
+    let (phase, message) = match result { Ok(s) => ("done", s), Err(s) => ("error", s) };
+    let _ = app.emit("install-progress", serde_json::json!({ "server": server, "phase": phase, "message": message }));
+}
+
+fn step_command(cmd: &str, args: &[&str], server: &str, dir: &std::path::Path) -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(cmd);
+    command.args(args).kill_on_drop(true);
+    if server == "Basalt" && !(cmd == "git" && args.first() == Some(&"clone")) {
+        command.current_dir(dir);
+    }
+    command
+}
+
+/// Drain both pipes concurrently: build tools often fill stderr before stdout closes.
+async fn execute_step(mut command: tokio::process::Command, mut progress: impl FnMut(&str)) -> Result<(), String> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut child = command.stdout(Stdio::piped()).stderr(Stdio::piped())
+        .spawn().map_err(|e| format!("Failed to start command: {e}"))?;
+    let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut stderr = BufReader::new(child.stderr.take().unwrap()).lines();
+    let (mut out_open, mut err_open) = (true, true);
+    let mut tail = std::collections::VecDeque::new();
+    while out_open || err_open {
+        let line = tokio::select! {
+            line = stdout.next_line(), if out_open => { if matches!(line, Ok(None)) { out_open = false; } line }
+            line = stderr.next_line(), if err_open => { if matches!(line, Ok(None)) { err_open = false; } line }
+        }.map_err(|e| format!("Cannot read command output: {e}"))?;
+        if let Some(line) = line {
+            let line = line.trim();
+            if !line.is_empty() {
+                progress(line);
+                if tail.len() == 5 { tail.pop_front(); }
+                tail.push_back(line.to_string());
+            }
+        }
+    }
+    let status = child.wait().await.map_err(|e| e.to_string())?;
+    if status.success() { Ok(()) } else {
+        Err(format!("Command failed ({status}): {}", tail.into_iter().collect::<Vec<_>>().join("\n")))
+    }
+}
+
 async fn run_step(app: &tauri::AppHandle, cmd: &str, args: &[&str], server: &str) -> Result<(), String> {
     use tauri::Emitter;
-    use tokio::io::{AsyncBufReadExt, BufReader};
+    execute_step(step_command(cmd, args, server, &basalt_dir()), |line| {
+        let _ = app.emit("install-progress", serde_json::json!({
+            "server": server, "phase": "running", "message": line
+        }));
+    }).await
+}
 
-    let mut child = tokio::process::Command::new(cmd)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("Failed to run {cmd}: {e}"))?;
-
-    let stdout = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let mut out_reader = BufReader::new(stdout);
-    let mut err_reader = BufReader::new(stderr);
-    let mut err_output = String::new();
-
-    let mut line = String::new();
-    loop {
-        line.clear();
-        match out_reader.read_line(&mut line).await {
-            Ok(0) => break,
-            Ok(_) => {
-                let trimmed = line.trim().to_string();
-                if !trimmed.is_empty() {
-                    let _ = app.emit("install-progress", serde_json::json!({
-                        "server": server, "phase": "running", "message": trimmed
-                    }));
-                }
-            }
-            Err(_) => break,
+/// A failed stream never becomes an apparently installed model.
+async fn download_whisper_model(app: &tauri::AppHandle, model: &str, channel: &str) -> Result<String, String> {
+    use tauri::Emitter;
+    use futures::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let url = whisper_download_url(model)?;
+    let dir = whisper_models_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let dest = dir.join(model);
+    if nonempty_file(&dest) { return Ok(format!("{model} already exists")); }
+    let partial = dir.join(format!("{model}.part"));
+    let result = async {
+        let resp = reqwest::Client::builder().timeout(Duration::from_secs(600))
+            .build().map_err(|e| e.to_string())?.get(url).send().await
+            .map_err(|e| e.to_string())?.error_for_status().map_err(|e| e.to_string())?;
+        let total = resp.content_length().unwrap_or(0);
+        let mut downloaded = 0u64;
+        let mut file = tokio::fs::File::create(&partial).await.map_err(|e| e.to_string())?;
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+            downloaded += chunk.len() as u64;
+            let _ = app.emit(channel, serde_json::json!({
+                "server": "Whisper", "model": model, "phase": "downloading",
+                "message": format!("Downloading {model}: {} MB", downloaded / 1_000_000),
+                "total": total, "downloaded": downloaded
+            }));
         }
-    }
-    let mut err_line = String::new();
-    loop {
-        err_line.clear();
-        match err_reader.read_line(&mut err_line).await {
-            Ok(0) => break,
-            Ok(_) => err_output.push_str(&err_line),
-            Err(_) => break,
-        }
-    }
-
-    let status = child.wait().await.map_err(|e| e.to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        // Keep the tail of stderr for the error message.
-        let tail: String = err_output.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
-        Err(format!("{cmd} {} failed: {}", args.join(" "), tail.trim()))
-    }
+        if downloaded == 0 || (total > 0 && downloaded != total) { return Err("Incomplete model download".to_string()); }
+        file.flush().await.map_err(|e| e.to_string())?;
+        drop(file);
+        tokio::fs::rename(&partial, &dest).await.map_err(|e| e.to_string())?;
+        Ok(format!("Downloaded {model}"))
+    }.await;
+    if result.is_err() { let _ = tokio::fs::remove_file(&partial).await; }
+    result
 }
 
 /// Names of every configured model server (built-in plus user-defined),
@@ -758,11 +823,12 @@ pub async fn list_servers(state: tauri::State<'_, ServerState>) -> Result<Vec<Se
 
         let installed = server_installed(name);
         // Check for updates on git-based servers (Basalt only for now).
-        let update_available = if installed && name == "Basalt" {
-            check_basalt_update().await.ok()
-        } else {
-            None
-        };
+        let update_check = if installed && name == "Basalt" {
+            Some(check_basalt_update().await)
+        } else { None };
+        let update_error = update_check.as_ref().and_then(|result| result.as_ref().err())
+            .filter(|error| error.as_str() != "Already up to date");
+        let update_available = update_check.as_ref().and_then(|result| result.as_ref().ok()).cloned();
         out.push(ServerStatus {
             name: name.to_string(),
             running,
@@ -771,7 +837,9 @@ pub async fn list_servers(state: tauri::State<'_, ServerState>) -> Result<Vec<Se
             url: url.to_string(),
             pid: owned_pid.or(pid),
             started_by: if owned_pid.is_some() { "proverb" } else if pid.is_some() { "external" } else { "" }.to_string(),
-            status_message: if running {
+            status_message: if let Some(error) = update_error {
+                format!("{} — update check: {error}", if running { "Running" } else { "Stopped" })
+            } else if running {
                 "Running".to_string()
             } else if installed {
                 "Stopped".to_string()
@@ -823,22 +891,36 @@ pub async fn start_server(state: tauri::State<'_, ServerState>, name: String) ->
             status_message: if running { "Running".to_string() } else { "Unreachable".to_string() },
         });
     }
+    let _operation = server_operation(&name)?;
+    {
+        let mut processes = state.processes.lock().unwrap();
+        if let Some(process) = processes.get_mut(&name) {
+            if process.child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                return Err(format!("{name} is already starting or running"));
+            }
+            processes.remove(&name);
+        }
+    }
     // Basalt's config path is resolved here so it outlives the args vector.
     let basalt_config = if name == "Basalt" { Some(resolve_basalt_config()?) } else { None };
+    let basalt_bin = basalt_dir().join("bin").join("basalt");
+    let whisper_bin = whisper_dir().join("build").join("bin").join("whisper-server");
+    let whisper_model = whisper_models_dir().join("ggml-small.en.bin");
+    let whisper_vad_model = whisper_models_dir().join("ggml-silero-v6.2.0.bin");
     let (cmd, args, url) = match name.as_str() {
         // Use the active Basalt config (or the first discovered one).
-        "Basalt" => ("/home/dylan/basalt/bin/basalt",
-            vec!["serve", "--config", basalt_config.as_deref().unwrap()],
+        "Basalt" => (basalt_bin.to_string_lossy().to_string(),
+            vec!["serve".to_string(), "--config".to_string(), basalt_config.as_deref().unwrap().to_string()],
             "http://127.0.0.1:8080"),
-        "Ollama" => ("ollama", vec!["serve"], "http://127.0.0.1:11434"),
-        "Whisper" => ("/home/dylan/src/whisper.cpp/build/bin/whisper-server",
-            vec!["-m", "/home/dylan/src/whisper.cpp/models/ggml-small.en.bin",
-                 "--host", "127.0.0.1", "--port", "8178", "-t", "8", "--no-gpu",
+        "Ollama" => ("ollama".to_string(), vec!["serve".to_string()], "http://127.0.0.1:11434"),
+        "Whisper" => (whisper_bin.to_string_lossy().to_string(),
+            vec!["-m".to_string(), whisper_model.to_string_lossy().to_string(),
+                 "--host".to_string(), "127.0.0.1".to_string(), "--port".to_string(), "8178".to_string(), "-t".to_string(), "8".to_string(), "--no-gpu".to_string(),
                  // Server-side VAD: split audio at silence so each request
                  // returns whole sentences instead of fixed time chunks.
-                 "--vad",
-                 "-vm", "/home/dylan/src/whisper.cpp/models/ggml-silero-v6.2.0.bin",
-                 "-vspd", "250", "-vsd", "500", "-vmsd", "8"],
+                 "--vad".to_string(),
+                 "-vm".to_string(), whisper_vad_model.to_string_lossy().to_string(),
+                 "-vspd".to_string(), "250".to_string(), "-vsd".to_string(), "500".to_string(), "-vmsd".to_string(), "8".to_string()],
             "http://127.0.0.1:8178"),
         _ => return Err(format!("Unknown server: {name}")),
     };
@@ -856,16 +938,16 @@ pub async fn start_server(state: tauri::State<'_, ServerState>, name: String) ->
     let mut command = Command::new(cmd);
     command.args(&args);
     if name == "Basalt" {
-        command.current_dir("/home/dylan/basalt");
+        command.current_dir(basalt_dir());
     }
     // Strip the dev-build LD_LIBRARY_PATH pollution so spawned servers
     // don't waste time resolving symbols against Rust build artifacts.
     command.env_remove("LD_LIBRARY_PATH");
     command.env_remove("CARGO_MANIFEST_PATH");
     // Pipe output to a log file so startup progress is visible for debugging.
-    let log_path = format!("/tmp/proverb-{name}-server.log");
+    let log_path = std::env::temp_dir().join(format!("proverb-{name}-server.log")).to_string_lossy().to_string();
     let log_file = std::fs::File::create(&log_path)
-        .unwrap_or_else(|_| std::fs::File::create("/tmp/proverb-server.log").unwrap());
+        .unwrap_or_else(|_| std::fs::File::create(std::env::temp_dir().join("proverb-server.log")).unwrap());
     let log_copy = log_file.try_clone().ok();
     let child = command
         .stdout(Stdio::from(log_file))
@@ -946,9 +1028,12 @@ pub async fn list_custom_server_models(url: String, api_key: Option<String>, ser
         .map_err(|e| e.to_string())?;
     let api_key = match api_key {
         Some(k) => Some(k),
+        None if server_id.as_deref() == Some(STT_KEY_ID) => load_stt_endpoint()
+            .filter(|cfg| stt_base_url(&cfg.url).ok() == stt_base_url(&url).ok())
+            .and_then(|cfg| cfg.api_key),
         None => server_id.as_deref().and_then(load_api_key),
     };
-    let base = normalize_custom_base_url(&url);
+    let base = if server_id.as_deref() == Some(STT_KEY_ID) { stt_base_url(&url)? } else { normalize_custom_base_url(&url) };
     let resp = custom_request(&client, &format!("{base}/models"), api_key.as_deref())
         .send()
         .await
@@ -969,6 +1054,15 @@ pub async fn list_custom_server_models(url: String, api_key: Option<String>, ser
     Ok(models)
 }
 
+fn is_local_server_url(url: &str, port: u16) -> bool {
+    reqwest::Url::parse(url).ok().is_some_and(|url| {
+        matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
+            && matches!(url.scheme(), "http" | "https")
+            && url.port_or_known_default() == Some(port)
+            && matches!(url.path(), "" | "/")
+    })
+}
+
 /// Probe a server's model info from Rust (bypasses webview CORS restrictions).
 /// `server_id` optionally names a custom server whose saved API key is used
 /// when no explicit `api_key` is passed.
@@ -987,7 +1081,7 @@ pub async fn probe_server_models(url: String, api_key: Option<String>, server_id
     };
 
     // Whisper: read the model file from the running process cmdline
-    if url.contains("8178") {
+    if server_id.is_none() && is_local_server_url(&url, 8178) {
         let port: u16 = 8178;
         if let Some(pid) = find_pid_by_port(port) {
             if let Ok(cmdline) = std::fs::read_to_string(format!("/proc/{pid}/cmdline")) {
@@ -1004,7 +1098,7 @@ pub async fn probe_server_models(url: String, api_key: Option<String>, server_id
         return Ok(serde_json::json!({ "model": "unknown", "ctx": "" }));
     }
 
-    if url.contains("11434") {
+    if server_id.is_none() && is_local_server_url(&url, 11434) {
         let resp = client.get(format!("{}/api/tags", url)).send().await.map_err(|e| e.to_string())?;
         let data: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
         let models = data["models"].as_array().map(|arr| {
@@ -1037,11 +1131,11 @@ pub async fn probe_server_models(url: String, api_key: Option<String>, server_id
 }
 
 /// Read the tail of a server's log file. Returns the last `lines` lines.
-/// Only meaningful for servers Proverb started (log at /tmp/proverb-{name}-server.log).
+/// Only meaningful for servers Proverb started (log at the system temp dir).
 #[tauri::command]
 pub async fn server_log(name: String, lines: Option<usize>) -> Result<String, String> {
     let lines = lines.unwrap_or(50);
-    let path = format!("/tmp/proverb-{name}-server.log");
+    let path = std::env::temp_dir().join(format!("proverb-{name}-server.log")).to_string_lossy().to_string();
     let content = std::fs::read_to_string(&path)
         .map_err(|e| format!("No log for {name}: {e}"))?;
     let tail: Vec<&str> = content.lines().rev().take(lines).collect();
@@ -1082,7 +1176,7 @@ pub async fn list_server_models(name: String) -> Result<Vec<String>, String> {
     }
     match name.as_str() {
         "Whisper" => {
-            let dir = "/home/dylan/src/whisper.cpp/models";
+            let dir = whisper_models_dir().to_string_lossy().to_string();
             let mut models = vec![];
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.flatten() {
@@ -1101,7 +1195,7 @@ pub async fn list_server_models(name: String) -> Result<Vec<String>, String> {
             Ok(models)
         }
         "Basalt" => {
-            let dir = "/home/dylan/basalt/models";
+            let dir = basalt_dir().join("models").to_string_lossy().to_string();
             let mut models = vec![];
             if let Ok(entries) = std::fs::read_dir(dir) {
                 for entry in entries.flatten() {
@@ -1132,7 +1226,15 @@ pub async fn list_server_models(name: String) -> Result<Vec<String>, String> {
                 }
                 Err(_) => {
                     // Fallback: scan local manifests directory
-                    let base = "/home/dylan/.ollama/models/manifests/registry.ollama.ai/library";
+                    let base = dirs::home_dir()
+                        .unwrap_or_else(|| std::path::PathBuf::from("."))
+                        .join(".ollama")
+                        .join("models")
+                        .join("manifests")
+                        .join("registry.ollama.ai")
+                        .join("library")
+                        .to_string_lossy()
+                        .to_string();
                     let mut models = vec![];
                     if let Ok(libs) = std::fs::read_dir(base) {
                         for lib in libs.flatten() {
@@ -1239,7 +1341,7 @@ pub async fn switch_server_model(
                     if filename.is_empty() || filename.contains('/') || filename.contains("..") {
                         return Err(format!("Invalid config filename: {filename}"));
                     }
-                    let path = format!("{BASALT_DIR}/{filename}");
+                    let path = format!("{}/{}", basalt_dir().to_string_lossy(), filename);
                     if !std::path::Path::new(&path).is_file() {
                         return Err(format!(
                             "Basalt config not found: {path}. Available configs: {:?}",
@@ -1276,22 +1378,24 @@ async fn start_server_with_model(
     model: &str,
 ) -> Result<ServerStatus, String> {
     let url = "http://127.0.0.1:8178";
-    let model_path = format!("/home/dylan/src/whisper.cpp/models/{model}");
+    let model_path = whisper_models_dir().join(model);
+    let whisper_bin = whisper_dir().join("build").join("bin").join("whisper-server");
+    let vad_model = whisper_models_dir().join("ggml-silero-v6.2.0.bin");
 
-    let mut command = Command::new("/home/dylan/src/whisper.cpp/build/bin/whisper-server");
+    let mut command = Command::new(whisper_bin);
     command.args([
-        "-m", &model_path,
+        "-m", model_path.to_string_lossy().as_ref(),
         "--host", "127.0.0.1", "--port", "8178", "-t", "8", "--no-gpu",
         "--vad",
-        "-vm", "/home/dylan/src/whisper.cpp/models/ggml-silero-v6.2.0.bin",
+        "-vm", vad_model.to_string_lossy().as_ref(),
         "-vspd", "250", "-vsd", "500", "-vmsd", "8",
     ]);
     command.env_remove("LD_LIBRARY_PATH");
     command.env_remove("CARGO_MANIFEST_PATH");
 
-    let log_path = format!("/tmp/proverb-{name}-server.log");
+    let log_path = std::env::temp_dir().join(format!("proverb-{name}-server.log")).to_string_lossy().to_string();
     let log_file = std::fs::File::create(&log_path)
-        .unwrap_or_else(|_| std::fs::File::create("/tmp/proverb-server.log").unwrap());
+        .unwrap_or_else(|_| std::fs::File::create(std::env::temp_dir().join("proverb-server.log")).unwrap());
     let log_copy = log_file.try_clone().ok();
     let child = command
         .stdout(Stdio::from(log_file))
@@ -1382,54 +1486,21 @@ pub async fn download_server_model(app: tauri::AppHandle, name: String, model: S
             }
         }
         "Whisper" => {
+            let _operation = server_operation("Whisper")?;
+            let result = download_whisper_model(&app, &model, "download-progress").await;
             use tauri::Emitter;
-            let url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{model}");
-            let dest = format!("/home/dylan/src/whisper.cpp/models/{model}");
-            if std::path::Path::new(&dest).exists() {
-                return Ok(format!("{model} already exists"));
-            }
+            let (phase, message) = match &result { Ok(s) => ("done", s), Err(s) => ("error", s) };
             let _ = app.emit("download-progress", serde_json::json!({
-                "server": name, "model": model, "phase": "connecting", "message": "Connecting to HuggingFace..."
+                "server": name, "model": model, "phase": phase, "message": message
             }));
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(600))
-                .build()
-                .map_err(|e| e.to_string())?;
-            let resp = client.get(&url).send().await
-                .map_err(|e| format!("Download failed: {e}"))?;
-            if !resp.status().is_success() {
-                return Err(format!("HTTP {}: {url}", resp.status()));
-            }
-            let total = resp.content_length().unwrap_or(0);
-            let _ = app.emit("download-progress", serde_json::json!({
-                "server": name, "model": model, "phase": "downloading", "message": format!("Downloading {} ({} MB)...", model, total / 1_000_000),
-                "total": total, "downloaded": 0
-            }));
-            let mut downloaded: u64 = 0;
-            let mut file = std::fs::File::create(&dest).map_err(|e| format!("Create file failed: {e}"))?;
-            let mut stream = resp.bytes_stream();
-            use futures::StreamExt;
-            while let Some(chunk) = stream.next().await {
-                let chunk = chunk.map_err(|e| format!("Stream error: {e}"))?;
-                std::io::Write::write_all(&mut file, &chunk).map_err(|e| format!("Write failed: {e}"))?;
-                downloaded += chunk.len() as u64;
-                let pct = if total > 0 { downloaded * 100 / total } else { 0 };
-                let _ = app.emit("download-progress", serde_json::json!({
-                    "server": name, "model": model, "phase": "downloading",
-                    "message": format!("{} / {} MB ({}%)", downloaded / 1_000_000, total / 1_000_000, pct),
-                    "total": total, "downloaded": downloaded
-                }));
-            }
-            let _ = app.emit("download-progress", serde_json::json!({
-                "server": name, "model": model, "phase": "done", "message": format!("Downloaded {model} ({} MB)", downloaded / 1_000_000)
-            }));
-            Ok(format!("Downloaded {model} ({} MB)", downloaded / 1_000_000))
+            result
         }
         "Basalt" => {
             use tauri::Emitter;
             // model format is "owner/filename.basalt" — save just the filename
             let filename = model.split('/').last().unwrap_or(&model);
-            let dest = format!("/home/dylan/basalt/models/{filename}");
+            let dest = basalt_dir().join("models").join(filename);
+            let dest = dest.to_string_lossy().to_string();
             if std::path::Path::new(&dest).exists() {
                 return Ok(format!("{filename} already exists"));
             }
@@ -1897,7 +1968,7 @@ pub async fn save_server_config_as_new(name: String, config: serde_json::Value, 
             if new_filename.contains('/') || new_filename.contains("..") {
                 return Err("Invalid config filename — no path separators allowed".to_string());
             }
-            let new_path = format!("{BASALT_DIR}/{new_filename}");
+            let new_path = format!("{}/{}", basalt_dir().to_string_lossy(), new_filename);
             if std::path::Path::new(&new_path).exists() {
                 return Err(format!("Config file \"{new_filename}\" already exists — choose a different name"));
             }
@@ -2011,14 +2082,14 @@ pub async fn get_active_basalt_config_name() -> Result<Option<String>, String> {
     }))
 }
 
-/// Set the active Basalt config to the given filename in /home/dylan/basalt/.
+/// Set the active Basalt config to the given filename in the Basalt directory.
 #[tauri::command]
 pub async fn set_basalt_config(filename: String) -> Result<String, String> {
     // Reject path traversal — only plain filenames are allowed.
     if filename.is_empty() || filename.contains('/') || filename.contains("..") {
         return Err(format!("Invalid config filename: {filename}"));
     }
-    let path = format!("{BASALT_DIR}/{filename}");
+    let path = format!("{}/{}", basalt_dir().to_string_lossy(), filename);
     if !std::path::Path::new(&path).is_file() {
         return Err(format!(
             "Basalt config not found: {path}. Available configs: {:?}",
@@ -2235,6 +2306,10 @@ pub struct AppSettings {
     /// size the user last resized it to.
     #[serde(default)]
     pub window_size: Option<[f64; 2]>,
+    /// Legacy saved position, retained for settings compatibility. Native
+    /// Wayland placement is controlled by the compositor.
+    #[serde(default)]
+    pub window_position: Option<[f64; 2]>,
     /// Globally disabled tool names (empty = every tool allowed).
     #[serde(default)]
     pub disabled_tools: Vec<String>,
@@ -2271,7 +2346,7 @@ pub struct SttEndpointConfig {
     /// Base URL of the OpenAI-compatible endpoint.
     pub url: String,
     /// API key (stored in keyring if available).
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     /// Model name to use for transcription.
     pub model: String,
@@ -2298,6 +2373,15 @@ pub fn load_settings() -> AppSettings {
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|c| serde_json::from_str(&c).ok())
         .unwrap_or_default()
+}
+
+pub(crate) fn save_window_size(size: [f64; 2]) -> Result<(), String> {
+    let mut settings = load_settings();
+    if settings.window_size == Some(size) {
+        return Ok(());
+    }
+    settings.window_size = Some(size);
+    save_settings(&settings)
 }
 
 fn save_settings(settings: &AppSettings) -> Result<(), String> {
@@ -2336,21 +2420,70 @@ pub fn load_default_server_name() -> Option<String> {
 /// Get the custom speech-to-text endpoint configuration (null = use local Whisper).
 #[tauri::command]
 pub async fn get_stt_endpoint() -> Result<Option<SttEndpointConfig>, String> {
-    Ok(load_settings().stt_endpoint)
+    Ok(load_settings().stt_endpoint.map(|mut config| { config.api_key = None; config }))
 }
 
 /// Save the custom speech-to-text endpoint configuration.
 /// Pass null to clear and revert to local Whisper.
 #[tauri::command]
 pub async fn save_stt_endpoint(config: Option<SttEndpointConfig>) -> Result<(), String> {
+    let _operation = server_operation("STT configuration")?;
     let mut settings = load_settings();
+    let previous = settings.stt_endpoint.as_ref();
+    let mut config = config;
+    if let Some(cfg) = config.as_mut() {
+        cfg.url = stt_base_url(&cfg.url)?;
+        cfg.model = cfg.model.trim().to_string();
+        if cfg.model.is_empty() { return Err("STT model is required".into()); }
+        let same_endpoint = previous.map(|old| stt_base_url(&old.url).ok().as_deref() == Some(cfg.url.as_str())).unwrap_or(false);
+        let key = cfg.api_key.take().filter(|k| !k.trim().is_empty())
+            .or_else(|| if same_endpoint { load_stt_endpoint().and_then(|c| c.api_key) } else { None });
+        if let Some(key) = key {
+            let stored = keyring::Entry::new(KEYRING_SERVICE, STT_KEY_ID)
+                .and_then(|entry| entry.set_password(key.trim())).is_ok();
+            if !stored {
+                if !settings.allow_plaintext_keys {
+                    return Err("Cannot store STT API key in the OS keyring. Enable plain-text key storage in Settings to opt in to a fallback.".into());
+                }
+                cfg.api_key = Some(key.trim().to_string());
+            }
+        } else if !same_endpoint {
+            if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, STT_KEY_ID) { let _ = entry.delete_credential(); }
+        }
+    } else if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, STT_KEY_ID) {
+        let _ = entry.delete_credential();
+    }
     settings.stt_endpoint = config;
     save_settings(&settings)
 }
 
-/// Load the STT endpoint config for internal use (e.g. by the speech module).
+pub const STT_KEY_ID: &str = "__proverb_stt__";
+
+/// Accept a bare host, an API base or the complete transcription URL.
+pub(crate) fn stt_base_url(url: &str) -> Result<String, String> {
+    let url = url.trim().trim_end_matches('/');
+    let url = url.strip_suffix("/audio/transcriptions").unwrap_or(url);
+    let parsed = reqwest::Url::parse(url).map_err(|_| "Invalid STT URL".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none()
+        || !parsed.username().is_empty() || parsed.password().is_some()
+        || parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err("STT URL must be an HTTP(S) API base without credentials, query or fragment".into());
+    }
+    if parsed.path().trim_matches('/').is_empty() { Ok(format!("{url}/v1")) } else { Ok(url.to_string()) }
+}
+
+/// Load one coherent route snapshot. Errors from a custom route never fall
+/// back to another service: audio must only go to the selected provider.
 pub fn load_stt_endpoint() -> Option<SttEndpointConfig> {
-    load_settings().stt_endpoint
+    let mut cfg = load_settings().stt_endpoint?;
+    if cfg.api_key.is_none() {
+        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, STT_KEY_ID) {
+            if let Ok(key) = entry.get_password() {
+                if !key.trim().is_empty() { cfg.api_key = Some(key); }
+            }
+        }
+    }
+    Some(cfg)
 }
 
 /// Agent Canvas settings (read by the flow runner, edited in the Settings modal).
@@ -2437,3 +2570,134 @@ pub async fn save_agent_canvas_settings(settings: AgentCanvasSettings) -> Result
     save_settings(&current)
 }
 
+
+#[cfg(test)]
+mod installation_route_tests {
+    use super::*;
+
+    struct Fixture(std::path::PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            let path = std::env::current_dir().unwrap().join("target")
+                .join(format!("server-route-test-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    #[tokio::test]
+    async fn command_drains_stderr_and_reports_failure_and_progress() {
+        let mut command = tokio::process::Command::new("sh");
+        command.args(["-c", "i=0; while [ $i -lt 10000 ]; do echo build-progress >&2; i=$((i+1)); done; echo final-error >&2; exit 23"]);
+        let mut progress = 0;
+        let result = tokio::time::timeout(Duration::from_secs(10), execute_step(command, |_| progress += 1))
+            .await.expect("both pipes must drain without deadlocking");
+        let error = result.unwrap_err();
+        assert!(error.contains("23") && error.contains("final-error"), "{error}");
+        assert_eq!(progress, 10001);
+    }
+
+    #[tokio::test]
+    async fn command_uses_checkout_not_app_cwd_and_passes_workflow_arguments() {
+        let fixture = Fixture::new();
+        let command = step_command("sh", &["-c", "test -f checkout-marker && test \"$1\" = --workflow && test \"$2\" = --preset && test \"$3\" = release", "test", "--workflow", "--preset", "release"], "Basalt", &fixture.0);
+        std::fs::write(fixture.0.join("checkout-marker"), "test").unwrap();
+        execute_step(command, |_| {}).await.unwrap();
+        let clone = step_command("git", &["clone", "local-source", "local-destination"], "Basalt", &fixture.0);
+        assert!(clone.as_std().get_current_dir().is_none());
+    }
+
+    #[tokio::test]
+    async fn actual_cmake_workflow_configures_and_builds_local_fixture() {
+        let fixture = Fixture::new();
+        std::fs::write(fixture.0.join("CMakeLists.txt"), "cmake_minimum_required(VERSION 3.25)\nproject(route_test NONE)\nadd_custom_target(route ALL COMMAND ${CMAKE_COMMAND} -E echo route-built)\n").unwrap();
+        std::fs::write(fixture.0.join("CMakePresets.json"), r#"{
+            "version":6,
+            "configurePresets":[{"name":"release","generator":"Unix Makefiles","binaryDir":"${sourceDir}/build"}],
+            "buildPresets":[{"name":"release","configurePreset":"release"}],
+            "workflowPresets":[{"name":"release","steps":[{"type":"configure","name":"release"},{"type":"build","name":"release"}]}]
+        }"#).unwrap();
+        let mut built = false;
+        execute_step(step_command("cmake", &["--workflow", "--preset", "release"], "Basalt", &fixture.0), |line| built |= line.contains("route-built")).await.unwrap();
+        assert!(built);
+    }
+
+    async fn commit(dir: &std::path::Path, message: &str) {
+        git_output(dir, &["-c", "user.name=Route Test", "-c", "user.email=route@example.invalid", "commit", "--allow-empty", "-m", message]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_fetch_cache_and_ahead_checkout_do_not_advertise_false_updates() {
+        let fixture = Fixture::new();
+        let upstream = fixture.0.join("upstream");
+        let checkout = fixture.0.join("checkout");
+        std::fs::create_dir_all(&upstream).unwrap();
+        git_output(&upstream, &["init", "-b", "main"]).await.unwrap();
+        commit(&upstream, "first").await;
+        git_output(&fixture.0, &["clone", upstream.to_str().unwrap(), checkout.to_str().unwrap()]).await.unwrap();
+        commit(&upstream, "second").await;
+        let info = check_basalt_update_at(&checkout).await.unwrap();
+        assert_eq!(info.commits_behind, Some(1));
+        assert!(checkout.join(".git/PROVERB_LAST_FETCH").is_file());
+        git_output(&checkout, &["merge", "--ff-only", "origin/main"]).await.unwrap();
+        commit(&checkout, "local ahead").await;
+        assert_eq!(check_basalt_update_at(&checkout).await.unwrap_err(), "Already up to date");
+        std::fs::remove_file(checkout.join(".git/PROVERB_LAST_FETCH")).unwrap();
+        git_output(&checkout, &["remote", "set-url", "origin", fixture.0.join("missing-local-remote").to_str().unwrap()]).await.unwrap();
+        assert!(check_basalt_update_at(&checkout).await.unwrap_err().contains("fetch"));
+        assert!(!checkout.join(".git/PROVERB_LAST_FETCH").exists());
+    }
+
+    #[test]
+    fn cache_clock_and_operation_exclusion() {
+        assert!(!fetch_due(100, Some(99)));
+        assert!(fetch_due(100, Some(101)));
+        assert!(fetch_due(100, Some(40)));
+        let guard = server_operation("test-operation").unwrap();
+        assert!(server_operation("test-operation").is_err());
+        assert!(server_operation("other-test-operation").is_ok());
+        drop(guard);
+        assert!(server_operation("test-operation").is_ok());
+    }
+
+    #[tokio::test]
+    async fn custom_model_probe_does_not_route_by_port_substrings() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for path in ["/tenant8178/v1", "/tenant11434/v1"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}{path}", listener.local_addr().unwrap());
+            let expected = format!("GET {path}/models HTTP/1.1");
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; 4096];
+                let n = socket.read(&mut request).await.unwrap();
+                let body = r#"{"data":[{"id":"fixture-model"}]}"#;
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+                assert!(String::from_utf8_lossy(&request[..n]).starts_with(&expected));
+            });
+            let result = probe_server_models(url, None, None).await;
+            if result.is_err() { server.abort(); }
+            assert_eq!(result.unwrap()["model"], "fixture-model");
+            tokio::time::timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
+        }
+        assert!(is_local_server_url("http://127.0.0.1:8178/", 8178));
+        assert!(is_local_server_url("http://localhost:11434", 11434));
+        assert!(!is_local_server_url("https://example.invalid:8178", 8178));
+    }
+
+    #[test]
+    fn whisper_sources_and_stt_routes_validate_user_input() {
+        assert!(whisper_download_url("ggml-silero-v6.2.0.bin").unwrap().contains("ggml-org/whisper-vad/"));
+        assert!(whisper_download_url("ggml-small.en.bin").unwrap().contains("ggerganov/whisper.cpp/"));
+        for invalid in ["../ggml-model.bin", "ggml-../../model.bin", "ggml-x\\x.bin"] {
+            assert!(whisper_download_url(invalid).is_err());
+        }
+        assert_eq!(stt_base_url(" http://localhost:8080/ ").unwrap(), "http://localhost:8080/v1");
+        assert_eq!(stt_base_url("https://example.invalid/openai/v1/audio/transcriptions/").unwrap(), "https://example.invalid/openai/v1");
+        assert!(stt_base_url("file:///audio").is_err());
+        assert!(stt_base_url("https://example.invalid/v1?key=not-a-key").is_err());
+    }
+}

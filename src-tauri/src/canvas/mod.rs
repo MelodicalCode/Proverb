@@ -22,9 +22,8 @@ pub struct CanvasNode {
     /// (true, the default) or continue to the next node (false).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub loop_on_fail: Option<bool>,
-    /// Review and step nodes: when true, the node gets the screenshot tool
-    /// so it can visually verify the work product — a review before issuing
-    /// its verdict, a step as self-verification before reporting done.
+    /// Review, step, and diagnose nodes: when true, the node gets screenshot
+    /// tools for visual verification; Diagnose checks the reported problem.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub screenshot: Option<bool>,
     /// Test nodes only: delta-coverage threshold (percent) the node tops the
@@ -208,10 +207,7 @@ pub(crate) fn with_store<T>(f: impl FnOnce() -> Result<T, String>) -> Result<T, 
 /// Callers that mutate and save must hold the STORE_LOCK (see with_store).
 pub(crate) fn load_store() -> Result<FlowsStore, String> {
     let path = flows_path().ok_or("No data dir")?;
-    let mut store = match std::fs::read_to_string(&path) {
-        Ok(content) => serde_json::from_str::<FlowsStore>(&content).unwrap_or_default(),
-        Err(_) => FlowsStore::default(),
-    };
+    let mut store = read_store(&path)?;
     if store.flows.is_empty() {
         // Migration: import the legacy agent_canvas.json as "Default Flow".
         if let Some(legacy) = legacy_canvas_path() {
@@ -242,13 +238,36 @@ pub(crate) fn load_store() -> Result<FlowsStore, String> {
     Ok(store)
 }
 
+fn read_store(path: &std::path::Path) -> Result<FlowsStore, String> {
+    match std::fs::read_to_string(path) {
+        Ok(content) => serde_json::from_str(&content)
+            .map_err(|e| format!("Cannot parse agent flows at {}: {e}. The original file has not been changed.", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(FlowsStore::default()),
+        Err(error) => Err(format!("Cannot read agent flows at {}: {error}", path.display())),
+    }
+}
+
+fn write_store(path: &std::path::Path, store: &FlowsStore) -> Result<(), String> {
+    use std::io::Write;
+    let parent = path.parent().ok_or("Flow store has no parent directory")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let content = serde_json::to_vec_pretty(store).map_err(|e| e.to_string())?;
+    let temporary = parent.join(format!(".flows-{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&temporary)?;
+        file.write_all(&content)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, path)?;
+        Ok(())
+    })();
+    if result.is_err() { let _ = std::fs::remove_file(&temporary); }
+    result.map_err(|e| format!("Cannot write agent flows: {e}"))
+}
+
 pub(crate) fn save_store(store: &FlowsStore) -> Result<(), String> {
     let path = flows_path().ok_or("No data dir")?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    std::fs::write(&path, serde_json::to_string_pretty(store).unwrap())
-        .map_err(|e| format!("Cannot write agent flows: {e}"))
+    write_store(&path, store)
 }
 
 #[tauri::command]
@@ -392,6 +411,14 @@ pub async fn export_flow(id: String, path: String) -> Result<(), String> {
         .map_err(|e| format!("Cannot write export file: {e}"))
 }
 
+fn parse_import_graph(value: &serde_json::Value) -> Result<(Vec<CanvasNode>, Vec<CanvasEdge>), String> {
+    let nodes = serde_json::from_value(value.get("nodes").cloned().ok_or("Import file is missing nodes")?)
+        .map_err(|e| format!("Invalid imported nodes: {e}"))?;
+    let edges = serde_json::from_value(value.get("edges").cloned().ok_or("Import file is missing edges")?)
+        .map_err(|e| format!("Invalid imported edges: {e}"))?;
+    Ok((nodes, edges))
+}
+
 /// Import a flow from a standalone JSON file. Accepts either the export
 /// envelope `{app, version, flow: {name, nodes, edges}}` or a bare
 /// `{name, nodes, edges}`. Creates a new flow (suffixed " (imported)" on a
@@ -412,14 +439,7 @@ pub async fn import_flow(path: String) -> Result<Flow, String> {
         .filter(|s| !s.trim().is_empty())
         .ok_or("Import file is missing a flow name")?
         .to_string();
-    let nodes: Vec<CanvasNode> = flow_value
-        .get("nodes")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
-    let edges: Vec<CanvasEdge> = flow_value
-        .get("edges")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
+    let (nodes, edges) = parse_import_graph(&flow_value)?;
     if nodes.is_empty() && edges.is_empty() {
         return Err("Import file has no nodes or edges".to_string());
     }
@@ -495,5 +515,53 @@ mod review_screenshot_migration_tests {
             assert!(migrate_screenshots(&mut flow).unwrap_err().contains("Original data is unchanged"));
             assert_eq!(serde_json::to_value(&flow).unwrap(), original);
         }
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    #[test]
+    fn import_rejects_bad_graph_fields_instead_of_silently_dropping_them() {
+        let valid = serde_json::json!({"nodes": [{"id": "start", "type": "input", "label": "Start", "x": 0, "y": 0}], "edges": []});
+        assert_eq!(parse_import_graph(&valid).unwrap().0.len(), 1);
+        for field in ["nodes", "edges"] {
+            let mut broken = valid.clone();
+            broken[field] = serde_json::json!([{"invalid": true}]);
+            assert!(parse_import_graph(&broken).is_err());
+            broken.as_object_mut().unwrap().remove(field);
+            assert!(parse_import_graph(&broken).is_err());
+        }
+    }
+
+    #[test]
+    fn unreadable_or_malformed_store_never_becomes_an_empty_flow_list() {
+        let root = std::env::temp_dir().join(format!("proverb-store-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("flows.json");
+        assert!(read_store(&path).unwrap().flows.is_empty());
+        std::fs::write(&path, b"{broken").unwrap();
+        assert!(read_store(&path).unwrap_err().contains("Cannot parse"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"{broken");
+        assert!(read_store(&root).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn complete_store_replacement_preserves_previous_file_on_failure() {
+        let root = std::env::temp_dir().join(format!("proverb-store-{}", uuid::Uuid::new_v4()));
+        let path = root.join("flows.json");
+        let store = FlowsStore { flows: vec![Flow { id: "one".into(), name: "One".into(), nodes: vec![], edges: vec![] }], active_flow_id: Some("one".into()) };
+        write_store(&path, &store).unwrap();
+        assert_eq!(read_store(&path).unwrap().flows[0].id, "one");
+        write_store(&path, &FlowsStore::default()).unwrap();
+        assert!(read_store(&path).unwrap().flows.is_empty());
+        let blocked = root.join("blocked");
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(write_store(&blocked, &store).is_err());
+        assert!(blocked.is_dir());
+        assert!(!std::fs::read_dir(&root).unwrap().any(|entry| entry.unwrap().file_name().to_string_lossy().ends_with(".tmp")));
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

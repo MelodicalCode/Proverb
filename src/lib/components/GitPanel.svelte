@@ -4,7 +4,13 @@
     import { onMount, onDestroy } from 'svelte';
     import { on } from 'svelte/events';
 
-    onMount(loadLocalRepoNames);
+    // Local repos live under ~/Repos; resolved at runtime from the home dir.
+    let reposDir = $state('');
+
+    onMount(async () => {
+        try { reposDir = (await api.getHomeDir()) + '/Repos'; } catch { reposDir = ''; }
+        await loadLocalRepoNames();
+    });
 
     /** @param {HTMLElement} node */
     function stopClickPropagation(node) {
@@ -502,7 +508,7 @@
     });
 
     async function cloneRepo(repo) {
-        const dest = '/home/dylan/Repos/' + repo.name;
+        const dest = reposDir + '/' + repo.name;
         cloningRepo = repo.name;
         try {
             await api.gitCloneRepo(repo.ssh_url, dest);
@@ -516,7 +522,7 @@
 
     async function loadLocalRepoNames() {
         try {
-            const dirs = await api.listSubdirectories('/home/dylan/Repos');
+            const dirs = await api.listSubdirectories(reposDir);
             localRepoNames = dirs.map(d => d.split('/').pop());
         } catch { localRepoNames = []; }
     }
@@ -566,7 +572,7 @@
                 <div class="gh-list">
                     {#each filteredRepos as repo}
                         {const localDir = $derived(findLocalDir(repo.name))}
-                        {const localPath = $derived('/home/dylan/Repos/' + (localDir || repo.name))}
+                        {const localPath = $derived(reposDir + '/' + (localDir || repo.name))}
                         <button type="button" class={['gh-repo selectable', { active: app.selectedRepo?.path === localPath }]}
                             onclick={() => {
                                 if (localDir) {

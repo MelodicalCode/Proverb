@@ -4,7 +4,7 @@ export function updatePendingPrompts(prompts, payload) {
     if (!key) return prompts;
     if (payload.resolved) return prompts.filter(prompt => (prompt.id || prompt.node_id) !== key);
     const index = prompts.findIndex(prompt => (prompt.id || prompt.node_id) === key);
-    return index < 0 ? [...prompts, payload] : prompts.map((prompt, i) => i === index ? payload : prompt);
+    return index < 0 ? [...prompts, payload] : prompts.map((prompt, i) => i === index ? { ...prompt, ...payload } : prompt);
 }
 
 export function removePendingPrompt(prompts, request) {

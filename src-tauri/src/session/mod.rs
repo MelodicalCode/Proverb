@@ -445,20 +445,34 @@ pub async fn forward_message(
     source_message_id: Option<i64>,
     target_title: String,
 ) -> Result<(), String> {
+    let db = state.db.lock().unwrap();
+    forward_message_in_db(&db, &session_id, &role, &content, &forwarded_from, source_message_id, &target_title)
+}
+
+fn forward_message_in_db(
+    db: &Connection, session_id: &str, role: &str, content: &str,
+    forwarded_from: &str, source_message_id: Option<i64>, target_title: &str,
+) -> Result<(), String> {
     if role != "user" && role != "assistant" {
         return Err(format!("Cannot forward a message with role \"{role}\""));
     }
-    let db = state.db.lock().unwrap();
+    let transaction = db.unchecked_transaction().map_err(|e| e.to_string())?;
+    let exists: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)", [session_id], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    if !exists {
+        return Err("The destination chat no longer exists".into());
+    }
     // Insert directly (not via store_message) so the new row's id is known
     // and provenance can be stamped on exactly this message.
-    db.execute(
+    transaction.execute(
         "INSERT INTO messages (session_id, role, content, timestamp) VALUES (?1, ?2, ?3, ?4)",
         rusqlite::params![session_id, role, content, now()],
     )
     .map_err(|e| e.to_string())?;
-    db.execute(
+    transaction.execute(
         "UPDATE messages SET forwarded_from = ?2 WHERE id = ?1",
-        rusqlite::params![db.last_insert_rowid(), forwarded_from],
+        rusqlite::params![transaction.last_insert_rowid(), forwarded_from],
     )
     .map_err(|e| e.to_string())?;
     // Flag the source message so the originating chat can show a
@@ -476,20 +490,20 @@ pub async fn forward_message(
             .as_deref()
             .and_then(|j| serde_json::from_str(j).ok())
             .unwrap_or_default();
-        targets.push(target_title);
+        targets.push(target_title.to_string());
         let json = serde_json::to_string(&targets).unwrap_or_else(|_| "[]".into());
-        db.execute(
+        transaction.execute(
             "UPDATE messages SET forwarded = 1, forwarded_count = forwarded_count + 1, forwarded_to = ?2 WHERE id = ?1",
             rusqlite::params![source_id, json],
         )
         .map_err(|e| e.to_string())?;
     }
-    db.execute(
+    transaction.execute(
         "UPDATE sessions SET updated_at = ?2 WHERE id = ?1",
         rusqlite::params![session_id, now()],
     )
     .map_err(|e| e.to_string())?;
-    Ok(())
+    transaction.commit().map_err(|e| e.to_string())
 }
 
 pub(crate) fn store_message(db: &Connection, session_id: &str, role: &str, content: &str) -> Result<(), String> {
@@ -1105,6 +1119,25 @@ mod tests {
         db.prepare("SELECT id, role, content, timestamp FROM messages ORDER BY id").unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap()
             .collect::<Result<Vec<_>, _>>().unwrap()
+    }
+
+    #[test]
+    fn forwarding_is_atomic_when_source_or_destination_disappears() {
+        let (state, _) = fixture();
+        let db = state.db.lock().unwrap();
+        db.execute_batch("ALTER TABLE messages ADD COLUMN forwarded_from TEXT;
+            ALTER TABLE messages ADD COLUMN forwarded INTEGER DEFAULT 0;
+            ALTER TABLE messages ADD COLUMN forwarded_count INTEGER DEFAULT 0;
+            ALTER TABLE messages ADD COLUMN forwarded_to TEXT;").unwrap();
+        let before = all_rows(&db);
+        assert!(forward_message_in_db(&db, "chat", "user", "forwarded", "source", Some(999), "Chat").is_err());
+        assert_eq!(all_rows(&db), before, "Missing source must roll back the inserted target message");
+        assert!(forward_message_in_db(&db, "deleted", "user", "forwarded", "source", Some(10), "Deleted").is_err());
+        assert_eq!(all_rows(&db), before);
+        forward_message_in_db(&db, "chat", "user", "forwarded", "source", Some(10), "Chat").unwrap();
+        assert_eq!(all_rows(&db).len(), before.len() + 1);
+        let count: i64 = db.query_row("SELECT forwarded_count FROM messages WHERE id = 10", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 1);
     }
 
     #[test]

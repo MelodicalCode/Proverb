@@ -22,7 +22,8 @@ async function canvasHarness() {
         getCustomServerConfig: async () => [],
         listToolDefinitions: async () => [],
         setActiveFlow: async () => {},
-        saveFlow: async () => {},
+        stopFlow: async () => {},
+        saveFlow: async (/** @type {string} */ _id, /** @type {string} */ _name, /** @type {any} */ _data) => {},
         createFlow: async () => ({ id: 'copy', name: 'Copy' }),
         loadFlow: async (/** @type {string} */ id) => ({ nodes: [{ id, type: 'input' }], edges: [] }),
     };
@@ -43,7 +44,12 @@ async function canvasHarness() {
     });
     const canvas = vm.runInContext(`${script}\n({
         loadFlowIntoCanvas, selectFlow, requestClose, confirmSaveBubble, saveAsAndClose, startSimulation,
-        state: () => ({ owner: loadedFlowId, active: activeFlowId, nodes, unsavedPromptOpen, simulating, flowMessage }),
+        stopRun, startFixtureRun: () => { running = true; }, isRunning: () => running,
+        alignNodes, refocusView, updateBounds, flushSave, setNodeCoverage, setNodePlaywright,
+        placeNode, openInstructionEditor, commitInstruction, setNodeAgent, setNodeServer,
+        state: () => ({ owner: loadedFlowId, active: activeFlowId, nodes, edges, bounds, panX, panY, zoom, instructionDraft, unsavedPromptOpen, simulating, flowMessage }),
+        graph: (nextNodes, nextEdges = []) => { nodes = nextNodes; edges = withParallel(nextEdges); },
+        view: (width, height, x = 0, y = 0) => { surfaceEl = { clientWidth: width, clientHeight: height }; panX = x; panY = y; bounds = { x: 0, y: 0, w: DEFAULT_W, h: DEFAULT_H }; },
         seed: (id) => { activeFlowId = loadedFlowId = id; nodes = [{ id: 'start', type: 'input' }]; edges = []; }
     })`, context);
     // Finish the mount's initial load before seeding the test graph.
@@ -228,5 +234,148 @@ test('component close waits for the final flush before dismissing', async () => 
     gate.resolve();
     await closing;
     assert.equal(h.closed(), true);
+    h.destroy();
+});
+
+test('Align uses original centers through a partial mixed-size column and persists only positions', async () => {
+    const h = await canvasHarness();
+    h.canvas.seed('A');
+    const original = [
+        { id: 'a', type: 'step', x: 0, y: 0 },
+        { id: 'b', type: 'diagnose', x: 80, y: 300, instruction: 'Keep evidence' },
+        { id: 'c', type: 'test', x: 80, y: 600, coverage_threshold: 92, playwright: true },
+        { id: 'loose', type: 'step', x: 5, y: 40 },
+    ];
+    h.canvas.graph(original, [{ from: 'a', to: 'b' }, { from: 'b', to: 'c' }]);
+    /** @type {{ nodes: Array<Record<string, any>> } | undefined} */
+    let saved;
+    h.api.saveFlow = async (/** @type {string} */ _id, /** @type {string} */ _name, /** @type {{ nodes: Array<Record<string, any>> }} */ data) => { saved = data; };
+    h.canvas.alignNodes();
+    const aligned = h.canvas.state().nodes;
+    assert.equal(aligned[1].x, 20);
+    assert.equal(aligned[1].y, 108);
+    assert.equal(aligned[2].x, -40);
+    assert.equal(aligned[2].y, 232);
+    assert.equal(aligned[1].instruction, 'Keep evidence');
+    assert.equal(aligned[3], original[3]);
+    await h.canvas.flushSave();
+    assert.ok(saved);
+    assert.equal(saved.nodes[2].coverage_threshold, 92);
+    assert.equal(saved.nodes[2].playwright, true);
+    assert.equal(saved.nodes[2].y, 232);
+    h.canvas.alignNodes();
+    assert.equal(h.canvas.state().flowMessage, 'Nothing to align');
+    h.destroy();
+});
+
+test('Align excludes fallback and parallel links, tolerates cycles and dangling links', async () => {
+    const h = await canvasHarness();
+    h.canvas.seed('A');
+    const graph = [
+        { id: 'a', type: 'test', x: 0, y: 0 },
+        { id: 'b', type: 'step', x: 40, y: 700 },
+        { id: 'c', type: 'diagnose', x: 60, y: 900 },
+    ];
+    for (const edges of [
+        [{ from: 'a', to: 'b', fallback: true }],
+        [{ from: 'a', to: 'b' }, { from: 'a', to: 'c' }],
+        [{ from: 'a', to: 'b' }, { from: 'b', to: 'a' }],
+        [{ from: 'a', to: 'missing' }],
+    ]) {
+        h.canvas.graph(graph, edges);
+        h.canvas.alignNodes();
+        assert.equal(h.canvas.state().nodes[1], graph[1]);
+        assert.equal(h.canvas.state().nodes[2], graph[2]);
+    }
+    h.destroy();
+});
+
+test('Refocus centers empty canvas on origin and fits nonempty mixed-size content without saving', async () => {
+    const h = await canvasHarness();
+    h.canvas.seed('A');
+    h.canvas.graph([]);
+    h.canvas.view(800, 600, 10000, -10000);
+    h.canvas.refocusView();
+    let state = h.canvas.state();
+    assert.equal(state.panX + 400, 0);
+    assert.equal(state.panY + 300, 0);
+    h.canvas.graph([
+        { id: 'diag', type: 'diagnose', x: -500, y: -400 },
+        { id: 'test', type: 'test', x: 200, y: 100 },
+    ]);
+    h.canvas.refocusView();
+    state = h.canvas.state();
+    for (const [x, y] of [[-500, -400], [420, 224]]) {
+        assert.ok((x - state.panX) * state.zoom >= 0);
+        assert.ok((x - state.panX) * state.zoom <= 800);
+        assert.ok((y - state.panY) * state.zoom >= 0);
+        assert.ok((y - state.panY) * state.zoom <= 600);
+    }
+    let writes = 0;
+    h.api.saveFlow = async () => { writes++; };
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.equal(writes, 0);
+    h.destroy();
+});
+
+test('canvas bounds grow toward an approached top edge, not away from a distant viewport', async () => {
+    const h = await canvasHarness();
+    h.canvas.view(800, 600, 1000, 1000);
+    h.canvas.updateBounds();
+    assert.equal(h.canvas.state().bounds.y, 0);
+    h.destroy();
+    const nearTop = await canvasHarness();
+    nearTop.canvas.view(800, 600, 1000, -100);
+    nearTop.canvas.updateBounds();
+    assert.equal(nearTop.canvas.state().bounds.y, -1200);
+    nearTop.destroy();
+});
+
+test('Test coverage controls saturate at bounds and clear to default; Diagnose options persist', async () => {
+    const h = await canvasHarness();
+    h.canvas.seed('A');
+    h.canvas.graph([{ id: 'test', type: 'test', x: 0, y: 0 }]);
+    const node = () => h.canvas.state().nodes[0];
+    for (const [value, expected] of [[100, 100], [101, 100], [1, 1], [0, 1], [0.1, 1], [92.4, 92]]) {
+        h.canvas.setNodeCoverage(node(), value);
+        assert.equal(node().coverage_threshold, expected);
+    }
+    h.canvas.setNodeCoverage(node(), '');
+    assert.equal(node().coverage_threshold, undefined);
+    h.canvas.setNodePlaywright(node());
+    assert.equal(node().playwright, true);
+    h.canvas.setNodePlaywright(node());
+    assert.equal(node().playwright, undefined);
+    h.canvas.placeNode('diagnose', 300, 300);
+    const diag = h.canvas.state().nodes[1];
+    assert.equal(diag.agent, 'main');
+    h.canvas.openInstructionEditor(diag);
+    assert.match(h.canvas.state().instructionDraft, /Reproduce/);
+    h.canvas.commitInstruction();
+    h.canvas.setNodeAgent(diag, 'subagent');
+    h.canvas.setNodeServer(diag, 'local');
+    /** @type {{ nodes: Array<Record<string, any>> } | undefined} */
+    let saved;
+    h.api.saveFlow = async (/** @type {string} */ _id, /** @type {string} */ _name, /** @type {{ nodes: Array<Record<string, any>> }} */ data) => { saved = data; };
+    await h.canvas.flushSave();
+    assert.ok(saved);
+    assert.equal(saved.nodes[1].agent, 'subagent');
+    assert.equal(saved.nodes[1].server, 'local');
+    assert.match(saved.nodes[1].instruction, /Reproduce/);
+    h.destroy();
+});
+
+test('failed canvas Stop keeps the running controls reachable for retry', async () => {
+    const h = await canvasHarness();
+    h.canvas.seed('flow');
+    h.canvas.startFixtureRun();
+    let fails = true;
+    h.api.stopFlow = async () => { if (fails) throw new Error('offline'); };
+    await h.canvas.stopRun();
+    assert.equal(h.canvas.isRunning(), true);
+    assert.match(h.canvas.state().flowMessage, /Failed to stop flow.*offline/);
+    fails = false;
+    await h.canvas.stopRun();
+    assert.equal(h.canvas.isRunning(), false);
     h.destroy();
 });

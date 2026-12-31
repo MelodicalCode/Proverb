@@ -3,6 +3,8 @@
     import { listen } from '@tauri-apps/api/event';
     import { api } from '$lib/api/tauri.js';
     import { simulateFlowPass } from '$lib/flowSimulation.js';
+    import CoverageDecisionCards from './CoverageDecisionCards.svelte';
+    import { createCoverageDecisions } from '$lib/coverageDecisions.js';
     import { createSaveQueue, createCanvasTaskScope } from '$lib/agentCanvasLifecycle.js';
     import { save as saveFileDialog, open as openFileDialog } from '@tauri-apps/plugin-dialog';
 
@@ -997,7 +999,7 @@
         let { x, y, w, h } = bounds;
         let changed = false;
         if (vx - x < EDGE_TRIGGER) { x -= GROW_MARGIN; w += GROW_MARGIN; changed = true; }
-        if (y - vy < EDGE_TRIGGER) { y -= GROW_MARGIN; h += GROW_MARGIN; changed = true; }
+        if (vy - y < EDGE_TRIGGER) { y -= GROW_MARGIN; h += GROW_MARGIN; changed = true; }
         if (x + w - (vx + vw) < EDGE_TRIGGER) { w += GROW_MARGIN; changed = true; }
         if (y + h - (vy + vh) < EDGE_TRIGGER) { h += GROW_MARGIN; changed = true; }
         if (changed) {
@@ -1050,8 +1052,8 @@
         if (nodes.length === 0) {
             // Empty canvas: reset to the default centered view at 100%.
             zoom = 1.0;
-            panX = -DEFAULT_W / 2;
-            panY = -DEFAULT_H / 2;
+            panX = -vw / 2;
+            panY = -vh / 2;
             seedBounds();
             nudgeLayerRepaint();
             updateBounds();
@@ -1136,7 +1138,7 @@
         mutate();
     }
 
-    // Review and step nodes: toggle screenshot verification (gives the node
+    // Review, step, and diagnose nodes: toggle screenshot verification (gives the node
     // the screenshot tool so it can visually verify the work product — a
     // review before its verdict, a step as self-verification).
     function setNodeScreenshot(node) {
@@ -1158,7 +1160,7 @@
             if (n.id !== node.id) return n;
             const next = { ...n };
             const num = Number(value);
-            if (Number.isFinite(num) && num > 0 && num <= 100) next.coverage_threshold = Math.round(num);
+            if (String(value).trim() && Number.isFinite(num)) next.coverage_threshold = Math.max(1, Math.min(100, Math.round(num)));
             else delete next.coverage_threshold;
             return next;
         });
@@ -1706,7 +1708,7 @@
     // Every node type ends with a consistent "User's instructions" section.
     const PLAN_SYSTEM_PROMPT = `You are a planning node in an automated flow. Your job is to scan the user's request and the context so far, then probe the user with short clarifying questions ONLY where the answer would materially change what the next nodes do — never ask questions that are merely interesting or tangential. Ask up to 10 questions, but only as many as genuinely needed (often zero). Respond ONLY with a JSON array (no prose, no markdown fences): [{"question": "...", "options": ["...", "..."], "recommended": 0}] where each question has 2-4 short options and "recommended" is the 0-based index of the option you recommend. If no clarification is genuinely needed, respond with an empty array [].`;
     const PLAN_DEFAULT_INSTRUCTION = 'Scan the user\'s request and ask any clarifying questions needed before the flow proceeds.';
-    const DIAGNOSE_SYSTEM_PROMPT = `You are a diagnose node in an automated flow. Your job is to REPRODUCE and VERIFY a reported problem — not to fix it. The plan node's contract is a hypothesis: prove or disprove it against reality using your tools (inspect real data, run the code or tests, use get_proverb_state / get_flow_graph for Proverb's internals). Produce a bug design document in markdown with exactly these sections: ## Reported, ## Observed, ## Evidence, ## Root cause, ## Proposed fix (direction only — do NOT implement it). When the document is complete, call request_user_confirmation and BLOCK until the user confirms the reproduction or redirects with feedback. End your final answer with the line "REPRODUCED" (or "NOT_REPRODUCED"); a missing marker stops the run unverified. You never change code.`;
+    const DIAGNOSE_SYSTEM_PROMPT = `You are a diagnose node in an automated flow. Your job is to REPRODUCE and VERIFY a reported problem — not to fix it. The plan node's contract is a hypothesis: prove or disprove it against reality using your tools (inspect real data, run the code or tests, use get_proverb_state / get_flow_graph for Proverb's internals). Produce a bug design document in markdown with exactly these sections: ## Reported, ## Observed, ## Evidence, ## Root cause, ## Proposed fix (direction only — do NOT implement it). When the document is complete, call request_user_confirmation and BLOCK until the user confirms the reproduction or redirects with feedback. Start your final answer with the line "REPRODUCED" (or "NOT_REPRODUCED"); an unreproduced problem or missing marker stops the run unverified. You never change code.`;
     const DIAGNOSE_DEFAULT_INSTRUCTION = 'Reproduce the reported problem, verify it against real evidence, and produce the bug design document.';
     const DECISION_SYSTEM_PROMPT = `You are a decision node in an automated flow. Your ONLY job is to evaluate the context and the user's instructions below, then respond with exactly one word: "yes" or "no". Do not explain, do not elaborate, do not provide any other text. Your response will be used to route the flow along the matching edge. If the instructions are ambiguous, default to "no".`;
     const DECISION_DEFAULT_INSTRUCTION = 'Evaluate the context from previous steps and decide whether to continue or stop.';
@@ -2051,6 +2053,53 @@
     let runPanelOpen = $state(false);
     let runDone = $state(false); // flow finished successfully (for the panel summary)
     let unlistenFns = [];
+    /** @type {import('$lib/coverageDecisions.js').CoverageRequest[]} */
+    let coverageRequests = $state([]);
+    /** @type {import('$lib/coverageDecisions.js').CoverageRequest[]} */
+    let coverageAccepted = $state([]);
+    /** @type {ReturnType<typeof createCoverageDecisions> | null} */
+    let coverageDecisions = null;
+    /** @type {import('$lib/coverageDecisions.js').Decide} */
+    async function decideCoverage(...args) { await coverageDecisions?.decide(...args); }
+    let coverageListenerError = $state('');
+
+    $effect(() => {
+        const flowId = activeFlowId;
+        coverageRequests = [];
+        coverageAccepted = [];
+        coverageListenerError = '';
+        if (!flowId || flowId === NEW_FLOW_ID) return;
+        const decisions = createCoverageDecisions({
+            listen, resolve: api.resolveCoverageDecision, flowId, sessionId: null,
+            onChange: ({ requests, accepted }) => {
+                coverageRequests = requests;
+                coverageAccepted = accepted;
+            },
+        });
+        coverageDecisions = decisions;
+        let disposed = false;
+        /** @type {Array<() => void>} */
+        const unlisteners = [];
+        async function subscribe() {
+            try {
+                await decisions.start();
+                for (const name of [`flow://flow-done/${flowId}`, `flow://error/${flowId}`]) {
+                    const unlisten = await listen(name, () => decisions.clearPending());
+                    if (disposed) unlisten();
+                    else unlisteners.push(unlisten);
+                }
+            } catch (error) {
+                if (!disposed) coverageListenerError = `Decision prompts unavailable: ${error}`;
+            }
+        }
+        subscribe();
+        return () => {
+            disposed = true;
+            decisions.dispose();
+            for (const unlisten of unlisteners) unlisten();
+            if (coverageDecisions === decisions) coverageDecisions = null;
+        };
+    });
 
     const canRun = $derived(
         !!activeFlowId && activeFlowId !== NEW_FLOW_ID && nodes.length > 0 && !running
@@ -2077,8 +2126,11 @@
         if (!activeFlowId || activeFlowId === NEW_FLOW_ID) return;
         try {
             await api.stopFlow(activeFlowId);
+            coverageDecisions?.clearPending();
         } catch (err) {
             console.error('Failed to stop flow:', err);
+            showFlowMessage(`Failed to stop flow: ${err} — try Stop again`, false);
+            return;
         }
         running = false;
         runSteps = runSteps.map(s => s.status === 'running' ? { ...s, status: 'error' } : s);
@@ -2122,11 +2174,10 @@
         showFlowMessage('Simulation stopped');
     }
 
-    // One-click auto-align: group nodes into columns by horizontal center
-    // (within COLUMN_TOLERANCE px), snap each group to a shared x, and even
-    // out the vertical gaps between consecutive nodes. The topmost node of
-    // each column stays put; nodes outside any multi-node column are
-    // untouched.
+    // Align along plain graph connections, starting at nodes with no incoming
+    // plain edge. Original centers determine column membership; adjusted
+    // positions propagate a shared center and fixed gap down each column.
+    // Disconnected nodes and fallback/parallel walk steps stay untouched.
     const COLUMN_TOLERANCE = 75;
     // Fixed vertical spacing (px, edge to edge) between nodes in an aligned
     // column.
@@ -2188,7 +2239,8 @@
                 if (!to || !toPos) continue;
                 const fromCx = fromPos.x + sizeOf(from).w / 2;
                 const toOrigCx = to.x + sizeOf(to).w / 2;
-                if (Math.abs(toOrigCx - fromCx) <= COLUMN_TOLERANCE) {
+                const fromOrigCx = from.x + sizeOf(from).w / 2;
+                if (Math.abs(toOrigCx - fromOrigCx) <= COLUMN_TOLERANCE) {
                     // Column: align x to the source center, fixed gap below.
                     toPos.x = fromCx - sizeOf(to).w / 2;
                     toPos.y = fromPos.y + sizeOf(from).h + COLUMN_GAP;
@@ -2902,8 +2954,8 @@
                                 {/if}
                             </div>
                         {/if}
-                        {#if node.type === 'step'}
-                            <!-- Step nodes: optional screenshot self-verification.
+                        {#if node.type === 'step' || node.type === 'diagnose'}
+                            <!-- Step and Diagnose nodes: optional screenshot verification.
                                  Absolutely positioned in the corner so it never
                                  joins the flex column and squishes the node. -->
                             <div class="step-controls" role="group" aria-label="Step options" onpointerdown={(e) => e.stopPropagation()}>
@@ -3283,7 +3335,7 @@
                         class="flow-btn flow-align"
                         disabled={nodes.length < 2}
                         onclick={alignNodes}
-                        title="Auto-align: snaps nodes into straight columns and even out the vertical spacing between them. Nodes in a column must be within 75px of each other horizontally to be affected; the topmost node of each column is the anchor everything aligns to."
+                        title="Auto-align along plain connections: linked nodes whose original horizontal centers are within 75px share a column with 40px vertical gaps. Nodes with no incoming plain connection anchor the layout; disconnected nodes and parallel/fallback connections are skipped."
                     >⇹ Align</button>
                     <button
                         class="flow-btn flow-refocus"
@@ -3320,6 +3372,14 @@
             <span class="autosave-dot"></span> Auto-save on
             <span class="autosave-tooltip">Every change made within this canvas is automatically saved</span>
         </div>
+    {/if}
+
+    {#if coverageRequests.length || coverageAccepted.length || coverageListenerError}
+        <aside class="coverage-decisions" aria-label="Flow verification decisions">
+            {#if coverageListenerError}<p role="alert">{coverageListenerError}</p>{/if}
+            <CoverageDecisionCards requests={coverageRequests} accepted={coverageAccepted}
+                onDecision={decideCoverage} />
+        </aside>
     {/if}
 
     {#if runPanelOpen && (running || runSteps.length > 0)}
@@ -3416,6 +3476,7 @@
 </div>
 
 <style>
+    .coverage-decisions { position: absolute; z-index: 30; bottom: 48px; right: 16px; width: min(440px, calc(100% - 32px)); max-height: 65%; overflow-y: auto; color: var(--warning); background: var(--bg-secondary); border-radius: 8px; }
     .canvas-root {
         display: flex;
         flex-direction: column;

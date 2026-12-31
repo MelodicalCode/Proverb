@@ -69,14 +69,21 @@ pub async fn git_unstage(repo_path: String, files: Vec<String>) -> Result<(), St
         .await
         .map_err(|e| format!("Failed to run git: {}", e))?;
     if !output.status.success() {
-        // Fall back for repos with no commits yet (no HEAD)
-        let fallback = tokio::process::Command::new("git")
-            .args(["rm", "--cached", "-r", "--quiet"])
-            .current_dir(&repo_path)
-            .output()
-            .await;
-        if fallback.is_err() || !fallback.unwrap().status.success() {
+        let head = tokio::process::Command::new("git")
+            .args(["rev-parse", "--verify", "HEAD"])
+            .current_dir(&repo_path).output().await.map_err(|e| e.to_string())?;
+        if head.status.success() {
             return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
+        }
+        // An unborn branch has no HEAD to reset against. Preserve the requested
+        // path selection rather than unstaging unrelated files.
+        let fallback = tokio::process::Command::new("git")
+            .args(["rm", "--cached", "-r", "--quiet", "--"])
+            .args(&args[3..])
+            .current_dir(&repo_path)
+            .output().await.map_err(|e| e.to_string())?;
+        if !fallback.status.success() {
+            return Err(String::from_utf8_lossy(&fallback.stderr).trim().to_string());
         }
     }
     Ok(())
@@ -762,6 +769,14 @@ pub async fn git_create_branch(repo_path: String, branch: String, base: Option<S
 }
 
 /// List subdirectories of a path (used to find local git repos).
+/// The user's home directory, for resolving default locations like ~/Repos.
+#[tauri::command]
+pub async fn get_home_dir() -> Result<String, String> {
+    dirs::home_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .ok_or_else(|| "Cannot determine the home directory".to_string())
+}
+
 #[tauri::command]
 pub async fn list_subdirectories(path: String) -> Result<Vec<String>, String> {
     let mut dirs = Vec::new();
@@ -943,4 +958,30 @@ pub async fn git_delete_branch(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unstage_respects_selection_on_an_unborn_branch() {
+        let path = std::env::temp_dir().join(format!("proverb-git-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        let repo = git2::Repository::init(&path).unwrap();
+        for name in ["a.txt", "b.txt"] { std::fs::write(path.join(name), name).unwrap(); }
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new("a.txt")).unwrap();
+        index.add_path(std::path::Path::new("b.txt")).unwrap();
+        index.write().unwrap();
+        git_unstage(path.to_string_lossy().into(), vec!["a.txt".into()]).await.unwrap();
+        index.read(true).unwrap();
+        assert!(index.get_path(std::path::Path::new("a.txt"), 0).is_none());
+        assert!(index.get_path(std::path::Path::new("b.txt"), 0).is_some());
+        git_unstage(path.to_string_lossy().into(), vec![]).await.unwrap();
+        index.read(true).unwrap();
+        assert!(index.is_empty());
+        drop(index); drop(repo);
+        std::fs::remove_dir_all(path).unwrap();
+    }
 }

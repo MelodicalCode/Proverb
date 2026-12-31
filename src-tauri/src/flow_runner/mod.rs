@@ -4,6 +4,8 @@
 //! instruction to the AI (streaming deltas to the frontend), and routes
 //! through decision nodes by matching the AI's reply to an edge label.
 
+pub(crate) mod coverage_gate;
+
 use crate::canvas::{CanvasEdge, CanvasNode, Flow};
 use futures::StreamExt;
 use serde::Serialize;
@@ -74,27 +76,19 @@ enum ReviewVerdict { Pass, Fail, Blocked }
 /// node's prompt requires the final answer to start with REPRODUCED (the
 /// problem was reproduced and the user confirmed it) or NOT_REPRODUCED (the
 /// reported problem could not be observed). A missing marker is treated as
-/// REPRODUCED only when the response contains a confirmed bug document;
-/// otherwise the run stops unverified — an unconfirmed diagnosis must never
-/// silently proceed to the fix.
+/// unverified: an unconfirmed diagnosis must never silently proceed to the fix.
 #[derive(Debug, PartialEq)]
 enum DiagnoseOutcome { Reproduced, NotReproduced, Unverified }
 
 fn diagnose_outcome(response: &str) -> DiagnoseOutcome {
-    let head = response
-        .trim_start()
-        .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '#' | '_' | '`'))
+    let marker = response.trim_start()
+        .split(['\n', ':']).next().unwrap_or_default()
+        .trim().trim_matches(|c: char| matches!(c, '*' | '#' | '_' | '`')).trim()
         .to_ascii_uppercase();
-    if head.starts_with("NOT_REPRODUCED") || head.starts_with("NOT REPRODUCED") {
-        DiagnoseOutcome::NotReproduced
-    } else if head.starts_with("REPRODUCED") {
-        DiagnoseOutcome::Reproduced
-    } else if response.contains("## Root cause") || response.contains("## Root Cause") {
-        // A full bug document without the marker: trust the document shape
-        // only when it also carries the confirmed sections.
-        DiagnoseOutcome::Unverified
-    } else {
-        DiagnoseOutcome::Unverified
+    match marker.as_str() {
+        "NOT_REPRODUCED" | "NOT REPRODUCED" => DiagnoseOutcome::NotReproduced,
+        "REPRODUCED" => DiagnoseOutcome::Reproduced,
+        _ => DiagnoseOutcome::Unverified,
     }
 }
 
@@ -156,6 +150,36 @@ fn review_action(node: &CanvasNode, response: &str, previous: Option<&str>, retr
     }
 }
 
+fn review_retry_exhausted(node: &CanvasNode, response: &str, retries: &ReviewRetries) -> bool {
+    node.node_type == "review" && node.loop_on_fail.unwrap_or(true)
+        && review_verdict(response) == ReviewVerdict::Fail
+        && retries.counts.get(&node.id).copied().unwrap_or(0) >= 3
+}
+
+async fn gate_exhausted_review(
+    app: &tauri::AppHandle, flow_id: &str, session_id: Option<&str>, node: &CanvasNode,
+    response: String, retries: &mut ReviewRetries, cancel: &AtomicBool,
+) -> Result<String, String> {
+    if !review_retry_exhausted(node, &response, retries) { return Ok(response); }
+    let reason = format!("Review FAIL remains unmet after three automatic work retries. Original verdict: {response}");
+    let decision = coverage_gate::pause_quality(app, flow_id, session_id, node, &reason, cancel).await?;
+    Ok(apply_exhausted_review_decision(node, response, retries, decision, flow_id))
+}
+
+fn apply_exhausted_review_decision(
+    node: &CanvasNode, response: String, retries: &mut ReviewRetries,
+    decision: coverage_gate::QualityDecision, flow_id: &str,
+) -> String {
+    match decision {
+        coverage_gate::QualityDecision::AcceptUnverified => coverage_gate::accepted_quality(node, &format!("Review retry bound exhausted; original requirement remains unmet: {response}"), flow_id),
+        coverage_gate::QualityDecision::Retry(count) => {
+            retries.counts.insert(node.id.clone(), 3usize.saturating_sub(count.min(3)));
+            response
+        }
+        coverage_gate::QualityDecision::Stop => response,
+    }
+}
+
 #[derive(Default)]
 struct ReviewRetries { counts: HashMap<String, usize> }
 
@@ -171,20 +195,25 @@ enum TestOutcome {
     /// An obvious defect was reported: follow the fallback edge when one
     /// exists, otherwise the run fails.
     Defect,
+    /// Missing, unknown, or explicitly inconclusive outcome: stop unverified.
+    Blocked,
 }
 
-/// Parse a test node's final response. The prompt requires the answer to
-/// start with the outcome marker; a missing marker is treated as Continue
-/// (the review node downstream triages uncertainty).
+/// Only explicit success markers permit forward traversal. Inconclusive
+/// results are not defects and must neither pass nor consume fallback retries.
 fn test_outcome(response: &str) -> TestOutcome {
     let head = response
         .trim_start()
         .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '*' | '#' | '_' | '`'))
         .to_ascii_uppercase();
-    if head.starts_with("DEFECT") {
+    let marker = |value: &str| head.strip_prefix(value).is_some_and(|rest|
+        rest.chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_'));
+    if marker("DEFECT") {
         TestOutcome::Defect
-    } else {
+    } else if marker("TESTS ADDED") || marker("SKIPPED") {
         TestOutcome::Continue
+    } else {
+        TestOutcome::Blocked
     }
 }
 
@@ -309,8 +338,17 @@ fn ensure_running(cancel: &AtomicBool) -> Result<(), String> {
 }
 
 async fn dispatch_tool<T, F: std::future::Future<Output = T>>(cancel: &AtomicBool, tool: impl FnOnce() -> F) -> Result<T, String> {
+    dispatch_tool_with_timeout(cancel, std::time::Duration::from_secs(600), tool).await
+}
+
+async fn dispatch_tool_with_timeout<T, F: std::future::Future<Output = T>>(cancel: &AtomicBool, timeout: std::time::Duration, tool: impl FnOnce() -> F) -> Result<T, String> {
     ensure_running(cancel)?;
-    Ok(tool().await)
+    tokio::select! {
+        biased;
+        _ = cancelled(cancel) => Err("Stopped by user".into()),
+        result = tokio::time::timeout(timeout, tool()) =>
+            result.map_err(|_| format!("Tool timed out after {} seconds", timeout.as_secs())),
+    }
 }
 
 async fn cancelled(cancel: &AtomicBool) {
@@ -319,7 +357,7 @@ async fn cancelled(cancel: &AtomicBool) {
     }
 }
 
-// An inactivity bound, not a generation-duration cap: each received chunk
+// An inactivity bound, not a generation-duration cap: each complete model event
 // starts a fresh window. Allow slow local-model prefill/queueing five minutes.
 const MODEL_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
@@ -333,6 +371,42 @@ async fn model_io_with_timeout<T>(cancel: &AtomicBool, phase: &str, idle: std::t
         _ = cancelled(cancel) => Err("Stopped by user".into()),
         result = tokio::time::timeout(idle, future) => result.map_err(|_| format!("Model {phase} timed out after {} seconds without data", idle.as_secs())),
     }
+}
+
+async fn next_model_event<S, B, E>(
+    cancel: &AtomicBool,
+    stream: &mut S,
+    buffer: &mut Vec<u8>,
+    idle: std::time::Duration,
+) -> Result<Option<String>, String>
+where
+    S: futures::Stream<Item = Result<B, E>> + Unpin,
+    B: AsRef<[u8]>,
+    E: std::fmt::Display,
+{
+    model_io_with_timeout(cancel, "stream event", idle, async {
+        loop {
+            tokio::task::yield_now().await;
+            while let Some(pos) = buffer.iter().position(|byte| *byte == b'\n') {
+                let line: Vec<_> = buffer.drain(..=pos).collect();
+                let line = std::str::from_utf8(&line).map_err(|e| format!("Invalid model UTF-8: {e}"))?.trim();
+                let Some(data) = line.strip_prefix("data:").map(str::trim_start) else { continue };
+                if data == "[DONE]" || serde_json::from_str::<serde_json::Value>(data).is_ok() {
+                    return Ok(Some(data.to_string()));
+                }
+            }
+            match stream.next().await {
+                Some(Ok(chunk)) => {
+                    buffer.extend_from_slice(chunk.as_ref());
+                    if buffer.len() > 8 * 1024 * 1024 {
+                        return Err("Model stream event exceeded 8 MiB".into());
+                    }
+                }
+                Some(Err(error)) => return Err(format!("Stream error: {error}")),
+                None => return Err("Model stream ended with an incomplete response before [DONE]".into()),
+            }
+        }
+    }).await?
 }
 
 fn register_run(flow_id: &str, session_id: Option<&str>) -> (String, Arc<AtomicBool>) {
@@ -444,10 +518,10 @@ pub(crate) fn clear_user_confirmations(id: &str) {
 #[tauri::command]
 pub async fn resolve_user_confirmation(id: String, approved: bool, feedback: Option<String>) -> Result<(), String> {
     let state = {
-        let map = lock_plan_map(&USER_CONFIRMATIONS);
-        let Some(m) = map.as_ref() else { return Err("No pending confirmations".to_string()) };
-        match m.get(&id) {
-            Some(s) => s.clone(),
+        let mut map = lock_plan_map(&USER_CONFIRMATIONS);
+        let Some(m) = map.as_mut() else { return Err("No pending confirmations".to_string()) };
+        match m.remove(&id) {
+            Some(s) => s,
             None => return Err(format!("No pending confirmation: {id}")),
         }
     };
@@ -493,10 +567,10 @@ pub(crate) fn clear_instruction_proposals(id: &str) {
 #[tauri::command]
 pub async fn resolve_instruction_proposal(id: String, approved: bool, feedback: Option<String>) -> Result<(), String> {
     let state = {
-        let map = lock_plan_map(&INSTRUCTION_PROPOSALS);
-        let Some(m) = map.as_ref() else { return Err("No pending instruction proposals".to_string()) };
-        match m.get(&id) {
-            Some(s) => s.clone(),
+        let mut map = lock_plan_map(&INSTRUCTION_PROPOSALS);
+        let Some(m) = map.as_mut() else { return Err("No pending instruction proposals".to_string()) };
+        match m.remove(&id) {
+            Some(s) => s,
             None => return Err(format!("No pending instruction proposal: {id}")),
         }
     };
@@ -806,10 +880,10 @@ pub(crate) fn clear_plan_questions(id: &str) {
 #[tauri::command]
 pub async fn resolve_plan_questions(id: String, answer: String) -> Result<(), String> {
     let state = {
-        let Ok(map) = PLAN_QUESTIONS.lock() else { return Err("No pending plan questions".to_string()) };
-        let Some(m) = map.as_ref() else { return Err("No pending plan questions".to_string()) };
-        match m.get(&id) {
-            Some(s) => s.clone(),
+        let Ok(mut map) = PLAN_QUESTIONS.lock() else { return Err("No pending plan questions".to_string()) };
+        let Some(m) = map.as_mut() else { return Err("No pending plan questions".to_string()) };
+        match m.remove(&id) {
+            Some(s) => s,
             None => return Err(format!("No pending plan questions: {id}")),
         }
     };
@@ -847,10 +921,10 @@ pub(crate) fn clear_plan_feedback(id: &str) {
 #[tauri::command]
 pub async fn resolve_plan_feedback(id: String, feedback: String) -> Result<(), String> {
     let state = {
-        let map = lock_plan_map(&PLAN_FEEDBACK);
-        let Some(m) = map.as_ref() else { return Err("No pending plan feedback".to_string()) };
-        match m.get(&id) {
-            Some(s) => s.clone(),
+        let mut map = lock_plan_map(&PLAN_FEEDBACK);
+        let Some(m) = map.as_mut() else { return Err("No pending plan feedback".to_string()) };
+        match m.remove(&id) {
+            Some(s) => s,
             None => return Err(format!("No pending plan feedback: {id}")),
         }
     };
@@ -891,10 +965,10 @@ pub(crate) fn clear_plan_approvals(id: &str) {
 #[tauri::command]
 pub async fn resolve_plan_approval(id: String, approved: bool, feedback: Option<String>) -> Result<(), String> {
     let state = {
-        let map = lock_plan_map(&PLAN_APPROVALS);
-        let Some(m) = map.as_ref() else { return Err("No pending plan approval".to_string()) };
-        match m.get(&id) {
-            Some(s) => s.clone(),
+        let mut map = lock_plan_map(&PLAN_APPROVALS);
+        let Some(m) = map.as_mut() else { return Err("No pending plan approval".to_string()) };
+        match m.remove(&id) {
+            Some(s) => s,
             None => return Err(format!("No pending plan approval: {id}")),
         }
     };
@@ -909,10 +983,10 @@ pub async fn resolve_plan_approval(id: String, approved: bool, feedback: Option<
 #[tauri::command]
 pub async fn resolve_tool_approval(id: String, approve: bool) -> Result<(), String> {
     let state = {
-        let Ok(map) = TOOL_APPROVALS.lock() else { return Err("No pending approvals".to_string()) };
-        let Some(m) = map.as_ref() else { return Err("No pending approvals".to_string()) };
-        match m.get(&id) {
-            Some(s) => s.clone(),
+        let Ok(mut map) = TOOL_APPROVALS.lock() else { return Err("No pending approvals".to_string()) };
+        let Some(m) = map.as_mut() else { return Err("No pending approvals".to_string()) };
+        match m.remove(&id) {
+            Some(s) => s,
             None => return Err(format!("No pending tool approval: {id}")),
         }
     };
@@ -1438,6 +1512,9 @@ impl LoopGuard {
             self.current_run = 1;
         }
         self.history.push(self.current.clone());
+        if self.history.len() > LOOP_CYCLE_MAX * LOOP_REPEAT_LIMIT {
+            self.history.remove(0);
+        }
         if self.current_run >= LOOP_REPEAT_LIMIT {
             Some((self.current.clone(), self.current_run))
         } else {
@@ -1484,6 +1561,35 @@ impl LoopGuard {
     fn after_interruption(&mut self) {
         self.interruptions += 1;
         self.current_run = 0;
+        self.current.clear();
+        self.history.clear();
+    }
+}
+
+// A model may return several tool calls in one response. If a loop interrupts
+// that batch, acknowledge the unexecuted calls before sending another request.
+fn complete_interrupted_tool_batch(messages: &mut Vec<serde_json::Value>) {
+    let Some(assistant) = messages.iter().rposition(|message| {
+        message["role"] == "assistant" && message["tool_calls"].is_array()
+    }) else {
+        return;
+    };
+    let missing: Vec<String> = messages[assistant]["tool_calls"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|call| call["id"].as_str())
+        .filter(|id| !messages[assistant + 1..].iter().any(|message| {
+            message["role"] == "tool" && message["tool_call_id"].as_str() == Some(*id)
+        }))
+        .map(str::to_owned)
+        .collect();
+    for id in missing {
+        messages.push(serde_json::json!({
+            "role": "tool",
+            "tool_call_id": id,
+            "content": "Not executed: loop prevention interrupted this tool batch. Choose a different approach.",
+        }));
     }
 }
 
@@ -1570,27 +1676,27 @@ fn test_node_prompt(node: &CanvasNode, prev: Option<&CanvasNode>, next: Option<&
     format!(
         "{base}\n\n\
          TEST LOOP — follow these phases in order:\n\
-         1. Run the project's EXISTING test suite first. Discover how tests are run from the \
-         project itself (package.json scripts, pytest, cargo test, etc.) and run them via the \
-         terminal tool.\n\
-         2. Measure DELTA coverage: coverage of only the lines the feature just changed. Use \
-         git diff against the flow's base (or the changed files listed in the context) to \
-         identify the changed lines, and a real coverage engine for the ecosystem — nyc / \
-         Istanbul for JS/TS, coverage.py for Python, cargo llvm-cov or -C instrument-coverage \
-         for Rust — run via the terminal tool. Detect the ecosystem from the project files.\n\
-         3. If the existing tests already cover the changed lines at or above the threshold, \
-         report that you SKIPPED yourself (start your final answer with \"SKIPPED\") and stop — \
-         do not write any tests.\n\
-         4. Otherwise, write or add tests to top delta coverage up to the threshold, then \
-         re-run the suite and the coverage measurement to confirm.\n\
-         5. Report the outcome: start your final answer with \"TESTS ADDED\" (you topped up \
-         coverage), \"SKIPPED\" (existing tests already met the threshold), or \"DEFECT\" \
-         (see routing below), followed by a short summary with the measured numbers.\n\n\
-         TEST-ONLY PATH GUARD (strictly enforced by the runtime): you may ONLY create or \
-         modify test files — never production code. Test paths are DISCOVERED from the \
-         project (existing test directories/files, framework config), not assumed; if no test \
-         infrastructure exists, you may create a conventional one. Write/edit calls targeting \
-         non-test paths are rejected.\n\n\
+         1. Discover the project's existing test/coverage command from its configuration.\n\
+         2. Call submit_coverage with that real command and LCOV/Cobertura report_paths. The \
+         runtime executes it, checks successful exit, parses fresh reports, and independently \
+         computes Git changed-line coverage against the flow-start HEAD (including initial \
+         staged, unstaged, and untracked source changes). Supported engines include nyc / \
+         Istanbul, coverage.py, cargo llvm-cov and XPlat coverage.\n\
+         3. If the runtime measurement meets the threshold, stop; no additional tests are needed.\n\
+         4. Otherwise add focused tests and submit again. At most three automatic improvement \
+         attempts follow the initial measurement. If still below target the runtime pauses \
+         for the user: accept measured coverage as an exception, lower the threshold, grant \
+         up to three more attempts, or stop. Never loop indefinitely.\n\
+         5. Missing, unsupported, stale, or mismatched reports are UNVERIFIED, not zero or \
+         fabricated coverage. Only an explicit user exception can continue unverified. \
+         Process failures stop. Final TESTS ADDED or SKIPPED markers are not evidence.\n\n\
+         TEST-ONLY EDITS: you may ONLY create or modify test files — never production code. \
+         Discover test locations from the project (existing tests and framework config); if \
+         no infrastructure exists, you may create a conventional one. The runtime checks \
+         write_file/edit_file targets using conventional test filenames and directories; \
+         this is a path heuristic, not framework discovery or a filesystem sandbox. Terminal \
+         commands are not restricted by that guard: use them only to run tests and coverage \
+         tools, never to modify production files.\n\n\
          NON-DESTRUCTIVE OWNERSHIP: prefer TOPPING UP the existing suite — the development \
          agent may have context you lack. You may rewrite a test you judge wrong, but do not \
          wholesale rewrite the suite.\n\n\
@@ -1634,8 +1740,8 @@ fn build_prompt(node: &CanvasNode, context: &str, brief: Option<&str>) -> String
             prompt.push_str(context);
             prompt.push_str(
                 "\n\nIf the material above includes an approved design document, it is the \
-                 authoritative specification for this step: follow it, and treat any conflict \
-                 between it and other material as resolved in the design document's favor.\n\n",
+                 authoritative specification unless a confirmed bug design document is present: the \
+                 confirmed bug design document takes precedence over the plan and other material.\n\n",
             );
         }
         // Keep the static canvas task alongside the scoped manager brief.
@@ -1657,8 +1763,8 @@ fn build_prompt(node: &CanvasNode, context: &str, brief: Option<&str>) -> String
             prompt.push_str(context);
             prompt.push_str(
                 "\n\nIf the context includes an approved design document, it is the \
-                 authoritative specification for this step: follow it, and treat any conflict \
-                 between it and other material as resolved in the design document's favor.\n\n",
+                 authoritative specification unless a confirmed bug design document is present: the \
+                 confirmed bug design document takes precedence over the plan and other material.\n\n",
             );
         }
         prompt.push_str("Your task for this step:\n");
@@ -1710,6 +1816,15 @@ fn tool_registry() -> Vec<ToolDef> {
                 "required": ["url"]
             }),
             conditional: false,
+        },
+        ToolDef {
+            name: "submit_coverage",
+            description: "Test nodes only: execute the real coverage command in the bound Git repository, require successful exit, and independently parse fresh LCOV/Cobertura reports against the original changed lines. Existing report files are removed first. Provide paths inside existing repository directories. No model claim is accepted as a metric. This executes a shell command; command isolation is not provided. Runtime pauses for user decision after three improvement attempts.",
+            category: "terminal", dangerous: true, conditional: false,
+            schema: serde_json::json!({"type":"object", "properties": {
+                "command":{"type":"string"},
+                "report_paths":{"type":"array","items":{"type":"string"},"minItems":1}
+            },"required":["command","report_paths"]}),
         },
         ToolDef {
             name: "run_command",
@@ -1842,7 +1957,7 @@ fn tool_registry() -> Vec<ToolDef> {
             schema: serde_json::json!({
                 "type": "object",
                 "properties": {
-                    "url": { "type": "string", "description": "The URL to navigate to (e.g. http://localhost:3000). Required on the first call; omit on follow-up calls to act on the current page." },
+                    "url": { "type": "string", "description": "The URL to navigate to (e.g. http://localhost:3000). Required on EVERY call: each call starts a fresh browser; include the complete action sequence in this call." },
                     "actions": {
                         "type": "array",
                         "description": "Optional ordered actions to perform after navigation, before capturing state.",
@@ -1860,7 +1975,7 @@ fn tool_registry() -> Vec<ToolDef> {
                     "question": { "type": "string", "description": "Optional: what to look for in the page (e.g. 'is the login form visible?'). Used to focus the visual analysis of the screenshot." },
                     "full_page": { "type": "boolean", "description": "Capture the full scrollable page instead of just the viewport (default false)." }
                 },
-                "required": []
+                "required": ["url"]
             }),
             conditional: false,
         },
@@ -1954,8 +2069,7 @@ pub async fn list_tool_definitions() -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// Tool names enabled for a node: the global allow-list (settings) intersected
-/// with the node's per-node selection (None = all globally-allowed tools).
+/// Tool names enabled by both the chat policy and the node's selection.
 /// `has_screenshot` gates conditional tools (query_screenshot) — they are only
 /// offered when a screenshot was captured earlier in the flow.
 fn enabled_tool_names(
@@ -1989,13 +2103,17 @@ fn filter_tool_names(node: Option<&CanvasNode>, chat_disabled: Option<&[String]>
         None => global,
     };
     enabled.into_iter().filter(|name| {
-        !matches!(node, Some(n) if n.node_type == "review" && n.screenshot != Some(true))
+        if name == "submit_coverage" && !matches!(node, Some(n) if n.node_type == "test") { return false; }
+        if matches!(node, Some(n) if n.node_type == "diagnose")
+            && matches!(name.as_str(), "write_file" | "edit_file") {
+            return false;
+        }
+        !matches!(node, Some(n) if matches!(n.node_type.as_str(), "review" | "diagnose") && n.screenshot != Some(true))
             || (name != "screenshot" && name != "query_screenshot")
     }).collect()
 }
 
-/// Tool definitions offered to flow agents, filtered by the global allow-list
-/// and the node's per-node selection.
+/// Tool definitions offered to flow agents, filtered by chat and node policy.
 fn agent_tools(
     node: Option<&CanvasNode>,
     chat_disabled: Option<&[String]>,
@@ -2100,6 +2218,7 @@ async fn execute_tool(
                 return "No command provided.".to_string();
             }
             let child = tokio::process::Command::new("sh")
+                .kill_on_drop(true)
                 .arg("-c")
                 .arg(&cmd)
                 .output();
@@ -2660,14 +2779,8 @@ fn get_flow_graph_summary(flow: Option<&str>) -> String {
     out
 }
 
-/// Only the selected model's metadata can confirm or deny image support.
-fn reported_vision(data: &serde_json::Value, model_id: &str) -> Option<bool> {
-    let model = data["data"].as_array()?.iter().find(|m| m["id"].as_str() == Some(model_id))?;
-    let modalities = model.pointer("/architecture/input_modalities")
-        .or_else(|| model.pointer("/meta/architecture/input_modalities"))
-        .or_else(|| model.get("input_modalities"))?.as_array()?;
-    Some(modalities.iter().any(|m| m.as_str() == Some("image")))
-}
+#[cfg(test)]
+use crate::vision::{reported_vision, image_request as vision_request};
 
 fn known_vision_model(model: &str) -> bool {
     let name = model.to_ascii_lowercase();
@@ -2676,25 +2789,7 @@ fn known_vision_model(model: &str) -> bool {
 }
 
 async fn vision_capability(route: &VisionRoute) -> Option<bool> {
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(5)).build().ok()?;
-    let mut req = client.get(format!("{}/v1/models", route.base_url.trim_end_matches('/')));
-    if let Some(key) = &route.api_key { req = req.bearer_auth(key); }
-    let response = req.send().await.ok()?;
-    if !response.status().is_success() { return None; }
-    reported_vision(&response.json().await.ok()?, &route.model)
-}
-
-fn vision_request(model: &str, question: &str, bytes: &[u8]) -> serde_json::Value {
-    use base64::Engine;
-    let data_url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
-    serde_json::json!({
-        "model": model,
-        "messages": [{"role": "user", "content": [
-            {"type": "text", "text": if question.trim().is_empty() { "Describe the visible desktop and application state." } else { question }},
-            {"type": "image_url", "image_url": {"url": data_url}}
-        ]}],
-        "stream": false
-    })
+    crate::vision::capability(&route.base_url, &route.model, route.api_key.as_deref()).await
 }
 
 fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -2703,15 +2798,7 @@ fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 }
 
 async fn request_vision(route: &VisionRoute, question: &str, bytes: &[u8]) -> Result<String, String> {
-    let client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(120)).build().map_err(|e| e.to_string())?;
-    let mut req = client.post(crate::server::completions_url(&route.base_url))
-        .json(&vision_request(&route.model, question, bytes));
-    if let Some(key) = &route.api_key { req = req.bearer_auth(key); }
-    let resp = req.send().await.map_err(|_| "Vision server unavailable".to_string())?;
-    let status = resp.status();
-    if !status.is_success() { return Err(format!("Vision server rejected image request ({status})")); }
-    let parsed: serde_json::Value = resp.json().await.map_err(|_| "Invalid vision response".to_string())?;
-    let text = parsed["choices"][0]["message"]["content"].as_str().unwrap_or("").trim();
+    let text = crate::vision::request_image(&route.base_url, &route.model, route.api_key.as_deref(), question, bytes).await?;
     use base64::Engine;
     let mut diagnostic = text.replace(&base64::engine::general_purpose::STANDARD.encode(bytes), "[image omitted]");
     if let Some(key) = route.api_key.as_deref().filter(|k| !k.is_empty()) { diagnostic = diagnostic.replace(key, "[credential omitted]"); }
@@ -3066,12 +3153,16 @@ fn is_test_path(path: &str) -> bool {
     if path.is_empty() {
         return false;
     }
-    let candidate = std::path::Path::new(path);
-    let file_name = candidate
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let mut candidate = std::path::PathBuf::new();
+    for component in std::path::Path::new(path).components() {
+        if component == std::path::Component::ParentDir {
+            if !candidate.pop() { return false; }
+        } else {
+            candidate.push(component);
+        }
+    }
+    let original_name = candidate.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let file_name = original_name.to_ascii_lowercase();
     // Conventional test file names: *.test.js, foo.spec.ts, test_foo.py,
     // foo_test.go, conftest.py, TestFoo.java, ...
     let file_is_test = file_name.starts_with("test_")
@@ -3082,7 +3173,7 @@ fn is_test_path(path: &str) -> bool {
         || file_name.contains(".spec.")
         || file_name.contains("_test.")
         || file_name.contains("_spec.")
-        || (file_name.starts_with("test") && file_name.chars().nth(4).is_some_and(char::is_uppercase));
+        || (file_name.starts_with("test") && original_name.chars().nth(4).is_some_and(char::is_uppercase));
     if file_is_test {
         return true;
     }
@@ -3165,7 +3256,8 @@ fn manager_request(scope: &ManagerScope, node: &CanvasNode, context: &str, task:
              Assign only this node's task using the original mission, accumulated results and review feedback. \
              If the accumulated results contain an approved design document, the brief MUST explicitly \
              instruct the worker to follow that design document as the authoritative specification for \
-             its task (referencing it by name, e.g. \"follow the approved design document below\"). \
+             its task. A confirmed bug design document takes precedence over that plan and any \
+             conflicting brief; direct the worker to follow the confirmed diagnosis when present. \
              Output only the imperative brief.",
             node.label, node.id, node.instruction.as_deref().unwrap_or("Continue this canvas step."))),
         ManagerTask::SplitBrief { join, canvas } => ("Split brief", format!(
@@ -3330,9 +3422,14 @@ async fn run_ai_step(
     images: &mut ImageContext,
     reported_usage: &mut Option<u64>,
     test_hint: bool,
+    coverage_baseline: Option<&crate::coverage::CoverageBaseline>,
 ) -> Result<String, String> {
     // Reset per-review verification, retaining run-local captures for same-image queries.
     // Tool schemas and execution permissions are refreshed each round/call.
+    let mut test_coverage = coverage_gate::TestCoverage::new(node.coverage_threshold.unwrap_or(DEFAULT_COVERAGE_THRESHOLD));
+    if node.node_type == "test" && coverage_baseline.is_none() {
+        return Ok("BLOCKED: Test coverage requires a repository bound before the flow starts; no metric is available.".into());
+    }
     images.verified_this_step = false;
     images.error = None;
     // Review and screenshot-enabled step nodes may pin a vision server;
@@ -3363,6 +3460,7 @@ async fn run_ai_step(
     } else {
         with_test_hint(system_prompt(node, &agent, prev, next), test_hint)
     };
+    let system = if node.node_type == "test" { format!("{system}\nMANDATORY RUNTIME EVIDENCE: Call submit_coverage with a real coverage command and report_paths (LCOV or Cobertura). The runtime executes the command and measures Git changed lines from the flow-start revision, including initial dirty source changes. Final TESTS ADDED/SKIPPED claims cannot pass. Initial measurement plus at most three improvement attempts, then ask the user via the runtime gate; never chase an unattainable threshold indefinitely. N/A is explicit when no executable changed lines exist.") } else { system };
     let mut messages: Vec<serde_json::Value> = vec![
         serde_json::json!({
             "role": "system",
@@ -3437,7 +3535,7 @@ async fn run_ai_step(
             // Ask the user: extend the limit or end the step.
             let (request_id, state) = set_tool_limit_waiter(flow_id, &node.id);
             let _pending = PendingPrompt { id: request_id.clone(), kind: PromptKind::ToolLimit };
-            let _ = app.emit(
+            app.emit(
                 &match session_id {
                     Some(sid) => format!("chat://tool-limit/{sid}"),
                     None => format!("flow://tool-limit/{flow_id}"),
@@ -3449,7 +3547,7 @@ async fn run_ai_step(
                     "request_id": request_id,
                     "limit": max_tool_rounds,
                 }),
-            );
+            ).map_err(|error| format!("Failed to publish user prompt: {error}"))?;
             tokio::select! {
                 _ = state.notify.notified() => {},
                 _ = cancelled(cancel) => {},
@@ -3484,7 +3582,9 @@ async fn run_ai_step(
                 );
             } else {
                 // User chose to end: return whatever text was produced so far.
-                return Ok(std::mem::take(&mut full_response_so_far));
+                return Ok(if node.node_type == "test" {
+                    "BLOCKED: Test tool budget ended without independently verified coverage.".into()
+                } else { std::mem::take(&mut full_response_so_far) });
             }
         }
         let current_chat_disabled = session_id.and_then(chat_disabled_tools);
@@ -3524,88 +3624,79 @@ async fn run_ai_step(
         let mut round_usage = None;
         let mut tool_calls: Vec<(String, String, serde_json::Value)> = Vec::new(); // (id, name, args)
         let mut stream = resp.bytes_stream();
-        let mut buffer = String::new();
+        let mut buffer = Vec::new();
         // Tool-call arguments arrive fragmented across deltas; reassemble by index.
         let mut arg_buffers: std::collections::HashMap<u32, (String, String, String)> =
             std::collections::HashMap::new();
-        'stream: while let Some(chunk) = model_io(cancel, "stream", stream.next()).await? {
+        while let Some(data) = next_model_event(cancel, &mut stream, &mut buffer, MODEL_IDLE_TIMEOUT).await? {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Stopped by user".to_string());
             }
-            let chunk = chunk.map_err(|e| format!("Stream error: {e}"))?;
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(pos) = buffer.find('\n') {
-                let line = buffer[..pos].trim().to_string();
-                buffer.drain(..=pos);
-                let Some(data) = line.strip_prefix("data: ") else { continue };
-                if data == "[DONE]" {
-                    break 'stream;
+            if data == "[DONE]" { break; }
+            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&data) else { continue };
+            // Usage frame (final chunk, empty choices): capture the real
+            // completion count so the flow's stats aren't estimated.
+            if let Some(usage) = parsed.get("usage").filter(|u| !u.is_null()) {
+                if let Some(c) = usage["completion_tokens"].as_u64() {
+                    round_usage = Some(c);
                 }
-                let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) else { continue };
-                // Usage frame (final chunk, empty choices): capture the real
-                // completion count so the flow's stats aren't estimated.
-                if let Some(usage) = parsed.get("usage").filter(|u| !u.is_null()) {
-                    if let Some(c) = usage["completion_tokens"].as_u64() {
-                        round_usage = Some(c);
-                    }
-                }
-                // Some servers emit chunks without a choices array (e.g. usage
-                // frames); index safely instead of panicking.
-                let Some(delta) = parsed
-                    .get("choices")
-                    .and_then(|c| c.as_array())
-                    .and_then(|c| c.first())
-                    .and_then(|c| c.get("delta"))
-                    .and_then(|d| d.as_object())
-                else {
-                    continue;
-                };
-                if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
-                    if !content.is_empty() {
-                        full_response.push_str(content);
-                        let channel = match session_id {
-                            Some(sid) => {
-                                // Count streamed output toward the flow's stats.
-                                if let Ok(map) = FLOW_TOKEN_TOTALS.lock() {
-                                    if let Some(m) = map.as_ref() {
-                                        if let Some(counter) = m.get(sid) {
-                                            counter.estimated.fetch_add(content.len() / 4, Ordering::Relaxed);
-                                        }
+            }
+            // Some servers emit chunks without a choices array (e.g. usage
+            // frames); index safely instead of panicking.
+            let Some(delta) = parsed
+                .get("choices")
+                .and_then(|c| c.as_array())
+                .and_then(|c| c.first())
+                .and_then(|c| c.get("delta"))
+                .and_then(|d| d.as_object())
+            else {
+                continue;
+            };
+            if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
+                if !content.is_empty() {
+                    full_response.push_str(content);
+                    let channel = match session_id {
+                        Some(sid) => {
+                            // Count streamed output toward the flow's stats.
+                            if let Ok(map) = FLOW_TOKEN_TOTALS.lock() {
+                                if let Some(m) = map.as_ref() {
+                                    if let Some(counter) = m.get(sid) {
+                                        counter.estimated.fetch_add(content.len() / 4, Ordering::Relaxed);
                                     }
                                 }
-                                format!("chat://delta/{sid}")
                             }
-                            None => format!("flow://delta/{flow_id}"),
-                        };
-                        let _ = app.emit(&channel, serde_json::json!({ "content": content, "node_id": node.id }));
-                    }
+                            format!("chat://delta/{sid}")
+                        }
+                        None => format!("flow://delta/{flow_id}"),
+                    };
+                    let _ = app.emit(&channel, serde_json::json!({ "content": content, "node_id": node.id }));
                 }
-                if let Some(calls) = delta.get("tool_calls").and_then(|t| t.as_array()) {
-                    for call in calls {
-                        let idx = call
-                            .get("index")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0) as u32;
-                        let entry = arg_buffers
-                            .entry(idx)
-                            .or_insert_with(|| (String::new(), String::new(), String::new()));
-                        if let Some(id) = call.get("id").and_then(|v| v.as_str()) {
-                            entry.0 = id.to_string();
-                        }
-                        if let Some(name) = call
-                            .get("function")
-                            .and_then(|f| f.get("name"))
-                            .and_then(|v| v.as_str())
-                        {
-                            entry.1 = name.to_string();
-                        }
-                        if let Some(args) = call
-                            .get("function")
-                            .and_then(|f| f.get("arguments"))
-                            .and_then(|v| v.as_str())
-                        {
-                            entry.2.push_str(args);
-                        }
+            }
+            if let Some(calls) = delta.get("tool_calls").and_then(|t| t.as_array()) {
+                for call in calls {
+                    let idx = call
+                        .get("index")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as u32;
+                    let entry = arg_buffers
+                        .entry(idx)
+                        .or_insert_with(|| (String::new(), String::new(), String::new()));
+                    if let Some(id) = call.get("id").and_then(|v| v.as_str()) {
+                        entry.0 = id.to_string();
+                    }
+                    if let Some(name) = call
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|v| v.as_str())
+                    {
+                        entry.1 = name.to_string();
+                    }
+                    if let Some(args) = call
+                        .get("function")
+                        .and_then(|f| f.get("arguments"))
+                        .and_then(|v| v.as_str())
+                    {
+                        entry.2.push_str(args);
                     }
                 }
             }
@@ -3620,7 +3711,32 @@ async fn run_ai_step(
 
         // No tool calls: this is the final answer for the step.
         if tool_calls.is_empty() {
-            return Ok(final_review_response(node, images, full_response));
+            if node.node_type == "test" {
+                if test_outcome(&full_response) == TestOutcome::Defect { return Ok(full_response); }
+                match test_coverage.pause(app, flow_id, session_id, node, cancel).await? {
+                    coverage_gate::Outcome::Approved(audit) => return Ok(format!("TESTS ADDED: {audit}")),
+                    coverage_gate::Outcome::Blocked(reason) => return Ok(reason),
+                    coverage_gate::Outcome::Improve(notice) => {
+                        messages.push(serde_json::json!({"role":"assistant", "content":full_response}));
+                        messages.push(serde_json::json!({"role":"user", "content":format!("{notice} No successful runtime coverage submission exists. Call submit_coverage; model final markers are not evidence.")}));
+                        continue;
+                    }
+                }
+            }
+            let response = final_review_response(node, images, full_response);
+            if node.node_type == "review" && review_verdict(&response) == ReviewVerdict::Blocked {
+                match coverage_gate::pause_quality(app, flow_id, session_id, node, &response, cancel).await? {
+                    coverage_gate::QualityDecision::AcceptUnverified => return Ok(coverage_gate::accepted_quality(node, &response, flow_id)),
+                    coverage_gate::QualityDecision::Stop => return Ok(response),
+                    coverage_gate::QualityDecision::Retry(count) => {
+                        max_tool_rounds = round + count;
+                        messages.push(serde_json::json!({"role":"assistant", "content":response}));
+                        messages.push(serde_json::json!({"role":"user", "content":format!("User explicitly granted {count} more verification rounds. Verify the requirement or report BLOCKED; never infer approval.")}));
+                        continue;
+                    }
+                }
+            }
+            return Ok(response);
         }
         if final_review_round {
             return Ok("BLOCKED: Reviewer requested more tools after its budget was exhausted; result remains unverified.".into());
@@ -3645,6 +3761,13 @@ async fn run_ai_step(
 
         for (id, name, args) in &tool_calls {
             ensure_running(cancel)?;
+            let current_chat_disabled = session_id.and_then(chat_disabled_tools);
+            if !enabled_tool_names(Some(node), current_chat_disabled.as_deref(), !images.captures.is_empty())
+                .iter().any(|enabled| enabled == name) {
+                messages.push(serde_json::json!({ "role": "tool", "tool_call_id": id,
+                    "content": "This tool is not enabled for this node." }));
+                continue;
+            }
             // User-confirmation gate: ANY node can bubble uncertainty up to
             // the user and block until they confirm or redirect. This is the
             // enforcement mechanism for the validate-then-fix doctrine:
@@ -3662,7 +3785,7 @@ async fn run_ai_step(
                 let req_id = prompt_request_id(flow_id, &node.id);
                 let waiter = set_user_confirmation(&req_id);
                 let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::UserConfirmation };
-                let _ = app.emit(
+                app.emit(
                     &match session_id {
                         Some(sid) => format!("chat://user-confirmation/{sid}"),
                         None => format!("flow://user-confirmation/{flow_id}"),
@@ -3673,7 +3796,7 @@ async fn run_ai_step(
                         "node_label": node.label,
                         "message": message,
                     }),
-                );
+                ).map_err(|error| format!("Failed to publish user prompt: {error}"))?;
                 tokio::select! {
                     _ = waiter.notify.notified() => {},
                     _ = cancelled(cancel) => {},
@@ -3721,7 +3844,7 @@ async fn run_ai_step(
                 let req_id = prompt_request_id(flow_id, &node.id);
                 let waiter = set_instruction_proposal(&req_id);
                 let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::InstructionProposal };
-                let _ = app.emit(
+                app.emit(
                     &match session_id {
                         Some(sid) => format!("chat://instruction-proposal/{sid}"),
                         None => format!("flow://instruction-proposal/{flow_id}"),
@@ -3734,7 +3857,7 @@ async fn run_ai_step(
                         "addition": addition,
                         "reason": reason,
                     }),
-                );
+                ).map_err(|error| format!("Failed to publish user prompt: {error}"))?;
                 tokio::select! {
                     _ = waiter.notify.notified() => {},
                     _ = cancelled(cancel) => {},
@@ -3810,53 +3933,16 @@ async fn run_ai_step(
             // write_file over an existing file); "allow all" never prompts.
             // Tools the chat forces to manual (per-tool 🔒 in the toolbar
             // selector) always prompt, even in allow-all mode.
-            let forced_manual = session_id
-                .and_then(chat_forced_manual_tools)
-                .map(|f| f.iter().any(|t| t == name))
-                .unwrap_or(false);
-            let mode = permission_mode_from_code(permission_mode.load(Ordering::Relaxed));
-            let destructive = name == "write_file"
-                && args["path"].as_str().is_some_and(|p| std::path::Path::new(p).exists());
-            if mode.prompts_everything() || (mode.prompts_destructive() && destructive) || forced_manual {
-                if let Some(sid) = session_id {
-                    let req_id = prompt_request_id(flow_id, &node.id);
-                    let approval = set_tool_approval(&req_id);
-                    let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::Approval };
-                    let _ = app.emit(
-                        &format!("chat://tool-approval/{sid}"),
-                        serde_json::json!({
-                            "id": req_id,
-                            "name": name,
-                            "args": args.to_string(),
-                            "summary": tool_call_summary(name, args),
-                            "node_id": node.id,
-                            "node_label": node.label,
-                        }),
-                    );
-                    tokio::select! {
-                        _ = approval.notify.notified() => {},
-                        _ = cancelled(cancel) => {},
-                    }
-                    clear_tool_approval(&req_id);
-                    let _ = app.emit(
-                        &format!("chat://tool-approval/{sid}"),
-                        serde_json::json!({ "id": req_id, "node_id": node.id, "resolved": true }),
-                    );
-                    if cancel.load(Ordering::Relaxed) {
-                        return Err("Stopped by user".to_string());
-                    }
-                    if !approval.approved.load(Ordering::Relaxed) {
-                        if node.node_type == "review" && matches!(name.as_str(), "screenshot" | "query_screenshot") {
-                            return Ok("BLOCKED: User denied image verification; result is unverified.".into());
-                        }
-                        messages.push(serde_json::json!({
-                            "role": "tool",
-                            "tool_call_id": id,
-                            "content": "The user denied this tool call. Do not retry it; proceed without it or explain why the task cannot continue.",
-                        }));
-                        continue;
-                    }
+            if !approve_tool_call(app, flow_id, session_id, node, name, args, permission_mode, cancel).await? {
+                if node.node_type == "test" {
+                    return Ok("BLOCKED: User denied a Test tool call; no verification override can bypass tool denial.".into());
                 }
+                if node.node_type == "review" && matches!(name.as_str(), "screenshot" | "query_screenshot") {
+                    return Ok("BLOCKED: User denied image verification; result is unverified.".into());
+                }
+                messages.push(serde_json::json!({ "role": "tool", "tool_call_id": id,
+                    "content": "The user denied this tool call. Do not retry it; proceed without it or explain why the task cannot continue." }));
+                continue;
             }
             let current_chat_disabled = session_id.and_then(chat_disabled_tools);
             if !enabled_tool_names(Some(node), current_chat_disabled.as_deref(), !images.captures.is_empty()).iter().any(|t| t == name) {
@@ -3933,9 +4019,8 @@ async fn run_ai_step(
                 // Vision calls do not expose completion usage to this runner.
                 record_usage_coverage(session_id, None);
             }
-            // Test-only path guard: a test node may only write/edit test
-            // files. Enforced here (not just in the prompt) so production
-            // code can never be touched from a test node.
+            // Direct file tools use a conventional test-path heuristic;
+            // terminal commands are not sandboxed by this check.
             if node.node_type == "test" && matches!(name.as_str(), "write_file" | "edit_file") {
                 let path = args["path"].as_str().unwrap_or("");
                 if !is_test_path(path) {
@@ -3949,6 +4034,25 @@ async fn run_ai_step(
                         ),
                     }));
                     continue;
+                }
+            }
+            if name == "submit_coverage" {
+                let baseline = coverage_baseline.ok_or("Coverage baseline is unavailable")?;
+                let command = args["command"].as_str().unwrap_or("");
+                let reports: Vec<std::path::PathBuf> = args["report_paths"].as_array().into_iter().flatten()
+                    .filter_map(|value| value.as_str().map(std::path::PathBuf::from)).collect();
+                let mut outcome = test_coverage.submit(baseline, command, &reports, cancel).await;
+                ensure_running(cancel)?;
+                if matches!(outcome, coverage_gate::Outcome::Improve(_)) && test_coverage.exhausted() {
+                    outcome = test_coverage.pause(app, flow_id, session_id, node, cancel).await?;
+                }
+                match outcome {
+                    coverage_gate::Outcome::Approved(audit) => return Ok(format!("TESTS ADDED: {audit}")),
+                    coverage_gate::Outcome::Blocked(reason) => return Ok(reason),
+                    coverage_gate::Outcome::Improve(notice) => {
+                        messages.push(serde_json::json!({"role":"tool", "tool_call_id":id, "content":notice}));
+                        continue;
+                    }
                 }
             }
             let result = dispatch_tool(cancel, || execute_tool(name, args, session_id, images, vision_server)).await?;
@@ -3976,7 +4080,7 @@ async fn run_ai_step(
             if loop_prevention {
                 if let Some((fingerprint, occurrence)) = loop_guard.observe(name, args) {
                     let interruptions = loop_guard.interruptions + 1;
-                    if interruptions > LOOP_MAX_INTERRUPTIONS {
+                    if interruptions >= LOOP_MAX_INTERRUPTIONS {
                         return Err(format!(
                             "LOOP PREVENTION: \"{}\" kept repeating the same tool call \
                              ({}) after {LOOP_MAX_INTERRUPTIONS} interruptions; the node \
@@ -4000,7 +4104,7 @@ async fn run_ai_step(
                 // repeats consecutively.
                 if let Some(pattern) = loop_guard.detect_cycle() {
                     let interruptions = loop_guard.interruptions + 1;
-                    if interruptions > LOOP_MAX_INTERRUPTIONS {
+                    if interruptions >= LOOP_MAX_INTERRUPTIONS {
                         return Err(format!(
                             "LOOP PREVENTION: \"{}\" kept cycling through the same \
                              sequence of tool calls after {LOOP_MAX_INTERRUPTIONS} \
@@ -4023,6 +4127,7 @@ async fn run_ai_step(
         // A loop interruption restarts the node: inject the notice and skip
         // straight to the next model round.
         if let Some(notice) = loop_notice.take() {
+            complete_interrupted_tool_batch(&mut messages);
             messages.push(serde_json::json!({ "role": "user", "content": notice }));
             continue;
         }
@@ -4094,50 +4199,41 @@ async fn run_finish_step(
     let mut round_usage = None;
     let mut full_response = String::new();
     let mut stream = resp.bytes_stream();
-    let mut buffer = String::new();
-    'stream: while let Some(chunk) = model_io(cancel, "stream", stream.next()).await? {
+    let mut buffer = Vec::new();
+    while let Some(data) = next_model_event(cancel, &mut stream, &mut buffer, MODEL_IDLE_TIMEOUT).await? {
         if cancel.load(Ordering::Relaxed) {
             return Err("Stopped by user".to_string());
         }
-        let chunk = chunk.map_err(|e| format!("Stream error: {e}"))?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(pos) = buffer.find('\n') {
-            let line = buffer[..pos].trim().to_string();
-            buffer.drain(..=pos);
-            let Some(data) = line.strip_prefix("data: ") else { continue };
-            if data == "[DONE]" {
-                break 'stream;
-            }
-            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) else { continue };
-            if let Some(count) = parsed["usage"]["completion_tokens"].as_u64() { round_usage = Some(count); }
-            let Some(delta) = parsed
-                .get("choices")
-                .and_then(|c| c.as_array())
-                .and_then(|c| c.first())
-                .and_then(|c| c.get("delta"))
-                .and_then(|d| d.as_object())
-            else {
-                continue;
-            };
-            if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
-                if !content.is_empty() {
-                    full_response.push_str(content);
-                    let channel = match session_id {
-                        Some(sid) => {
-                            // Count streamed output toward the flow's stats.
-                            if let Ok(map) = FLOW_TOKEN_TOTALS.lock() {
-                                if let Some(m) = map.as_ref() {
-                                    if let Some(counter) = m.get(sid) {
-                                        counter.estimated.fetch_add(content.len() / 4, Ordering::Relaxed);
-                                    }
+        if data == "[DONE]" { break; }
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&data) else { continue };
+        if let Some(count) = parsed["usage"]["completion_tokens"].as_u64() { round_usage = Some(count); }
+        let Some(delta) = parsed
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("delta"))
+            .and_then(|d| d.as_object())
+        else {
+            continue;
+        };
+        if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
+            if !content.is_empty() {
+                full_response.push_str(content);
+                let channel = match session_id {
+                    Some(sid) => {
+                        // Count streamed output toward the flow's stats.
+                        if let Ok(map) = FLOW_TOKEN_TOTALS.lock() {
+                            if let Some(m) = map.as_ref() {
+                                if let Some(counter) = m.get(sid) {
+                                    counter.estimated.fetch_add(content.len() / 4, Ordering::Relaxed);
                                 }
                             }
-                            format!("chat://delta/{sid}")
                         }
-                        None => format!("flow://delta/{flow_id}"),
-                    };
-                    let _ = app.emit(&channel, serde_json::json!({ "content": content }));
-                }
+                        format!("chat://delta/{sid}")
+                    }
+                    None => format!("flow://delta/{flow_id}"),
+                };
+                let _ = app.emit(&channel, serde_json::json!({ "content": content }));
             }
         }
     }
@@ -4519,6 +4615,7 @@ async fn plan_tool_round(
         ensure_running(cancel)?;
         // A loop interruption restarts the round: inject the notice first.
         if let Some(notice) = loop_notice.take() {
+            complete_interrupted_tool_batch(messages);
             messages.push(serde_json::json!({ "role": "user", "content": notice }));
         }
         let raw = plan_model_round(
@@ -4593,7 +4690,7 @@ async fn plan_tool_round(
                 let req_id = prompt_request_id(flow_id, &node.id);
                 let waiter = set_instruction_proposal(&req_id);
                 let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::InstructionProposal };
-                let _ = app.emit(
+                app.emit(
                     &match session_id {
                         Some(sid) => format!("chat://instruction-proposal/{sid}"),
                         None => format!("flow://instruction-proposal/{flow_id}"),
@@ -4606,7 +4703,7 @@ async fn plan_tool_round(
                         "addition": addition,
                         "reason": reason,
                     }),
-                );
+                ).map_err(|error| format!("Failed to publish user prompt: {error}"))?;
                 tokio::select! {
                     _ = waiter.notify.notified() => {},
                     _ = cancelled(cancel) => {},
@@ -4665,7 +4762,7 @@ async fn plan_tool_round(
             if loop_prevention {
                 if let Some((fingerprint, occurrence)) = loop_guard.observe(name, args) {
                     let interruptions = loop_guard.interruptions + 1;
-                    if interruptions > LOOP_MAX_INTERRUPTIONS {
+                    if interruptions >= LOOP_MAX_INTERRUPTIONS {
                         return Err(format!(
                             "LOOP PREVENTION: \"{}\" kept repeating the same tool call \
                              ({}) after {LOOP_MAX_INTERRUPTIONS} interruptions; the node \
@@ -4689,7 +4786,7 @@ async fn plan_tool_round(
                 // repeats consecutively.
                 if let Some(pattern) = loop_guard.detect_cycle() {
                     let interruptions = loop_guard.interruptions + 1;
-                    if interruptions > LOOP_MAX_INTERRUPTIONS {
+                    if interruptions >= LOOP_MAX_INTERRUPTIONS {
                         return Err(format!(
                             "LOOP PREVENTION: \"{}\" kept cycling through the same \
                              sequence of tool calls after {LOOP_MAX_INTERRUPTIONS} \
@@ -4837,7 +4934,7 @@ async fn run_plan_step(
                 let req_id = prompt_request_id(flow_id, &node.id);
                 let waiter = set_plan_questions(&req_id);
                 let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::Questions };
-                let _ = app.emit(
+                app.emit(
                     &match session_id {
                         Some(sid) => format!("chat://plan-questions/{sid}"),
                         None => format!("flow://plan-questions/{flow_id}"),
@@ -4848,7 +4945,7 @@ async fn run_plan_step(
                         "node_label": node.label,
                         "questions": envelope.questions,
                     }),
-                );
+                ).map_err(|error| format!("Failed to publish user prompt: {error}"))?;
                 tokio::select! {
                     _ = waiter.notify.notified() => {},
                     _ = cancelled(cancel) => {},
@@ -4903,7 +5000,7 @@ async fn run_plan_step(
                     let req_id = prompt_request_id(flow_id, &node.id);
                     let waiter = set_plan_questions(&req_id);
                     let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::Questions };
-                    let _ = app.emit(
+                    app.emit(
                         &match session_id {
                             Some(sid) => format!("chat://plan-questions/{sid}"),
                             None => format!("flow://plan-questions/{flow_id}"),
@@ -4914,7 +5011,7 @@ async fn run_plan_step(
                             "node_label": node.label,
                             "questions": envelope.questions,
                         }),
-                    );
+                    ).map_err(|error| format!("Failed to publish user prompt: {error}"))?;
                     tokio::select! {
                         _ = waiter.notify.notified() => {},
                         _ = cancelled(cancel) => {},
@@ -4933,7 +5030,7 @@ async fn run_plan_step(
                 let req_id = prompt_request_id(flow_id, &node.id);
                 let waiter = set_plan_feedback(&req_id);
                 let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::PlanFeedback };
-                let _ = app.emit(
+                app.emit(
                     &match session_id {
                         Some(sid) => format!("chat://plan-feedback/{sid}"),
                         None => format!("flow://plan-feedback/{flow_id}"),
@@ -4944,7 +5041,7 @@ async fn run_plan_step(
                         "node_label": node.label,
                         "round": phase.round,
                     }),
-                );
+                ).map_err(|error| format!("Failed to publish user prompt: {error}"))?;
                 tokio::select! {
                     _ = waiter.notify.notified() => {},
                     _ = cancelled(cancel) => {},
@@ -4979,7 +5076,7 @@ async fn run_plan_step(
                 let req_id = prompt_request_id(flow_id, &node.id);
                 let waiter = set_plan_approval(&req_id);
                 let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::PlanApproval };
-                let _ = app.emit(
+                app.emit(
                     &match session_id {
                         Some(sid) => format!("chat://plan-approval/{sid}"),
                         None => format!("flow://plan-approval/{flow_id}"),
@@ -4991,7 +5088,7 @@ async fn run_plan_step(
                         "document": document,
                         "message": format!("Plan \"{}\": the agent proposes the design is complete — approve or reject.", node.label),
                     }),
-                );
+                ).map_err(|error| format!("Failed to publish user prompt: {error}"))?;
                 tokio::select! {
                     _ = waiter.notify.notified() => {},
                     _ = cancelled(cancel) => {},
@@ -5092,17 +5189,64 @@ was unavailable and fall back to whatever non-visual evidence you can gather."
          FINAL ANSWER FORMAT: after confirmation, end your turn with the final document \
          starting with the line \"REPRODUCED\" (or \"NOT_REPRODUCED\" if you could not \
          observe the reported problem at all). The flow verifies this marker; a missing \
-         marker stops the run unverified.\
+         marker or NOT_REPRODUCED stops the run unverified; never send an unobserved problem to a fix node.\
          {screenshot_note}\
          {INSTRUCTION_LEARNING_NOTE}\
          \n\nUser's instructions are as follows:\n{instructions}"
     )
 }
 
+fn finish_diagnosis(response: &str, confirmed: bool) -> Result<String, String> {
+    if !confirmed || diagnose_outcome(response) != DiagnoseOutcome::Reproduced {
+        return Err("BLOCKED: Diagnosis was not reproduced and confirmed; flow stopped unverified.".into());
+    }
+    Ok(response.to_string())
+}
+
+/// Shared chat permission gate; rechecks the live mode and per-tool lock on every call.
+#[allow(clippy::too_many_arguments)]
+async fn approve_tool_call(
+    app: &tauri::AppHandle, flow_id: &str, session_id: Option<&str>, node: &CanvasNode,
+    name: &str, args: &serde_json::Value, permission_mode: &AtomicU8, cancel: &AtomicBool,
+) -> Result<bool, String> {
+    ensure_running(cancel)?;
+    let forced_manual = session_id.and_then(chat_forced_manual_tools)
+        .is_some_and(|tools| tools.iter().any(|tool| tool == name));
+    let mode = permission_mode_from_code(permission_mode.load(Ordering::Relaxed));
+    let destructive = name == "write_file"
+        && args["path"].as_str().is_some_and(|path| std::path::Path::new(path).exists());
+    if !mode.prompts_everything() && !(mode.prompts_destructive() && destructive) && !forced_manual {
+        return Ok(true);
+    }
+    let Some(sid) = session_id else { return Ok(true) };
+    let req_id = prompt_request_id(flow_id, &node.id);
+    let approval = set_tool_approval(&req_id);
+    let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::Approval };
+    app.emit(&format!("chat://tool-approval/{sid}"), serde_json::json!({
+        "id": req_id, "name": name, "args": args.to_string(),
+        "summary": tool_call_summary(name, args), "node_id": node.id, "node_label": node.label,
+    })).map_err(|error| format!("Failed to publish user prompt: {error}"))?;
+    tokio::select! {
+        _ = approval.notify.notified() => {},
+        _ = cancelled(cancel) => {},
+    }
+    clear_tool_approval(&req_id);
+    let _ = app.emit(&format!("chat://tool-approval/{sid}"),
+        serde_json::json!({ "id": req_id, "node_id": node.id, "resolved": true }));
+    ensure_running(cancel)?;
+    Ok(approval.approved.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+pub(crate) async fn run_native_diagnose_test(app: &tauri::AppHandle, flow_id: &str, node: &CanvasNode, server: &str, cancel: &AtomicBool) -> Result<String, String> {
+    run_diagnose_step(app, flow_id, None, node, "fixture context", Some(server), None, None,
+        cancel, &AtomicU8::new(2), &mut ImageContext::default(), &mut None).await
+}
+
 /// Run the Diagnose node: a tool-using AI round that reproduces the reported
 /// problem, produces the bug design document, and gates on user confirmation
-/// via request_user_confirmation. Returns the confirmed document (empty when
-/// the node produced none).
+/// via request_user_confirmation. Only a reproduced, confirmed final document
+/// is returned; unavailable or unconfirmed diagnoses stop the flow.
 #[allow(clippy::too_many_arguments)]
 async fn run_diagnose_step(
     app: &tauri::AppHandle,
@@ -5114,8 +5258,13 @@ async fn run_diagnose_step(
     prev_node: Option<&CanvasNode>,
     next_node: Option<&CanvasNode>,
     cancel: &AtomicBool,
-    _reported_usage: &mut Option<u64>,
+    permission_mode: &AtomicU8,
+    images: &mut ImageContext,
+    reported_usage: &mut Option<u64>,
 ) -> Result<String, String> {
+    images.verified_this_step = false;
+    images.error = None;
+    let vision_server = (node.screenshot == Some(true)).then_some(node.server.as_deref()).flatten();
     let target = match server_override.filter(|s| !s.is_empty()) {
         Some(name) => name.to_string(),
         None => crate::server::load_default_server_name()
@@ -5144,10 +5293,7 @@ async fn run_diagnose_step(
         serde_json::json!({ "role": "system", "content": system }),
         serde_json::json!({ "role": "user", "content": prompt }),
     ];
-    let chat_disabled: Option<Vec<String>> = session_id.and_then(chat_disabled_tools);
-    // Diagnose nodes can use screenshot tools when the node has screenshot enabled.
-    let has_screenshot = node.screenshot == Some(true);
-    let tools = agent_tools(Some(node), chat_disabled.as_deref(), has_screenshot);
+    images.preferred_server = Some(target.clone());
     let narration = |app: &tauri::AppHandle, message: String| {
         manager_narration(app, flow_id, session_id, node, message);
     };
@@ -5156,9 +5302,8 @@ async fn run_diagnose_step(
     // Tool rounds: the node explores, reproduces, and drafts the document.
     // The request_user_confirmation call inside the tool loop blocks until the
     // user confirms or redirects; its verdict is fed back as the tool result.
-    let mut document = String::new();
     let mut confirmed = false;
-    let max_rounds = crate::server::load_settings().max_tool_calls_per_node.max(1) as usize;
+    let mut max_rounds = crate::server::load_settings().max_tool_calls_per_node.max(1) as usize;
     let mut round = 0usize;
     // Loop prevention: this node's own monitor, independent of every other
     // node and flow. Off by default; enabled in Settings.
@@ -5171,17 +5316,24 @@ async fn run_diagnose_step(
         ensure_running(cancel)?;
         // A loop interruption restarts the node: inject the notice first.
         if let Some(notice) = loop_notice.take() {
+            complete_interrupted_tool_batch(&mut messages);
             messages.push(serde_json::json!({ "role": "user", "content": notice }));
         }
-        if round >= max_rounds {
+        if round >= max_rounds && !confirmed {
             // Budget exhausted without confirmation: stop unverified rather
             // than proceeding on an unconfirmed diagnosis.
-            return Err(format!(
-                "BLOCKED: Diagnose \"{}\" exhausted its tool budget without user confirmation; \
-                 the diagnosis is unverified.",
-                node.label
-            ));
+            let reason = format!("BLOCKED: Diagnose \"{}\" exhausted its tool budget without user confirmation; the diagnosis is unverified.", node.label);
+            match coverage_gate::pause_quality(app, flow_id, session_id, node, &reason, cancel).await? {
+                coverage_gate::QualityDecision::AcceptUnverified => return Ok(coverage_gate::accepted_quality(node, &reason, flow_id)),
+                coverage_gate::QualityDecision::Stop => return Err(reason),
+                coverage_gate::QualityDecision::Retry(count) => {
+                    max_rounds = round + count;
+                    messages.push(serde_json::json!({"role":"user", "content":format!("User explicitly granted {count} more diagnosis verification rounds. Confirmation is still required; do not claim a reproduced diagnosis without evidence.")}));
+                }
+            }
         }
+        let chat_disabled = session_id.and_then(chat_disabled_tools);
+        let tools = agent_tools(Some(node), chat_disabled.as_deref(), !images.captures.is_empty());
         let mut body = serde_json::json!({
             "model": model_id,
             "messages": messages,
@@ -5203,46 +5355,47 @@ async fn run_diagnose_step(
             return Err(format!("Model error {status}: {text}"));
         }
         let mut full_response = String::new();
+        let mut round_usage = None;
         let mut tool_calls: Vec<(String, String, serde_json::Value)> = Vec::new();
         let mut stream = resp.bytes_stream();
-        let mut buffer = String::new();
+        let mut buffer = Vec::new();
         let mut arg_buffers: std::collections::HashMap<u32, (String, String, String)> =
             std::collections::HashMap::new();
-        'stream: while let Some(chunk) = model_io(cancel, "stream", stream.next()).await? {
+        while let Some(data) = next_model_event(cancel, &mut stream, &mut buffer, MODEL_IDLE_TIMEOUT).await? {
             if cancel.load(Ordering::Relaxed) {
                 return Err("Stopped by user".to_string());
             }
-            let chunk = chunk.map_err(|e| format!("Stream error: {e}"))?;
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
-            while let Some(pos) = buffer.find('\n') {
-                let line = buffer[..pos].trim().to_string();
-                buffer.drain(..=pos);
-                let Some(data) = line.strip_prefix("data: ") else { continue };
-                if data == "[DONE]" { break 'stream; }
-                let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) else { continue };
-                let Some(delta) = parsed.get("choices").and_then(|c| c.as_array()).and_then(|c| c.first()).and_then(|c| c.get("delta")).and_then(|d| d.as_object()) else { continue };
-                if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
-                    if !content.is_empty() {
-                        full_response.push_str(content);
-                        let channel = match session_id {
-                            Some(sid) => format!("chat://delta/{sid}"),
-                            None => format!("flow://delta/{flow_id}"),
-                        };
-                        let _ = app.emit(&channel, serde_json::json!({ "content": content, "node_id": node.id }));
-                    }
+            if data == "[DONE]" { break; }
+            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&data) else { continue };
+            if let Some(usage) = parsed["usage"]["completion_tokens"].as_u64() {
+                round_usage = Some(usage);
+            }
+            let Some(delta) = parsed.get("choices").and_then(|c| c.as_array()).and_then(|c| c.first()).and_then(|c| c.get("delta")).and_then(|d| d.as_object()) else { continue };
+            if let Some(content) = delta.get("content").and_then(|v| v.as_str()) {
+                if !content.is_empty() {
+                    full_response.push_str(content);
+                    let channel = match session_id {
+                        Some(sid) => format!("chat://delta/{sid}"),
+                        None => format!("flow://delta/{flow_id}"),
+                    };
+                    let _ = app.emit(&channel, serde_json::json!({ "content": content, "node_id": node.id }));
                 }
-                if let Some(calls) = delta.get("tool_calls").and_then(|t| t.as_array()) {
-                    for call in calls {
-                        let idx = call.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                        let entry = arg_buffers.entry(idx).or_insert_with(|| (String::new(), String::new(), String::new()));
-                        if let Some(id) = call.get("id").and_then(|v| v.as_str()) { entry.0 = id.to_string(); }
-                        if let Some(name) = call.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()) { entry.1 = name.to_string(); }
-                        if let Some(args) = call.get("function").and_then(|f| f.get("arguments")).and_then(|v| v.as_str()) { entry.2.push_str(args); }
-                    }
+            }
+            if let Some(calls) = delta.get("tool_calls").and_then(|t| t.as_array()) {
+                for call in calls {
+                    let idx = call.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+                    let entry = arg_buffers.entry(idx).or_insert_with(|| (String::new(), String::new(), String::new()));
+                    if let Some(id) = call.get("id").and_then(|v| v.as_str()) { entry.0 = id.to_string(); }
+                    if let Some(name) = call.get("function").and_then(|f| f.get("name")).and_then(|v| v.as_str()) { entry.1 = name.to_string(); }
+                    if let Some(args) = call.get("function").and_then(|f| f.get("arguments")).and_then(|v| v.as_str()) { entry.2.push_str(args); }
                 }
             }
         }
-        for (_, (id, name, args)) in arg_buffers {
+        add_completion_usage(reported_usage, round_usage);
+        record_usage_coverage(session_id, round_usage);
+        let mut ordered_calls: Vec<_> = arg_buffers.into_iter().collect();
+        ordered_calls.sort_by_key(|(index, _)| *index);
+        for (_, (id, name, args)) in ordered_calls {
             let parsed: serde_json::Value = serde_json::from_str(&args).unwrap_or(serde_json::json!({}));
             tool_calls.push((id, name, parsed));
         }
@@ -5250,11 +5403,21 @@ async fn run_diagnose_step(
             // No tool calls: the node finished talking. If it produced a
             // document but never asked for confirmation, nudge it once; if it
             // still does not confirm, stop unverified.
-            if !full_response.trim().is_empty() && document.is_empty() {
-                document = full_response.clone();
-            }
-            if document.is_empty() || confirmed {
-                return Ok(document);
+            if full_response.trim().is_empty() || confirmed || diagnose_outcome(&full_response) == DiagnoseOutcome::NotReproduced {
+                if confirmed && diagnose_outcome(&full_response) == DiagnoseOutcome::Reproduced {
+                    return finish_diagnosis(&full_response, confirmed);
+                }
+                let reason = format!("BLOCKED: Diagnosis was not reproduced and confirmed. Original response: {full_response}");
+                match coverage_gate::pause_quality(app, flow_id, session_id, node, &reason, cancel).await? {
+                    coverage_gate::QualityDecision::AcceptUnverified => return Ok(coverage_gate::accepted_quality(node, &reason, flow_id)),
+                    coverage_gate::QualityDecision::Stop => return Err(reason),
+                    coverage_gate::QualityDecision::Retry(count) => {
+                        max_rounds = round + count;
+                        messages.push(serde_json::json!({"role":"assistant", "content":full_response}));
+                        messages.push(serde_json::json!({"role":"user", "content":format!("User explicitly granted {count} more verification rounds. Reproduce and request confirmation; acceptance of another requirement is not confirmation of this diagnosis.")}));
+                        continue;
+                    }
+                }
             }
             messages.push(serde_json::json!({ "role": "assistant", "content": full_response }));
             messages.push(serde_json::json!({
@@ -5264,6 +5427,9 @@ async fn run_diagnose_step(
             }));
             round += 1;
             continue;
+        }
+        if round >= max_rounds {
+            return Err(format!("BLOCKED: Diagnose \"{}\" exhausted its tool budget before producing a final confirmed document.", node.label));
         }
         round += 1;
         let mut assistant_msg = serde_json::json!({ "role": "assistant", "content": full_response });
@@ -5276,6 +5442,15 @@ async fn run_diagnose_step(
         messages.push(assistant_msg);
         for (id, name, args) in &tool_calls {
             ensure_running(cancel)?;
+            let current_chat_disabled = session_id.and_then(chat_disabled_tools);
+            if !enabled_tool_names(Some(node), current_chat_disabled.as_deref(), !images.captures.is_empty())
+                .iter().any(|enabled| enabled == name) {
+                messages.push(serde_json::json!({
+                    "role": "tool", "tool_call_id": id,
+                    "content": "This tool is not enabled for this node.",
+                }));
+                continue;
+            }
             if name == "request_user_confirmation" {
                 let message = args["message"].as_str().unwrap_or("").trim().to_string();
                 if message.is_empty() {
@@ -5289,7 +5464,7 @@ async fn run_diagnose_step(
                 let req_id = prompt_request_id(flow_id, &node.id);
                 let waiter = set_user_confirmation(&req_id);
                 let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::UserConfirmation };
-                let _ = app.emit(
+                app.emit(
                     &match session_id {
                         Some(sid) => format!("chat://user-confirmation/{sid}"),
                         None => format!("flow://user-confirmation/{flow_id}"),
@@ -5297,15 +5472,12 @@ async fn run_diagnose_step(
                     serde_json::json!({
                         "id": req_id, "node_id": node.id, "node_label": node.label, "message": message,
                     }),
-                );
+                ).map_err(|error| format!("Failed to publish user prompt: {error}"))?;
                 tokio::select! {
                     _ = waiter.notify.notified() => {},
                     _ = cancelled(cancel) => {},
                 }
                 clear_user_confirmations(&req_id);
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("Stopped by user".to_string());
-                }
                 let (approved, feedback) = waiter.verdict.lock().ok().and_then(|slot| slot.clone()).unwrap_or((false, None));
                 let _ = app.emit(
                     &match session_id {
@@ -5314,6 +5486,7 @@ async fn run_diagnose_step(
                     },
                     serde_json::json!({ "id": req_id, "node_id": node.id, "resolved": true, "approved": approved }),
                 );
+                ensure_running(cancel)?;
                 if approved {
                     narration(app, format!("Diagnose \"{}\": reproduction confirmed — the bug document is now the source of truth downstream.", node.label));
                     confirmed = true;
@@ -5322,6 +5495,7 @@ async fn run_diagnose_step(
                         "content": "The user CONFIRMED this is the problem. Your bug design document is now the authoritative source of truth for every downstream node. End your turn with the final document, starting with the line \"REPRODUCED\" so the flow can verify the diagnosis was confirmed.",
                     }));
                 } else {
+                    confirmed = false;
                     narration(app, format!("Diagnose \"{}\": user redirected — re-diagnosing.", node.label));
                     messages.push(serde_json::json!({
                         "role": "tool", "tool_call_id": id,
@@ -5350,7 +5524,7 @@ async fn run_diagnose_step(
                 let req_id = prompt_request_id(flow_id, &node.id);
                 let waiter = set_instruction_proposal(&req_id);
                 let _pending = PendingPrompt { id: req_id.clone(), kind: PromptKind::InstructionProposal };
-                let _ = app.emit(
+                app.emit(
                     &match session_id {
                         Some(sid) => format!("chat://instruction-proposal/{sid}"),
                         None => format!("flow://instruction-proposal/{flow_id}"),
@@ -5359,15 +5533,12 @@ async fn run_diagnose_step(
                         "id": req_id, "node_id": node.id, "node_label": node.label,
                         "target_node_id": target_id, "addition": addition, "reason": reason,
                     }),
-                );
+                ).map_err(|error| format!("Failed to publish user prompt: {error}"))?;
                 tokio::select! {
                     _ = waiter.notify.notified() => {},
                     _ = cancelled(cancel) => {},
                 }
                 clear_instruction_proposals(&req_id);
-                if cancel.load(Ordering::Relaxed) {
-                    return Err("Stopped by user".to_string());
-                }
                 let (approved, feedback) = waiter.verdict.lock().ok().and_then(|slot| slot.clone()).unwrap_or((false, None));
                 let _ = app.emit(
                     &match session_id {
@@ -5376,6 +5547,7 @@ async fn run_diagnose_step(
                     },
                     serde_json::json!({ "id": req_id, "node_id": node.id, "resolved": true, "approved": approved }),
                 );
+                ensure_running(cancel)?;
                 let content = match (approved, feedback) {
                     (true, Some(extra)) => {
                         let combined = format!("{addition}\n\n{extra}");
@@ -5407,7 +5579,7 @@ async fn run_diagnose_step(
             }
             // Regular tool: execute through the shared engine.
             let current_chat_disabled = session_id.and_then(chat_disabled_tools);
-            let enabled_tools = enabled_tool_names(Some(node), current_chat_disabled.as_deref(), false);
+            let enabled_tools = enabled_tool_names(Some(node), current_chat_disabled.as_deref(), !images.captures.is_empty());
             if !enabled_tools.iter().any(|t| t == name) {
                 messages.push(serde_json::json!({
                     "role": "tool", "tool_call_id": id,
@@ -5415,10 +5587,24 @@ async fn run_diagnose_step(
                 }));
                 continue;
             }
+            if !approve_tool_call(app, flow_id, session_id, node, name, args, permission_mode, cancel).await? {
+                messages.push(serde_json::json!({ "role": "tool", "tool_call_id": id,
+                    "content": "The user denied this tool call. Do not retry it; explain any verification limitation." }));
+                continue;
+            }
+            let current_chat_disabled = session_id.and_then(chat_disabled_tools);
+            if !enabled_tool_names(Some(node), current_chat_disabled.as_deref(), !images.captures.is_empty())
+                .iter().any(|enabled| enabled == name) {
+                messages.push(serde_json::json!({ "role": "tool", "tool_call_id": id,
+                    "content": "Tool is no longer enabled." }));
+                continue;
+            }
             let activity = format!("Running tool {name}…");
             emit_tool_activity(app, flow_id, session_id, node, &activity);
-            let mut diag_images = ImageContext::default();
-            let result = dispatch_tool(cancel, || execute_tool(name, args, session_id, &mut diag_images, None)).await?;
+            if matches!(name.as_str(), "screenshot" | "query_screenshot") {
+                record_usage_coverage(session_id, None);
+            }
+            let result = dispatch_tool(cancel, || execute_tool(name, args, session_id, images, vision_server)).await?;
             messages.push(serde_json::json!({
                 "role": "tool", "tool_call_id": id, "content": result,
             }));
@@ -5427,7 +5613,7 @@ async fn run_diagnose_step(
             if loop_prevention {
                 if let Some((fingerprint, occurrence)) = loop_guard.observe(name, args) {
                     let interruptions = loop_guard.interruptions + 1;
-                    if interruptions > LOOP_MAX_INTERRUPTIONS {
+                    if interruptions >= LOOP_MAX_INTERRUPTIONS {
                         return Err(format!(
                             "LOOP PREVENTION: \"{}\" kept repeating the same tool call \
                              ({}) after {LOOP_MAX_INTERRUPTIONS} interruptions; the node \
@@ -5451,7 +5637,7 @@ async fn run_diagnose_step(
                 // repeats consecutively.
                 if let Some(pattern) = loop_guard.detect_cycle() {
                     let interruptions = loop_guard.interruptions + 1;
-                    if interruptions > LOOP_MAX_INTERRUPTIONS {
+                    if interruptions >= LOOP_MAX_INTERRUPTIONS {
                         return Err(format!(
                             "LOOP PREVENTION: \"{}\" kept cycling through the same \
                              sequence of tool calls after {LOOP_MAX_INTERRUPTIONS} \
@@ -5474,8 +5660,8 @@ async fn run_diagnose_step(
     }
 }
 
-/// Pick the next node after a decision node: match the AI's reply against
-/// outgoing edge labels; fall back to the first outgoing edge.
+/// Match whole edge labels, preferring a leading verdict over its explanation.
+/// Preserve the first outgoing edge as the fallback when no label matches.
 fn route_decision(flow: &Flow, node_id: &str, response: &str) -> Option<String> {
     let outgoing: Vec<&CanvasEdge> = flow
         .edges
@@ -5483,14 +5669,18 @@ fn route_decision(flow: &Flow, node_id: &str, response: &str) -> Option<String> 
         .filter(|e| e.from == node_id)
         .collect();
     let answer = response.trim().to_lowercase();
-    outgoing
-        .iter()
-        .find(|e| {
-            e.label
-                .as_deref()
-                .map(|l| answer.contains(&l.to_lowercase()))
-                .unwrap_or(false)
+    let matches_label = |label: &str, leading: bool| {
+        let label = label.trim().to_lowercase();
+        !label.is_empty() && answer.match_indices(&label).any(|(index, _)| {
+            let before = &answer[..index];
+            let after = &answer[index + label.len()..];
+            (!leading || index == 0)
+                && before.chars().next_back().is_none_or(|c| !c.is_alphanumeric() && c != '_')
+                && after.chars().next().is_none_or(|c| !c.is_alphanumeric() && c != '_')
         })
+    };
+    outgoing.iter().find(|e| e.label.as_deref().is_some_and(|l| matches_label(l, true)))
+        .or_else(|| outgoing.iter().find(|e| e.label.as_deref().is_some_and(|l| matches_label(l, false))))
         .or_else(|| outgoing.first())
         .map(|e| e.to.clone())
 }
@@ -5568,7 +5758,8 @@ fn parallel_join(flow: &Flow, starts: &[String]) -> Result<String, String> {
         if active.contains(id) { return Err(format!("Flow revisits node {id} — possible loop")); }
         if !seen.insert(id.into()) { return Ok(()); }
         let node = flow.nodes.iter().find(|node| node.id == id).ok_or_else(|| format!("Unknown node: {id}"))?;
-        let next: Vec<_> = flow.edges.iter().filter(|edge| edge.from == id).collect();
+        let next: Vec<_> = flow.edges.iter()
+            .filter(|edge| edge.from == id && !crate::canvas::edge_is_fallback(edge)).collect();
         if node.node_type == "output" || next.is_empty() {
             return Err(format!("Parallel route from {id} can skip designated join {join}"));
         }
@@ -5584,12 +5775,49 @@ fn parallel_join(flow: &Flow, starts: &[String]) -> Result<String, String> {
         if seen.iter().any(|id| occupied.contains(id)) {
             return Err("Unsupported overlapping parallel branch regions before the join".into());
         }
+        for edge in flow.edges.iter().filter(|edge| crate::canvas::edge_is_fallback(edge)
+            && seen.contains(&edge.from)) {
+            if !seen.contains(&edge.to) {
+                return Err(format!("Fallback edge {} escapes its parallel branch before join {join}", edge.id));
+            }
+        }
         occupied.extend(seen);
     }
     Ok(join)
 }
 
 fn preflight_graph(flow: &Flow) -> Result<(), String> {
+    let mut node_ids = HashSet::new();
+    for node in &flow.nodes {
+        if node.id.trim().is_empty() || !node_ids.insert(node.id.as_str()) {
+            return Err(format!("Flow has an empty or duplicate node ID: {}", node.id));
+        }
+        if !matches!(node.node_type.as_str(), "input" | "plan" | "diagnose" | "step" | "decision" | "review" | "test" | "output") {
+            return Err(format!("Unknown node type {} at node {}", node.node_type, node.id));
+        }
+        if node.node_type == "test" && node.coverage_threshold.is_some_and(|threshold| threshold > 100) {
+            return Err(format!("Test node {} coverage threshold must be between 0 and 100", node.id));
+        }
+    }
+    let mut edge_ids = HashSet::new();
+    let mut routes = HashSet::new();
+    let mut fallback_sources = HashSet::new();
+    for edge in &flow.edges {
+        if edge.id.trim().is_empty() || !edge_ids.insert(edge.id.as_str()) {
+            return Err(format!("Flow has an empty or duplicate edge ID: {}", edge.id));
+        }
+        if !node_ids.contains(edge.from.as_str()) || !node_ids.contains(edge.to.as_str()) {
+            return Err(format!("Edge {} points at an unknown node: {} -> {}", edge.id, edge.from, edge.to));
+        }
+        let fallback = crate::canvas::edge_is_fallback(edge);
+        if !routes.insert((&edge.from, &edge.to, edge.label.as_deref().unwrap_or("").trim().to_lowercase(), fallback)) {
+            return Err(format!("Flow has duplicate routes from {} to {}", edge.from, edge.to));
+        }
+        if fallback && !fallback_sources.insert(edge.from.as_str()) {
+            return Err(format!("Test node {} has multiple fallback edges", edge.from));
+        }
+    }
+    crate::canvas::validate_fallback_edges(flow)?;
     let mut seen = HashSet::new();
     let mut active = HashSet::new();
     fn visit(flow: &Flow, id: &str, seen: &mut HashSet<String>, active: &mut HashSet<String>) -> Result<(), String> {
@@ -5604,6 +5832,9 @@ fn preflight_graph(flow: &Flow) -> Result<(), String> {
             .filter(|edge| edge.from == id && !crate::canvas::edge_is_fallback(edge))
             .map(|edge| edge.to.clone())
             .collect();
+        if starts.is_empty() {
+            return Err(format!("Flow dead-ends at node {} before reaching Finish", node.id));
+        }
         if node.node_type != "decision" && starts.len() > 1 { parallel_join(flow, &starts)?; }
         for next in starts { visit(flow, &next, seen, active)?; }
         active.remove(id);
@@ -5617,15 +5848,18 @@ fn clear_retry_region(flow: &Flow, target: &str, review: &str, visited: &mut Has
     let mut pending = vec![target.to_string()];
     let mut seen = HashSet::new();
     while let Some(id) = pending.pop() {
-        if id == review || !seen.insert(id.clone()) { continue; }
+        if !seen.insert(id.clone()) { continue; }
         visited.remove(&id);
-        pending.extend(flow.edges.iter().filter(|edge| edge.from == id).map(|edge| edge.to.clone()));
+        if id == review { continue; }
+        pending.extend(flow.edges.iter()
+            .filter(|edge| edge.from == id && !crate::canvas::edge_is_fallback(edge))
+            .map(|edge| edge.to.clone()));
     }
 }
 
-/// Execute a flow: walk the graph from the Start node, running each node
-/// through the AI until an output node is reached, the graph dead-ends, or
-/// the step limit / cancellation kicks in.
+/// Execute a validated flow from Start through Finish. Reachable dead ends,
+/// malformed routes, unsupported parallel overlaps, and cycles fail before
+/// any model work; runtime retries remain bounded by the step limit.
 ///
 /// `user_message` injects the user's input as initial context for the flow;
 /// `session_id` switches emission to `chat://` channels (chat mode) instead
@@ -5803,13 +6037,14 @@ fn dispatch_after(
     if node.node_type == "decision" {
         return Ok(NextDispatch::Next(route_decision(flow, &node.id, response)));
     }
-    if node.node_type == "diagnose" {
+    let accepted_quality_exception = coverage_gate::consume_exception(node, response);
+    if node.node_type == "diagnose" && !accepted_quality_exception {
         // An unverified diagnosis must never silently proceed to the fix.
-        if diagnose_outcome(response) == DiagnoseOutcome::Unverified {
+        if diagnose_outcome(response) != DiagnoseOutcome::Reproduced {
             return Ok(NextDispatch::StopUnverified);
         }
     }
-    if node.node_type == "review" {
+    if node.node_type == "review" && !accepted_quality_exception {
         match review_action(node, response, previous, retries, visited)? {
             ReviewAction::Retry(target) => {
                 clear_retry_region(flow, &target, &node.id, visited);
@@ -5818,6 +6053,9 @@ fn dispatch_after(
             ReviewAction::StopUnverified => return Ok(NextDispatch::StopUnverified),
             ReviewAction::Continue => {}
         }
+    }
+    if node.node_type == "test" && test_outcome(response) == TestOutcome::Blocked {
+        return Ok(NextDispatch::StopUnverified);
     }
     if node.node_type == "test" && test_outcome(response) == TestOutcome::Defect {
         // Confidence-based routing: an obvious defect takes the fallback
@@ -5895,6 +6133,12 @@ trait BranchExecutor: Send + Sync + Sized {
         })
     }
 
+    fn exhausted_review<'a>(
+        &'a self, _node: &'a CanvasNode, response: String, _retries: &'a mut ReviewRetries,
+    ) -> futures::future::BoxFuture<'a, Result<String, String>> {
+        Box::pin(async move { Ok(response) })
+    }
+
     fn execute<'a>(
         &'a mut self,
         node: &'a CanvasNode,
@@ -5920,6 +6164,7 @@ struct BranchCtx<'a> {
     images: ImageContext,
     usage: Option<u64>,
     scope: ManagerScope,
+    coverage_baseline: Option<Arc<crate::coverage::CoverageBaseline>>,
 }
 
 impl BranchExecutor for BranchCtx<'_> {
@@ -5928,7 +6173,7 @@ impl BranchExecutor for BranchCtx<'_> {
             app: self.app, flow_id: self.flow_id, session_id: self.session_id,
             cancel: self.cancel, permission_mode: self.permission_mode,
             server_override: self.server_override, images: ImageContext::default(), usage: None,
-            scope: self.scope.clone(),
+            scope: self.scope.clone(), coverage_baseline: self.coverage_baseline.clone(),
         }
     }
 
@@ -5957,6 +6202,12 @@ impl BranchExecutor for BranchCtx<'_> {
                 &request, &target, self.cancel, &mut self.usage).await?;
             Ok(text)
         })
+    }
+
+    fn exhausted_review<'a>(
+        &'a self, node: &'a CanvasNode, response: String, retries: &'a mut ReviewRetries,
+    ) -> futures::future::BoxFuture<'a, Result<String, String>> {
+        Box::pin(gate_exhausted_review(self.app, self.flow_id, self.session_id, node, response, retries, self.cancel))
     }
 
     fn execute<'a>(
@@ -5988,7 +6239,8 @@ impl BranchExecutor for BranchCtx<'_> {
                 ).await?,
                 "diagnose" => run_diagnose_step(
                     self.app, self.flow_id, self.session_id, node, context,
-                    self.server_override, previous, next, self.cancel, &mut self.usage,
+                    target.as_deref(), previous, next, self.cancel, self.permission_mode,
+                    &mut self.images, &mut self.usage,
                 ).await?,
                 "output" => run_finish_step(
                     self.app, self.flow_id, self.session_id, node, context,
@@ -5999,6 +6251,7 @@ impl BranchExecutor for BranchCtx<'_> {
                     target.as_deref(), previous, next, self.cancel, brief.as_deref(),
                     self.permission_mode, &mut self.images, &mut self.usage,
                     next.is_some_and(|n| n.node_type == "test"),
+                    self.coverage_baseline.as_deref(),
                 ).await?,
             };
             let _ = self.app.emit(
@@ -6013,6 +6266,15 @@ impl BranchExecutor for BranchCtx<'_> {
             Ok(response)
         })
     }
+}
+
+fn branch_result_context(step: &FlowStepResult) -> String {
+    let detail = if step.node_type == "diagnose" && diagnose_outcome(&step.response) == DiagnoseOutcome::Reproduced {
+        confirmed_bug_document_context(&step.response)
+    } else {
+        coverage_gate::public_audit(step.response.trim())
+    };
+    format!("Step \"{}\": {}", step.node_label, detail)
 }
 
 /// Walk a branch up to (but never including) the shared join. The executor
@@ -6043,9 +6305,7 @@ fn walk_branch<'a, E: BranchExecutor>(
                 return Err("Flow was stopped".into());
             }
             if current_id == join_id {
-                let output = steps.iter().map(|s: &FlowStepResult|
-                    format!("Step \"{}\": {}", s.node_label, s.response.trim())
-                ).collect::<Vec<_>>().join("\n");
+                let output = steps.iter().map(branch_result_context).collect::<Vec<_>>().join("\n");
                 return Ok((steps, output));
             }
             if steps.len() >= MAX_STEPS || visited.len() >= MAX_STEPS {
@@ -6066,6 +6326,7 @@ fn walk_branch<'a, E: BranchExecutor>(
                         format!("BLOCKED: Review unavailable; result unverified: {e}")
                     } else { e }
                 })?;
+            let response = executor.exhausted_review(node, response, &mut retries).await?;
             steps.push(FlowStepResult {
                 node_id: node.id.clone(), node_label: node.label.clone(),
                 node_type: node.node_type.clone(), agent: node.agent.clone().unwrap_or_else(|| "main".into()),
@@ -6074,7 +6335,7 @@ fn walk_branch<'a, E: BranchExecutor>(
             if !context.is_empty() { context.push('\n'); }
             let detail = match node.node_type.as_str() {
                 "plan" => plan_context_detail(&response),
-                _ => response.trim().to_string(),
+                _ => coverage_gate::public_audit(response.trim()),
             };
             context.push_str(&format!("Step \"{}\": {}", node.label, detail));
             // The approved design document is the authoritative shared
@@ -6086,18 +6347,19 @@ fn walk_branch<'a, E: BranchExecutor>(
             }
             // Document precedence: a confirmed bug design document from a
             // Diagnose node is the source of truth for everything downstream.
-            if node.node_type == "diagnose" && !response.is_empty() {
+            if node.node_type == "diagnose" && diagnose_outcome(&response) == DiagnoseOutcome::Reproduced {
                 if !context.is_empty() { context.push('\n'); }
                 context.push_str(&confirmed_bug_document_context(&response));
             }
             if node.node_type == "output" {
-                let output = steps.iter().map(|s| format!("Step \"{}\": {}", s.node_label, s.response.trim()))
+                let output = steps.iter().map(branch_result_context)
                     .collect::<Vec<_>>().join("\n");
                 return Ok((steps, output));
             }
             match dispatch_after(flow, node, &response, prev_id.as_deref(), &mut retries, &mut test_retries, &mut visited)? {
                 NextDispatch::StopUnverified => {
-                    return Err(format!("BLOCKED: Review unverified; flow stopped.\n{response}"));
+                    return Err(format!("BLOCKED: {} unverified; flow stopped.\n{response}",
+                        if node.node_type == "test" { "Test" } else if node.node_type == "diagnose" { "Diagnosis" } else { "Review" }));
                 }
                 NextDispatch::Fallback(target) => {
                     current_id = target;
@@ -6197,6 +6459,7 @@ async fn run_flow_inner(
     permission_mode: &AtomicU8,
     reported_completion: &mut Option<u64>,
 ) -> Result<FlowRunResult, String> {
+    let _quality_receipts = coverage_gate::ExceptionScope(flow_id.to_string());
     let store = crate::canvas::load_store()?;
     let flow = store
         .flows
@@ -6212,6 +6475,14 @@ async fn run_flow_inner(
 
     preflight_graph(flow)?;
     crate::canvas::validate_fallback_edges(flow)?;
+
+    // Fix the original Git revision before any Step runs. Pre-existing staged,
+    // unstaged and untracked source changes are intentionally part of the delta.
+    let coverage_baseline = if flow.nodes.iter().any(|node| node.node_type == "test") {
+        let repo = session_id.and_then(chat_repo).ok_or("BLOCKED: A Test flow requires a bound repository before work starts")?;
+        Some(Arc::new(crate::coverage::capture_baseline(&repo.path)?))
+    } else { None };
+
 
     // Locate the Start node.
     let start = flow
@@ -6446,9 +6717,10 @@ async fn run_flow_inner(
                 .iter()
                 .find(|e| e.from == node.id && !crate::canvas::edge_is_fallback(e))
                 .and_then(|e| node_by_id.get(e.to.as_str()).copied());
+            let target = worker_server(node, server_override);
             let response = run_diagnose_step(
-                app, flow_id, session_id, node, &manager_scope.step_context(node, &context), server_override,
-                prev_node, next_node, cancel, reported_completion,
+                app, flow_id, session_id, node, &manager_scope.step_context(node, &context), target.as_deref(),
+                prev_node, next_node, cancel, permission_mode, &mut images, reported_completion,
             ).await?;
             let _ = app.emit(
                 &match session_id {
@@ -6465,10 +6737,10 @@ async fn run_flow_inner(
                 response: response.clone(), parallel_group: None,
             });
             if !context.is_empty() { context.push('\n'); }
-            context.push_str(&format!("Step \"{}\": {}", node.label, if response.is_empty() { "(no diagnosis produced)".to_string() } else { "bug design document produced and confirmed".to_string() }));
+            context.push_str(&format!("Step \"{}\": {}", node.label, coverage_gate::public_audit(&response)));
             // Document precedence: the confirmed bug document is the
             // authoritative source of truth for everything downstream.
-            if !response.is_empty() {
+            if diagnose_outcome(&response) == DiagnoseOutcome::Reproduced {
                 if !context.is_empty() { context.push('\n'); }
                 context.push_str(&confirmed_bug_document_context(&response));
             }
@@ -6524,6 +6796,7 @@ async fn run_flow_inner(
                 // leave test creation to it.
                 next_node.is_some_and(|n| n.node_type == "test")
                     || has_test_node_downstream(flow, node),
+                coverage_baseline.as_deref(),
             )
             .await.map_err(|e| if node.node_type == "review" { format!("BLOCKED: Review unavailable; result unverified: {e}") } else { e })?;
             let _ = app.emit(
@@ -6554,18 +6827,25 @@ async fn run_flow_inner(
             // the shared context: it is internal orchestration detail (already
             // shown in the flow progress panel) and would leak into the Finish
             // node's response. Subagent results are recorded like any other step.
-            context.push_str(&format!("Step \"{}\": {}", node.label, response.trim()));
+            context.push_str(&format!("Step \"{}\": {}", node.label, coverage_gate::public_audit(response.trim())));
 
         }
 
         let response = steps.last().filter(|s| s.node_id == node.id)
             .map(|s| s.response.as_str()).unwrap_or("").to_string();
+        let gated_response = gate_exhausted_review(app, flow_id, session_id, node, response.clone(), &mut review_retries, cancel).await?;
+        if gated_response != response {
+            if let Some(step) = steps.last_mut() { step.response = gated_response.clone(); }
+            context.push_str(&format!("\nRuntime requirement decision: {}", coverage_gate::public_audit(&gated_response)));
+        }
+        let response = gated_response;
         let dispatch = dispatch_after(flow, node, &response, prev_id.as_deref(),
             &mut review_retries, &mut test_retries, &mut visited)?;
         if matches!(dispatch, NextDispatch::StopUnverified) {
             return Ok(FlowRunResult {
                 nodes_visited: steps.len(), steps,
-                final_response: format!("BLOCKED: Review unverified; flow stopped.\n{response}"),
+                final_response: format!("BLOCKED: {} unverified; flow stopped.\n{response}",
+                    if node.node_type == "test" { "Test" } else if node.node_type == "diagnose" { "Diagnosis" } else { "Review" }),
             });
         }
         // Fallback transitions are narrated by the shared transition
@@ -6585,7 +6865,7 @@ async fn run_flow_inner(
             let mut executor = BranchCtx {
                 app, flow_id, session_id, cancel, permission_mode,
                 server_override, images: ImageContext::default(), usage: None,
-                scope: manager_scope.clone(),
+                scope: manager_scope.clone(), coverage_baseline: coverage_baseline.clone(),
             };
             let branch_results = run_parallel_branches(
                 flow, cancel, &branch_starts, &join_id, &context, &node.id, &visited, &mut executor,
@@ -6669,6 +6949,7 @@ async fn run_flow_inner(
                 match test_outcome(&response) {
                     TestOutcome::Defect => "defect",
                     TestOutcome::Continue => "pass",
+                    TestOutcome::Blocked => "blocked",
                 }
             } else {
                 ""
@@ -6713,14 +6994,7 @@ async fn run_flow_inner(
         prev_id = Some(node.id.clone());
         match next_id {
             Some(next_id) => current_id = next_id,
-            None => {
-                // Dead end without an output node: the flow is done.
-                return Ok(FlowRunResult {
-                    nodes_visited: steps.len(),
-                    steps,
-                    final_response: context,
-                });
-            }
+            None => return Err(format!("Flow dead-ends at node {} before reaching Finish", node.id)),
         }
     }
 }
@@ -6770,9 +7044,11 @@ mod loop_prevention_tests {
     #[test]
     fn different_arguments_never_fire() {
         let mut guard = LoopGuard::new();
-        for path in ["a.rs", "b.rs", "c.rs", "d.rs", "e.rs"] {
-            assert_eq!(guard.observe("read_file", &serde_json::json!({ "path": path })), None);
+        for index in 0..100 {
+            assert_eq!(guard.observe("read_file", &serde_json::json!({ "path": format!("{index}.rs") })), None);
         }
+        assert!(guard.detect_cycle().is_none());
+        assert_eq!(guard.history.len(), LOOP_CYCLE_MAX * LOOP_REPEAT_LIMIT);
     }
 
     #[test]
@@ -6829,6 +7105,42 @@ mod loop_prevention_tests {
         guard.observe("read_file", &serde_json::json!({ "path": "a.rs" }));
         guard.observe("read_file", &serde_json::json!({ "path": "b.rs" }));
         assert!(guard.detect_cycle().is_none());
+    }
+
+    #[test]
+    fn cycle_history_is_reset_before_retrying() {
+        let mut guard = LoopGuard::new();
+        for _ in 0..3 {
+            for path in ["a.rs", "b.rs"] {
+                guard.observe("read_file", &serde_json::json!({ "path": path }));
+            }
+        }
+        assert!(guard.detect_cycle().is_some());
+        guard.after_interruption();
+        guard.observe("read_file", &serde_json::json!({ "path": "a.rs" }));
+        assert!(guard.detect_cycle().is_none(), "Old cycle must not immediately interrupt the retry");
+        for path in ["b.rs", "a.rs", "b.rs", "a.rs", "b.rs"] {
+            guard.observe("read_file", &serde_json::json!({ "path": path }));
+        }
+        assert!(guard.detect_cycle().is_some());
+        assert!(guard.interruptions + 1 >= LOOP_MAX_INTERRUPTIONS);
+    }
+
+    #[test]
+    fn interrupted_batch_acknowledges_only_unexecuted_calls() {
+        let mut messages = vec![
+            serde_json::json!({"role": "assistant", "tool_calls": [
+                {"id": "done", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+                {"id": "skipped", "type": "function", "function": {"name": "read_file", "arguments": "{}"}},
+            ]}),
+            serde_json::json!({"role": "tool", "tool_call_id": "done", "content": "result"}),
+        ];
+        complete_interrupted_tool_batch(&mut messages);
+        assert_eq!(messages.len(), 3);
+        assert_eq!(messages[2]["tool_call_id"], "skipped");
+        assert!(messages[2]["content"].as_str().unwrap().contains("Not executed"));
+        complete_interrupted_tool_batch(&mut messages);
+        assert_eq!(messages.len(), 3, "Do not duplicate tool responses");
     }
 
     #[test]
@@ -7087,6 +7399,24 @@ mod live_waiter_tests {
     }
 
     #[tokio::test]
+    async fn prompt_first_reply_wins_and_dropped_waiters_reject_late_replies() {
+        let id = prompt_request_id("fixture", "confirmation");
+        let state = set_user_confirmation(&id);
+        resolve_user_confirmation(id.clone(), false, Some("first".into())).await.unwrap();
+        assert!(resolve_user_confirmation(id, true, None).await.is_err());
+        assert_eq!(*state.verdict.lock().unwrap(), Some((false, Some("first".into()))));
+        let id = prompt_request_id("fixture", "approval");
+        let approval = set_tool_approval(&id);
+        resolve_tool_approval(id.clone(), false).await.unwrap();
+        assert!(resolve_tool_approval(id, true).await.is_err());
+        assert!(!approval.approved.load(Ordering::Relaxed));
+        let id = prompt_request_id("fixture", "dropped");
+        set_plan_questions(&id);
+        drop(PendingPrompt { id: id.clone(), kind: PromptKind::Questions });
+        assert!(resolve_plan_questions(id, "late reply".into()).await.is_err());
+    }
+
+    #[tokio::test]
     async fn stalled_io_times_out_and_cancellation_interrupts_without_socket_data() {
         let cancel = AtomicBool::new(false);
         let result = model_io_with_timeout(&cancel, "stream", Duration::from_millis(10), futures::future::pending::<()>()).await;
@@ -7148,6 +7478,77 @@ mod live_waiter_tests {
     }
 
     #[tokio::test]
+    async fn stop_interrupts_an_inflight_tool_and_drops_its_future() {
+        let cancel = AtomicBool::new(false);
+        let dropped = AtomicBool::new(false);
+        struct Dropped<'a>(&'a AtomicBool);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); }
+        }
+        let tool = dispatch_tool(&cancel, || async {
+            let _guard = Dropped(&dropped);
+            futures::future::pending::<()>().await;
+        });
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            cancel.store(true, Ordering::Relaxed);
+        };
+        let (result, _) = tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(tool, stop) }).await.unwrap();
+        assert_eq!(result.unwrap_err(), "Stopped by user");
+        assert!(dropped.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn hung_tool_errors_within_its_execution_budget() {
+        let result = dispatch_tool_with_timeout(&AtomicBool::new(false), Duration::from_millis(10),
+            || futures::future::pending::<()>()).await;
+        assert!(result.unwrap_err().contains("Tool timed out"));
+    }
+
+    #[tokio::test]
+    async fn complete_sse_events_refresh_idle_without_total_generation_cap() {
+        let cancel = AtomicBool::new(false);
+        let idle = Duration::from_millis(100);
+        let mut stream = futures::stream::unfold(0, |n| async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Some((Ok::<_, String>(b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n"), n + 1))
+        }).boxed();
+        let started = std::time::Instant::now();
+        let mut buffer = Vec::new();
+        for _ in 0..5 {
+            assert!(next_model_event(&cancel, &mut stream, &mut buffer, idle).await.unwrap().is_some());
+        }
+        assert!(started.elapsed() > idle);
+    }
+
+    #[tokio::test]
+    async fn partial_sse_trickle_cannot_refresh_the_event_idle_window() {
+        let cancel = AtomicBool::new(false);
+        for bytes in [b"data: {".as_slice(), b": keepalive\n\n".as_slice()] {
+            let mut stream = futures::stream::unfold((), move |_| async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                Some((Ok::<_, String>(bytes), ()))
+            }).boxed();
+            let result = next_model_event(&cancel, &mut stream, &mut Vec::new(), Duration::from_millis(40)).await;
+            assert!(result.unwrap_err().contains("timed out"));
+        }
+    }
+
+    #[tokio::test]
+    async fn sse_events_preserve_fragmented_utf8_and_reject_partial_eof() {
+        let cancel = AtomicBool::new(false);
+        let mut stream = futures::stream::iter(vec![
+            Ok::<_, String>(b"data:{\"text\":\"\xe2".to_vec()),
+            Ok(b"\x82\xac\"}\r\ndata: [DONE]\n\n".to_vec()),
+        ]);
+        let mut buffer = Vec::new();
+        assert_eq!(next_model_event(&cancel, &mut stream, &mut buffer, Duration::from_secs(1)).await.unwrap().unwrap(), "{\"text\":\"€\"}");
+        assert_eq!(next_model_event(&cancel, &mut stream, &mut buffer, Duration::from_secs(1)).await.unwrap().unwrap(), "[DONE]");
+        let mut truncated = futures::stream::iter(vec![Ok::<_, String>(b"data: {".to_vec())]);
+        assert!(next_model_event(&cancel, &mut truncated, &mut Vec::new(), Duration::from_secs(1)).await.unwrap_err().contains("incomplete"));
+    }
+
+    #[tokio::test]
     async fn active_io_refreshes_idle_window_without_a_total_generation_cap() {
         let cancel = AtomicBool::new(false);
         let idle = Duration::from_millis(100);
@@ -7166,6 +7567,24 @@ mod review_screenshot_tests {
 
     fn node(id: &str, kind: &str) -> CanvasNode {
         serde_json::from_value(json!({"id": id, "type": kind, "label": id, "x": 0, "y": 0})).unwrap()
+    }
+
+    #[test]
+    fn decision_routes_complete_labels_and_prioritizes_leading_verdict() {
+        let flow: Flow = serde_json::from_value(json!({
+            "id":"routing", "name":"Routing", "nodes":[],
+            "edges":[
+                {"id":"yes", "from":"decision", "to":"approved", "label":"Yes"},
+                {"id":"no", "from":"decision", "to":"rework", "label":"No"}
+            ]
+        })).unwrap();
+        for response in ["No: yesterday's tests failed", "No: not Yes", "The answer is No."] {
+            assert_eq!(route_decision(&flow, "decision", response).as_deref(), Some("rework"), "{response}");
+        }
+        let mut reversed = flow.clone();
+        reversed.edges.reverse();
+        assert_eq!(route_decision(&reversed, "decision", "Yes: no defects").as_deref(), Some("approved"));
+        assert_eq!(route_decision(&flow, "decision", "unclear").as_deref(), Some("approved"));
     }
 
     #[test]
@@ -7522,6 +7941,107 @@ mod parallel_tests {
             ("a", "review"), ("review", "join"), ("b", "join"), ("join", "finish")]
             .into_iter().enumerate().map(|(i, (from, to))| edge(&i.to_string(), from, to)).collect();
         flow
+    }
+
+    #[test]
+    fn malformed_graph_identity_and_routes_fail_before_execution() {
+        let mut cases = Vec::new();
+        let mut flow = graph("step");
+        flow.nodes.push(flow.nodes[2].clone());
+        cases.push((flow, "duplicate node ID"));
+        let mut flow = graph("step");
+        flow.edges[0].to = "missing".into();
+        cases.push((flow, "unknown node"));
+        let mut flow = graph("step");
+        let mut duplicate = flow.edges[1].clone();
+        duplicate.id = "duplicate-route".into();
+        flow.edges.push(duplicate);
+        cases.push((flow, "duplicate routes"));
+        let mut flow = graph("step");
+        flow.edges[1].id = flow.edges[0].id.clone();
+        cases.push((flow, "duplicate edge ID"));
+        let mut flow = graph("decision");
+        flow.edges.retain(|edge| edge.from != "b");
+        cases.push((flow, "dead-ends"));
+        let mut flow = graph("step");
+        flow.nodes[2].node_type = "disabled".into();
+        cases.push((flow, "Unknown node type"));
+        let mut flow = graph("step");
+        flow.nodes[2].node_type = "test".into();
+        flow.nodes[2].coverage_threshold = Some(101);
+        cases.push((flow, "coverage threshold"));
+        for (flow, message) in cases {
+            assert!(preflight_graph(&flow).unwrap_err().contains(message), "{message}");
+        }
+        let mut flow = graph("decision");
+        flow.edges.push(edge("cycle", "b", "start"));
+        assert!(preflight_graph(&flow).unwrap_err().contains("revisits node"));
+    }
+
+    #[test]
+    fn fallback_is_unique_and_cannot_escape_parallel_scope() {
+        let mut flow = graph("step");
+        flow.nodes.iter_mut().find(|node| node.id == "review").unwrap().node_type = "test".into();
+        let mut fallback = edge("fallback", "review", "a");
+        fallback.fallback = Some(true);
+        flow.edges.push(fallback.clone());
+        preflight_graph(&flow).unwrap();
+        flow.edges.last_mut().unwrap().to = "b".into();
+        assert!(preflight_graph(&flow).unwrap_err().contains("escapes its parallel branch"));
+        flow.edges.last_mut().unwrap().to = "a".into();
+        fallback.id = "fallback2".into();
+        fallback.to = "fan".into();
+        flow.edges.push(fallback);
+        assert!(preflight_graph(&flow).unwrap_err().contains("multiple fallback edges"));
+    }
+
+    #[tokio::test]
+    async fn branch_dead_end_is_an_error_not_successful_convergence() {
+        let mut flow = graph("decision");
+        let state = Arc::new(MockState::default());
+        let mut executor = MockExecutor { state: state.clone(), barrier: None, first: true };
+        flow.edges.retain(|edge| edge.from != "a");
+        let error = walk_branch(&mut executor, &flow, &AtomicBool::new(false), "fan", "join",
+            "seed", "start", &HashSet::new()).await.unwrap_err();
+        assert!(error.contains("dead-ends before the join"));
+    }
+
+    #[tokio::test]
+    async fn branch_walker_bounds_work_and_reports_missing_nodes_and_cycles() {
+        let mut flow = graph("decision");
+        flow.nodes = (0..=MAX_STEPS).map(|index| {
+            let mut node = flow.nodes[2].clone();
+            node.id = format!("n{index}");
+            node.label = node.id.clone();
+            node
+        }).collect();
+        flow.edges = (0..MAX_STEPS).map(|index|
+            edge(&format!("e{index}"), &format!("n{index}"), &format!("n{}", index + 1))).collect();
+        let state = Arc::new(MockState::default());
+        let mut executor = MockExecutor { state: state.clone(), barrier: None, first: true };
+        let error = walk_branch(&mut executor, &flow, &AtomicBool::new(false), "n0", "join",
+            "seed", "fan", &HashSet::new()).await.unwrap_err();
+        assert!(error.contains("step limit"));
+        assert_eq!(state.events.lock().unwrap().len(), MAX_STEPS);
+        flow.edges[0].to = "unknown".into();
+        let error = walk_branch(&mut executor, &flow, &AtomicBool::new(false), "n0", "join",
+            "seed", "fan", &HashSet::new()).await.unwrap_err();
+        assert!(error.contains("unknown node"));
+        flow.edges[0].to = "n0".into();
+        let error = walk_branch(&mut executor, &flow, &AtomicBool::new(false), "n0", "join",
+            "seed", "fan", &HashSet::new()).await.unwrap_err();
+        assert!(error.contains("revisits node"));
+    }
+
+    #[test]
+    fn blank_decision_labels_keep_first_edge_fallback_without_accidental_match() {
+        let mut flow = graph("decision");
+        flow.edges.iter_mut().find(|edge| edge.from == "fan" && edge.to == "a").unwrap().label = Some("  ".into());
+        flow.edges.iter_mut().find(|edge| edge.from == "fan" && edge.to == "b").unwrap().label = Some("no".into());
+        preflight_graph(&flow).unwrap();
+        assert_eq!(route_decision(&flow, "fan", "no: reject"), Some("b".into()));
+        assert_eq!(route_decision(&flow, "fan", "unknown"), Some("a".into()));
+        assert_eq!(route_decision(&flow, "fan", ""), Some("a".into()));
     }
 
     #[derive(Default)]
@@ -8361,7 +8881,8 @@ mod test_node_tests {
             "src/foo.test.js", "src/foo.spec.ts", "tests/unit/foo.rs", "test/foo.py",
             "src/__tests__/widget.test.tsx", "spec/models/user_spec.rb", "pkg/foo_test.go",
             "tests/conftest.py", "src/test/java/TestFoo.java", "e2e/login.test.js",
-            "integration/api_test.py", "tests/fixtures/data.json",
+            "integration/api_test.py", "tests/fixtures/data.json", "src/TestFoo.java",
+            "tests/unit/../widget.rs",
         ] {
             assert!(is_test_path(path), "{path} should be a test path");
         }
@@ -8372,7 +8893,7 @@ mod test_node_tests {
         for path in [
             "src/main.rs", "src/lib/foo.js", "package.json", "src/contest.js",
             "src/latest.ts", "src/testimony.py", "README.md", "",
-            "src/BestPractices.java",
+            "src/BestPractices.java", "tests/../src/main.rs", "tests/unit/../../src/main.rs",
         ] {
             assert!(!is_test_path(path), "{path} should not be a test path");
         }
@@ -8399,6 +8920,23 @@ mod test_node_tests {
     }
 
     #[test]
+    fn parallel_branch_allows_a_test_defect_fallback() {
+        let mut flow = graph();
+        flow.nodes.push(node("sibling", "step"));
+        flow.edges = vec![
+            edge("split-a", "start", "dev"), edge("split-b", "start", "sibling"),
+            edge("dev-test", "dev", "test"), edge("test-review", "test", "review"),
+            edge("sibling-review", "sibling", "review"), edge("review-finish", "review", "finish"),
+        ];
+        flow.edges.push(CanvasEdge {
+            id: "fallback".into(), from: "test".into(), to: "dev".into(),
+            label: None, parallel: None, fallback: Some(true),
+        });
+        assert_eq!(parallel_join(&flow, &["dev".into(), "sibling".into()]).unwrap(), "review");
+        preflight_graph(&flow).unwrap();
+    }
+
+    #[test]
     fn fallback_edges_must_run_from_test_nodes_to_step_nodes() {
         let mut flow = graph();
         // A fallback edge from a test node to a step node is valid.
@@ -8421,14 +8959,54 @@ mod test_node_tests {
     }
 
     #[test]
-    fn test_outcome_markers_route_defects_and_continue_otherwise() {
+    fn test_outcome_markers_require_explicit_success_and_boundaries() {
         assert_eq!(test_outcome("DEFECT: the app crashes on startup"), TestOutcome::Defect);
         assert_eq!(test_outcome("  **defect** found"), TestOutcome::Defect);
-        assert_eq!(test_outcome("TESTS ADDED: coverage 84%"), TestOutcome::Continue);
-        assert_eq!(test_outcome("SKIPPED: existing tests already cover the changes"), TestOutcome::Continue);
-        // Uncertain output is not a defect: the review node triages.
-        assert_eq!(test_outcome("Probably fine"), TestOutcome::Continue);
-        assert_eq!(test_outcome(""), TestOutcome::Continue);
+        for response in ["TESTS ADDED: coverage 84%", "SKIPPED: existing tests cover the changes",
+            "## **tests added**: 84%", "SKIPPED"] {
+            assert_eq!(test_outcome(response), TestOutcome::Continue, "{response}");
+        }
+        let flow = graph();
+        let test = flow.nodes.iter().find(|n| n.id == "test").unwrap();
+        for response in ["Probably fine", "", "BLOCKED: no coverage engine", "INCONCLUSIVE",
+            "SKIPPEDISH", "TESTS ADDEDNESS", "DEFECTIVE", "PASS", "Analysis\nSKIPPED"] {
+            let mut retries = TestRetries::default();
+            let mut visited = HashSet::from(["dev".into(), "test".into()]);
+            let snapshot = visited.clone();
+            let dispatch = dispatch_after(&flow, test, response, Some("dev"),
+                &mut ReviewRetries::default(), &mut retries, &mut visited).unwrap();
+            assert!(matches!(dispatch, NextDispatch::StopUnverified), "{response}");
+            assert!(retries.counts.is_empty());
+            assert_eq!(visited, snapshot);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_branch_stops_unverified_before_join_or_finish() {
+        struct Executor<'a> { response: &'a str }
+        impl BranchExecutor for Executor<'_> {
+            fn fork(&self) -> Self { Self { response: self.response } }
+            fn add_usage(&mut self, _: Option<u64>) {}
+            fn execute<'a>(
+                &'a mut self, node: &'a CanvasNode, _: &'a str,
+                _: Option<&'a CanvasNode>, _: Option<&'a CanvasNode>,
+                _: serde_json::Value, _: Option<String>,
+            ) -> futures::future::BoxFuture<'a, Result<String, String>> {
+                Box::pin(async move {
+                    assert!(matches!(node.id.as_str(), "dev" | "test"));
+                    Ok(self.response.into())
+                })
+            }
+        }
+        let flow = graph();
+        for response in ["", "Unknown", "BLOCKED: unavailable", "INCONCLUSIVE"] {
+            let error = walk_branch(
+                &mut Executor { response }, &flow, &AtomicBool::new(false),
+                "dev", "review", "mission", "start", &HashSet::new(),
+            ).await.expect_err("unverified Test must stop before the join");
+            assert!(error.contains("BLOCKED"), "{error}");
+            assert!(error.contains("Test unverified"), "{error}");
+        }
     }
 
     #[test]
@@ -8458,10 +9036,9 @@ mod test_node_tests {
             assert!(matches!(dispatch, NextDispatch::Fallback(target) if target == "dev"), "cycle {cycle}");
             // The loop-back region was cleared, so the re-run path is free.
             assert!(!visited.contains("dev"), "cycle {cycle}");
-            // The runner re-walks the loop-back path; the test node itself
-            // stays visited until its own next defect dispatch clears it.
+            // Replaying both endpoints must pass the runner's revisit check.
             assert!(visited.insert("dev".into()));
-            assert!(visited.contains("test"));
+            assert!(visited.insert("test".into()), "cycle {cycle}");
         }
         let error = match dispatch_after(&flow, &test, "DEFECT: crash", Some("dev"),
             &mut ReviewRetries::default(), &mut retries, &mut visited) {
@@ -8474,6 +9051,38 @@ mod test_node_tests {
         let dispatch = dispatch_after(&flow, &test, "TESTS ADDED: 84%", Some("dev"),
             &mut ReviewRetries::default(), &mut retries, &mut visited).unwrap();
         assert!(matches!(dispatch, NextDispatch::Next(Some(next)) if next == "review"));
+    }
+
+    #[tokio::test]
+    async fn branch_walk_replays_test_after_defect_rework() {
+        struct Executor { defective: bool }
+        impl BranchExecutor for Executor {
+            fn fork(&self) -> Self { Self { defective: self.defective } }
+            fn add_usage(&mut self, _: Option<u64>) {}
+            fn execute<'a>(
+                &'a mut self, node: &'a CanvasNode, _: &'a str,
+                _: Option<&'a CanvasNode>, _: Option<&'a CanvasNode>,
+                _: serde_json::Value, _: Option<String>,
+            ) -> futures::future::BoxFuture<'a, Result<String, String>> {
+                Box::pin(async move {
+                    if node.node_type == "test" && self.defective {
+                        self.defective = false;
+                        Ok("DEFECT: startup crash".into())
+                    } else { Ok("SKIPPED: covered".into()) }
+                })
+            }
+        }
+        let mut flow = graph();
+        flow.edges.push(CanvasEdge {
+            id: "fallback".into(), from: "test".into(), to: "dev".into(),
+            label: None, parallel: None, fallback: Some(true),
+        });
+        let (steps, _) = walk_branch(
+            &mut Executor { defective: true }, &flow, &AtomicBool::new(false),
+            "dev", "review", "mission", "start", &HashSet::from(["start".into()]),
+        ).await.unwrap();
+        assert_eq!(steps.iter().map(|step| step.node_id.as_str()).collect::<Vec<_>>(),
+            ["dev", "test", "dev", "test"]);
     }
 
     #[test]
@@ -8500,7 +9109,7 @@ mod test_node_tests {
         let prompt = test_node_prompt(&test, None, None);
         assert!(prompt.contains(&format!("{DEFAULT_COVERAGE_THRESHOLD}%")), "default threshold");
         assert!(prompt.contains("Playwright UI tests are disabled"));
-        assert!(prompt.contains("TEST-ONLY PATH GUARD"));
+        assert!(prompt.contains("TEST-ONLY EDITS"));
         assert!(prompt.contains("SKIPPED"));
         assert!(prompt.contains("DEFECT"));
         assert!(prompt.contains("nyc"));
@@ -8788,6 +9397,89 @@ mod diagnose_tests {
     }
 
     #[test]
+    fn unreproduced_diagnosis_never_dispatches_a_fix() {
+        let flow = bug_flow();
+        let diag = flow.nodes.iter().find(|n| n.id == "diag").unwrap();
+        let dispatch = dispatch_after(&flow, diag, "NOT_REPRODUCED\nNo evidence", Some("plan"),
+            &mut ReviewRetries::default(), &mut TestRetries::default(), &mut HashSet::new()).unwrap();
+        assert!(matches!(dispatch, NextDispatch::StopUnverified));
+    }
+
+    #[test]
+    fn diagnose_cannot_write_code_and_capture_toggle_is_enforced() {
+        let mut diag = node("diag", "diagnose");
+        let disabled_capture = filter_tool_names(Some(&diag), None, true);
+        for name in ["write_file", "edit_file", "screenshot", "query_screenshot"] {
+            assert!(!disabled_capture.iter().any(|enabled| enabled == name), "{name}");
+        }
+        diag.screenshot = Some(true);
+        let before = filter_tool_names(Some(&diag), None, false);
+        assert!(before.iter().any(|name| name == "screenshot"));
+        assert!(!before.iter().any(|name| name == "query_screenshot"));
+        let after = filter_tool_names(Some(&diag), None, true);
+        assert!(after.iter().any(|name| name == "query_screenshot"));
+    }
+
+    #[test]
+    fn downstream_prompts_keep_bug_document_above_the_plan() {
+        for agent in ["main", "subagent"] {
+            let mut dev = node("dev", "step");
+            dev.agent = Some(agent.into());
+            let context = format!("{}\n{}", approved_design_context("old plan"),
+                confirmed_bug_document_context("REPRODUCED\nnew diagnosis"));
+            let prompt = build_prompt(&dev, &context, None);
+            assert!(prompt.contains("confirmed bug design document takes precedence"));
+        }
+    }
+
+    #[test]
+    fn final_diagnosis_requires_confirmation_and_uses_current_document() {
+        let final_document = "REPRODUCED\n## Reported\ncorrected diagnosis";
+        assert_eq!(finish_diagnosis(final_document, true).unwrap(), final_document);
+        assert!(finish_diagnosis(final_document, false).is_err());
+        assert!(finish_diagnosis("NOT_REPRODUCED\nNo evidence", true).is_err());
+        assert!(finish_diagnosis("REPRODUCED_NOT\nNot verified", true).is_err());
+        assert!(finish_diagnosis("", true).is_err());
+    }
+
+    struct DiagnoseExecutor {
+        contexts: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl BranchExecutor for DiagnoseExecutor {
+        fn fork(&self) -> Self { Self { contexts: self.contexts.clone() } }
+        fn add_usage(&mut self, _usage: Option<u64>) {}
+        fn execute<'a>(
+            &'a mut self, node: &'a CanvasNode, context: &'a str,
+            _previous: Option<&'a CanvasNode>, _next: Option<&'a CanvasNode>,
+            _event: serde_json::Value, _brief: Option<String>,
+        ) -> futures::future::BoxFuture<'a, Result<String, String>> {
+            Box::pin(async move {
+                self.contexts.lock().unwrap().push(context.into());
+                if node.node_type == "diagnose" {
+                    Ok("REPRODUCED\n## Root cause\nConfirmed cause".into())
+                } else { Ok("Work complete".into()) }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn branch_walker_keeps_confirmed_document_for_workers_and_join() {
+        let flow = bug_flow();
+        let contexts = Arc::new(Mutex::new(Vec::new()));
+        let mut executor = DiagnoseExecutor { contexts: contexts.clone() };
+        let (_, output) = walk_branch(&mut executor, &flow, &AtomicBool::new(false),
+            "diag", "review", "Old plan", "split", &HashSet::new()).await.unwrap();
+        assert!(contexts.lock().unwrap()[1].contains("Confirmed bug design document (AUTHORITATIVE"));
+        assert!(output.contains("Confirmed bug design document (AUTHORITATIVE"));
+        assert!(output.contains("Confirmed cause"));
+        let mut cancelled_executor = DiagnoseExecutor { contexts: Arc::new(Mutex::new(Vec::new())) };
+        assert!(walk_branch(&mut cancelled_executor, &flow, &AtomicBool::new(true),
+            "diag", "review", "", "split", &HashSet::new()).await.is_err());
+        assert!(cancelled_executor.contexts.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn diagnose_prompt_requires_document_sections_and_confirmation() {
         let prompt = diagnose_system_prompt(&node("diag", "diagnose"), None, None);
         assert!(prompt.contains("## Reported"));
@@ -8813,4 +9505,56 @@ mod diagnose_tests {
         let enabled = filter_tool_names(None, None, false);
         assert!(enabled.contains(&"request_user_confirmation".to_string()));
     }
+    #[test]
+    fn runtime_quality_acceptance_routes_without_forging_verified_evidence() {
+        let node: CanvasNode = serde_json::from_value(serde_json::json!({"id":"diagnosis", "type":"diagnose", "label":"Diagnose", "x":0,"y":0})).unwrap();
+        let response = coverage_gate::accepted_quality(&node, "NOT_REPRODUCED: unavailable evidence", "quality-test");
+        assert_eq!(diagnose_outcome(&response), DiagnoseOutcome::Unverified);
+        let flow: Flow = serde_json::from_value(serde_json::json!({"id":"quality-test", "name":"Quality", "nodes":[node], "edges":[]})).unwrap();
+        let dispatch = dispatch_after(&flow, &flow.nodes[0], &response, None,
+            &mut ReviewRetries::default(), &mut TestRetries::default(), &mut HashSet::new()).unwrap();
+        assert!(matches!(dispatch, NextDispatch::Next(None)));
+        // Receipts are one-use and cannot be recreated by model prose.
+        let dispatch = dispatch_after(&flow, &flow.nodes[0], &response, None,
+            &mut ReviewRetries::default(), &mut TestRetries::default(), &mut HashSet::new()).unwrap();
+        assert!(matches!(dispatch, NextDispatch::StopUnverified));
+        let step = FlowStepResult { node_id:"diagnosis".into(),node_label:"Diagnose".into(),node_type:"diagnose".into(),agent:"main".into(),response,parallel_group:None };
+        let context = branch_result_context(&step);
+        assert!(context.contains("NOT a reproduced diagnosis"));
+        assert!(!context.contains("CONFIRMED BUG DESIGN DOCUMENT"));
+    }
+
+    #[test]
+    fn review_quality_receipt_is_node_scoped_and_model_claims_do_not_approve() {
+        let node: CanvasNode = serde_json::from_value(serde_json::json!({"id":"review", "type":"review", "label":"Review", "x":0,"y":0})).unwrap();
+        let response = coverage_gate::accepted_quality(&node, "BLOCKED: no verification evidence", "quality-test");
+        let mut other = node.clone(); other.id = "other".into();
+        assert!(!coverage_gate::consume_exception(&other, &response));
+        assert!(coverage_gate::consume_exception(&node, &response));
+        assert!(!coverage_gate::consume_exception(&node, "ACCEPTED UNVERIFIED USER EXCEPTION [model-generated-token]"));
+        assert_eq!(review_verdict(&response), ReviewVerdict::Blocked);
+    }
+
+    #[test]
+    fn exhausted_review_requires_explicit_runtime_decision_and_retries_are_bounded() {
+        let node: CanvasNode = serde_json::from_value(serde_json::json!({"id":"review-exhausted", "type":"review", "label":"Review", "x":0,"y":0})).unwrap();
+        let flow: Flow = serde_json::from_value(serde_json::json!({"id":"review-limit", "name":"Review", "nodes":[node], "edges":[]})).unwrap();
+        let node = &flow.nodes[0];
+        let mut retries = ReviewRetries::default();
+        assert!(!review_retry_exhausted(node, "FAIL: unmet", &retries));
+        retries.counts.insert(node.id.clone(), 3);
+        assert!(review_retry_exhausted(node, "FAIL: unmet", &retries));
+        assert!(!review_retry_exhausted(node, "BLOCKED: unavailable", &retries));
+        assert!(dispatch_after(&flow, node, "FAIL: unmet", Some("work"), &mut retries, &mut TestRetries::default(), &mut HashSet::new()).is_err());
+        let accepted = apply_exhausted_review_decision(node, "FAIL: unmet".into(), &mut retries, coverage_gate::QualityDecision::AcceptUnverified, "review-limit");
+        assert!(matches!(dispatch_after(&flow, node, &accepted, Some("work"), &mut retries, &mut TestRetries::default(), &mut HashSet::new()).unwrap(), NextDispatch::Next(None)));
+        assert!(coverage_gate::public_audit(&accepted).contains("original requirement remains unmet"));
+        apply_exhausted_review_decision(node, "FAIL: unmet".into(), &mut retries, coverage_gate::QualityDecision::Retry(2), "review-limit");
+        assert_eq!(retries.retry(&node.id, Some("work"), &mut HashSet::new()).unwrap(), "work");
+        assert_eq!(retries.retry(&node.id, Some("work"), &mut HashSet::new()).unwrap(), "work");
+        assert!(retries.retry(&node.id, Some("work"), &mut HashSet::new()).is_err());
+        let stopped = apply_exhausted_review_decision(node, "FAIL: unmet".into(), &mut retries, coverage_gate::QualityDecision::Stop, "review-limit");
+        assert_eq!(stopped, "FAIL: unmet");
+    }
+
 }

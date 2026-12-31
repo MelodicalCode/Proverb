@@ -4,6 +4,7 @@ import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { compile } from 'svelte/compiler';
 import { updatePendingPrompts, removePendingPrompt } from '../flowPrompts.js';
+import { createCoverageDecisions } from '../coverageDecisions.js';
 
 const source = readFileSync(new URL('./ChatPanel.svelte', import.meta.url), 'utf8');
 const script = source.slice(source.indexOf('    let input ='), source.indexOf('</script>'));
@@ -36,7 +37,7 @@ function harness(overrides = {}) {
         $state: (/** @type {any} */ value) => value, $derived: (/** @type {any} */ value) => value, $effect: () => {},
         api, app: { chatTps: [] }, console: { ...console, error: () => {} }, setTimeout, clearTimeout,
         requestAnimationFrame: () => {}, onMount: () => {}, onDestroy: () => {},
-        updatePendingPrompts, removePendingPrompt,
+        updatePendingPrompts, removePendingPrompt, createCoverageDecisions,
         listen: async (/** @type {string} */ name, /** @type {(event: any) => void} */ callback) => {
             events.set(name, callback);
             return () => { calls.push(['detach', name]); events.delete(name); };
@@ -57,6 +58,37 @@ async function until(predicate) {
     for (let i = 0; i < 100 && !predicate(); i++) await Promise.resolve();
     assert.ok(predicate(), 'async operation reached the expected checkpoint');
 }
+
+test('flow decisions subscribe before dispatch, isolate siblings, retain errors and clean up', async () => {
+    const response = deferred();
+    let fails = true;
+    const h = harness({
+        sendMessage: () => response.promise,
+        resolveCoverageDecision: async () => { if (fails) throw new Error('decision offline'); },
+    });
+    h.eval("session={id:'a'}; activeTabId='a'; activeFlow='flow'; defaultServer='server'");
+    const run = h.eval("dispatchMessage('verify')");
+    await until(() => h.eval('activeDispatch?.started'));
+    const event = h.events.get('flow-coverage-decision');
+    assert.ok(event);
+    const request = { request_id: 'one', flow_id: 'flow', session_id: 'a', node_id: 'test', kind: 'verification', measurement: null };
+    event({ payload: request });
+    event({ payload: { ...request, request_id: 'two' } });
+    event({ payload: { ...request, request_id: 'foreign', session_id: 'b' } });
+    assert.equal(h.eval('coverageRequests.length'), 2);
+    await h.eval("decideCoverage(coverageRequests[0], 'accept')");
+    assert.match(h.eval('coverageRequests[0].error'), /decision offline/);
+    fails = false;
+    await h.eval("decideCoverage(coverageRequests[0], 'accept')");
+    assert.equal(h.eval('coverageAccepted.length'), 1);
+    assert.equal(h.eval('coverageRequests[0].request_id'), 'two');
+    h.events.get('flow-coverage-decision-resolved')?.({ payload: { request_id: 'two' } });
+    assert.equal(h.eval('coverageRequests.length'), 0);
+    response.resolve();
+    await run;
+    assert.equal(h.events.size, 0);
+    assert.equal(h.eval('coverageAccepted.length'), 1);
+});
 
 test('ChatPanel compiles', () => {
     assert.doesNotThrow(() => compile(source, { filename: 'ChatPanel.svelte', generate: 'client' }));
@@ -273,4 +305,98 @@ test('plan document events replace the node entry and approval acks mark approve
     assert.equal(h.eval('planFeedbackRequests.length'), 1);
     h.eval('activeDispatch.cancelled = true');
     await run;
+});
+
+test('failed message deletion retains the persisted bubble', async () => {
+    const h = harness({ deleteMessage: async () => { throw new Error('offline'); } });
+    h.eval("session={id:'a'}; activeTabId='a'; messages=[{role:'user', content:'keep', timestamp:1}]");
+    await h.eval('deleteMessage(messages[0])');
+    assert.equal(h.eval('messages.length'), 1);
+});
+
+test('forwarded prompt survives blocked preflight and is removed only when sending', async () => {
+    let blocked = true;
+    const h = harness({ checkServerAvailable: async () => { if (blocked) throw new Error('offline'); } });
+    h.eval("session={id:'a'}; activeTabId='a'; chatTabs=[session]; defaultServer='server'; messages=[{role:'assistant', content:'forwarded', forwardedFrom:'source', timestamp:1}]");
+    await h.eval('sendForwardedToAgent(messages[0])');
+    assert.equal(h.eval("messages.some(m => m.forwardedFrom === 'source')"), true);
+    assert.equal(h.calls.some(call => call[0] === 'deleteMessage'), false);
+    blocked = false;
+    await h.eval("sendForwardedToAgent(messages.find(m => m.forwardedFrom))");
+    assert.equal(h.eval('messages.some(m => m.forwardedFrom)'), false);
+    assert.equal(h.calls.filter(call => call[0] === 'deleteMessage').length, 1);
+    assert.equal(h.calls.filter(call => call[0] === 'sendMessage').length, 1);
+});
+
+test('pending deletion cannot remove another tab message and preserves newer bubbles', async () => {
+    const deletion = deferred();
+    const h = harness({ deleteMessage: () => deletion.promise });
+    h.eval("session={id:'a'}; activeTabId='a'; messages=[{role:'user', content:'old', timestamp:1}]");
+    const pending = h.eval('deleteMessage(messages[0])');
+    h.eval("messages=[...messages, {role:'user', content:'new', timestamp:2}]");
+    deletion.resolve();
+    await pending;
+    assert.equal(h.eval('messages.length'), 1);
+    assert.equal(h.eval('messages[0].content'), 'new');
+
+    const other = deferred();
+    const switched = harness({ deleteMessage: () => other.promise });
+    switched.eval("session={id:'a'}; messages=[{role:'user', content:'A', timestamp:1}]");
+    const deleting = switched.eval('deleteMessage(messages[0])');
+    switched.eval("session={id:'b'}; messages=[{role:'user', content:'B', timestamp:1}]");
+    other.resolve();
+    await deleting;
+    assert.equal(switched.eval('messages[0].content'), 'B');
+});
+
+test('forwarded prompt stays available while the send is pending or fails', async () => {
+    const response = deferred();
+    const h = harness({ sendMessage: async () => { await response.promise; throw new Error('send failed'); } });
+    h.eval("session={id:'a'}; activeTabId='a'; chatTabs=[session]; defaultServer='server'; messages=[{role:'assistant', content:'forwarded', forwardedFrom:'source', timestamp:1}]");
+    const sending = h.eval('sendForwardedToAgent(messages[0])');
+    await until(() => h.eval('activeDispatch?.started'));
+    assert.equal(h.eval("messages.some(m => m.forwardedFrom === 'source')"), true);
+    response.resolve();
+    await sending;
+    assert.equal(h.eval("messages.some(m => m.forwardedFrom === 'source')"), true);
+    assert.equal(h.calls.some(call => call[0] === 'deleteMessage'), false);
+});
+
+test('direct chat manual approvals subscribe before send and resolve sibling requests', async () => {
+    const response = deferred();
+    const h = harness({ sendMessage: () => response.promise });
+    h.eval("session={id:'a'}; activeTabId='a'; defaultServer='server'");
+    const run = h.eval("dispatchMessage('manual call')");
+    await until(() => h.eval('activeDispatch?.started'));
+    const approval = h.events.get('chat://tool-approval/a');
+    assert.ok(approval, 'direct chat must receive manual approvals');
+    approval({ payload: { id: 'one', name: 'fetch' } });
+    approval({ payload: { id: 'two', name: 'shell' } });
+    await h.eval('resolveToolApproval(false, toolApprovals[1])');
+    assert.equal(h.eval('toolApprovals[0].id'), 'one');
+    assert.ok(h.calls.some(c => c[0] === 'resolveToolApproval' && c[1] === 'two' && c[2] === false));
+    h.events.get('chat://error/a')({ payload: { message: 'direct error' } });
+    assert.equal(h.eval('messages.at(-1).content'), 'direct error');
+    response.resolve();
+    await run;
+    assert.equal(h.events.size, 0);
+});
+
+test('failed Stop reports a visible error and remains retryable', async () => {
+    const response = deferred();
+    let attempts = 0;
+    const h = harness({ sendMessage: () => response.promise, stopChat: async () => {
+        if (++attempts === 1) throw new Error('offline');
+        response.resolve();
+    } });
+    h.eval("session={id:'a'}; defaultServer='server'");
+    const run = h.eval("dispatchMessage('hello')");
+    await until(() => h.eval('activeDispatch?.started'));
+    await h.eval('stopChat()');
+    assert.match(h.eval('messages.at(-1).content'), /Failed to stop.*offline/);
+    assert.equal(h.eval('activeDispatch.cancelled'), false);
+    assert.ok(h.events.has('chat://done/a'));
+    await h.eval('stopChat()');
+    await run;
+    assert.equal(attempts, 2);
 });

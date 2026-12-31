@@ -14,10 +14,14 @@ export function updateFlowStep(steps, payload, status) {
     return index < 0 ? [...steps, step] : steps.map((item, i) => i === index ? step : item);
 }
 
+/** @param {{nodes?: Array<{id: string, label?: string, type: string, agent?: string, tools?: unknown}>, edges?: Array<{from: string, to: string, fallback?: boolean}>}} graph */
 export function buildFlowProgress({ nodes = [], edges = [] }) {
     const byId = new Map(nodes.map(node => [node.id, node]));
+    /** @type {Map<string, string[]>} */
     const outgoing = new Map(nodes.map(node => [node.id, []]));
     for (const edge of edges) {
+        // Recovery routes are retries, not simultaneous forward branches.
+        if (edge.fallback === true) continue;
         if (byId.has(edge.to)) outgoing.get(edge.from)?.push(edge.to);
     }
     const reachable = id => {
@@ -32,10 +36,12 @@ export function buildFlowProgress({ nodes = [], edges = [] }) {
     };
     const assigned = new Set();
     const ordered = [];
+    /** @param {string | null | undefined} initial @param {string | null} stop @param {string | null} group @param {string | null} branch */
     const walk = (initial, stop, group = null, branch = null) => {
         let id = initial;
-        while (byId.has(id) && id !== stop && !assigned.has(id)) {
+        while (typeof id === 'string' && byId.has(id) && id !== stop && !assigned.has(id)) {
             const node = byId.get(id);
+            if (!node) break;
             assigned.add(id);
             ordered.push({ ...node, parallel_group: group, parallel_branch: branch });
             const next = outgoing.get(id) || [];

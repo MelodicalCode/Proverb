@@ -22,6 +22,8 @@
     import markdown from 'highlight.js/lib/languages/markdown';
     import yaml from 'highlight.js/lib/languages/yaml';
     import ChatEditor from './ChatEditor.svelte';
+    import CoverageDecisionCards from './CoverageDecisionCards.svelte';
+    import { createCoverageDecisions } from '$lib/coverageDecisions.js';
 
     hljs.registerLanguage('csharp', csharp);
     hljs.registerLanguage('python', python);
@@ -75,8 +77,9 @@
     let tiptapEditor = $state(null);
     let showLangPicker = $state(false);
 
-    // Repo/branch context for the chat — local repos under ~/Repos
-    const REPOS_DIR = '/home/dylan/Repos';
+    // Repo/branch context for the chat — local repos under ~/Repos.
+    // Resolved at runtime from the home directory (see loadReposForChat).
+    let reposDir = $state('');
     let localRepos = $state([]); // { name, path }
     let activeRepo = $state(null); // { name, path }
     let branches = $state([]);
@@ -425,7 +428,8 @@
 
     async function loadReposForChat() {
         try {
-            const dirs = await api.listSubdirectories(REPOS_DIR);
+            if (!reposDir) reposDir = (await api.getHomeDir()) + '/Repos';
+            const dirs = await api.listSubdirectories(reposDir);
             const repos = [];
             const seen = new Set();
             for (const dir of dirs) {
@@ -621,6 +625,14 @@
     let flowOutcome = $state('');
     // Tool-limit prompt: { node_label, limit } while a step awaits a choice.
     let toolLimitPrompts = $state([]);
+    /** @type {import('$lib/coverageDecisions.js').CoverageRequest[]} */
+    let coverageRequests = $state([]);
+    /** @type {import('$lib/coverageDecisions.js').CoverageRequest[]} */
+    let coverageAccepted = $state([]);
+    /** @type {ReturnType<typeof createCoverageDecisions> | null} */
+    let coverageDecisions = null;
+    /** @type {import('$lib/coverageDecisions.js').Decide} */
+    async function decideCoverage(...args) { await coverageDecisions?.decide(...args); }
     // Tool permission mode: 'manual' asks approve/deny for every tool call,
     // 'assisted' asks only for destructive calls (e.g. overwriting an existing
     // file), 'allow_all' lets the agent run tools without prompting.
@@ -780,6 +792,8 @@
 
     async function checkWhisper() {
         try {
+            const endpoint = await api.getSttEndpoint();
+            if (endpoint) { whisperRunning = true; return; }
             const servers = await api.listServers();
             whisperRunning = servers.some(s => s.name === 'Whisper' && s.running);
         } catch { whisperRunning = false; }
@@ -929,7 +943,7 @@
 
     let tabLoadToken = 0;
     let tabLoading = $state(false);
-    /** @typedef {{flowId: string | null, server: string | null, permission: string, disabledTools: Set<string>, cancelled: boolean, started: boolean, sessionId: string | null, completion: Promise<void> | null}} ChatRun */
+    /** @typedef {{flowId: string | null, server: string | null, permission: string, disabledTools: Set<string>, cancelled: boolean, started: boolean, sessionId: string | null, completion: Promise<boolean | undefined> | null}} ChatRun */
     /** @type {ChatRun | null} */
     let activeDispatch = null;
 
@@ -1147,12 +1161,15 @@
 
     // Delete a message bubble from the chat (and from persisted history).
     async function deleteMessage(msg) {
-        const idx = messages.indexOf(msg);
-        if (idx === -1) return;
-        messages = messages.filter((_, i) => i !== idx);
-        // Persist the deletion so it stays deleted after a refresh/restart.
-        if (session && msg.timestamp) {
-            api.deleteMessage(session.id, msg.timestamp).catch(e => console.error(e));
+        if (!messages.includes(msg)) return false;
+        const sessionId = session?.id;
+        try {
+            if (sessionId && msg.timestamp) await api.deleteMessage(sessionId, msg.timestamp);
+            if (session?.id === sessionId) messages = messages.filter(m => m !== msg);
+            return true;
+        } catch (e) {
+            console.error('deleteMessage failed:', e);
+            return false;
         }
     }
 
@@ -1227,23 +1244,21 @@
         if (!msg.forwardedFrom || sending || dispatching || tabLoading) return;
         const target = chatTabs.find(t => t.id === activeTabId);
         if (!target) return;
-        // Remove the forwarded copy from this chat's view and history, then
-        // dispatch the content as a fresh prompt.
-        const idx = messages.indexOf(msg);
-        if (idx !== -1) {
-            messages = messages.filter((_, i) => i !== idx);
-            if (session && msg.timestamp) {
-                api.deleteMessage(session.id, msg.timestamp).catch(e => console.error(e));
-            }
-        }
-        await dispatchMessage(msg.content);
+        // Preserve the original if preflight, conflict approval or the send fails.
+        const sessionId = session?.id;
+        const sent = await dispatchMessage(msg.content);
+        if (sent && session?.id === sessionId) await deleteMessage(msg);
     }
 
     // Stop whatever the AI is currently doing for this chat: an in-flight
     // flow run or a direct streaming response.
     async function stopChat() {
         try { await cancelActiveDispatch(); }
-        catch (e) { console.error('stopChat failed:', e); }
+        catch (e) {
+            console.error('stopChat failed:', e);
+            messages = [...messages, { role: 'error', content: `Failed to stop: ${e}. Try Stop again.`, timestamp: Date.now() }];
+            scrollToBottom();
+        }
     }
 
     /** @param {string} content @param {string | null} draft */
@@ -1389,6 +1404,7 @@
                 if (run.flowId) {
                     flowComplete = true;
                     flowOutcome = flowOutcomeLabel(flowSteps, event.payload?.stopped);
+                    if (coverageAccepted.length && flowOutcome === 'Flow complete') flowOutcome = 'Flow finished with unverified exceptions — not a pass';
                     if (flowOutcome !== 'Flow complete') flowProgressExpanded = true;
                 }
                 detachRunListeners();
@@ -1397,7 +1413,25 @@
                 // Context usage grew with the new messages.
                 refreshContextUsage();
             });
+            // Manual tool approvals and errors also occur without a flow.
+            unlistenToolApproval = await listen(`chat://tool-approval/${s.id}`, (event) => {
+                toolApprovals = updatePendingPrompts(toolApprovals, event.payload);
+                scrollToBottom();
+            });
+            unlistenError = await listen(`chat://error/${s.id}`, (event) => {
+                messages = [...messages, { role: 'error', content: event.payload?.message || 'Chat error', timestamp: Date.now() }];
+                if (run.flowId) finishFlowError();
+            });
             if (run.flowId) {
+                coverageDecisions = createCoverageDecisions({
+                    listen, resolve: api.resolveCoverageDecision, flowId: run.flowId, sessionId: s.id,
+                    onChange: ({ requests, accepted }) => {
+                        coverageRequests = requests;
+                        coverageAccepted = accepted;
+                        scrollToBottom();
+                    },
+                });
+                await coverageDecisions.start();
                 // Flow mode: load the full node list so pending nodes (e.g.
                 // Finish) show from the start, then track progress + errors.
                 await loadFlowNodeList(run.flowId);
@@ -1423,10 +1457,6 @@
                     const p = event.payload || {};
                     flowSteps = updateFlowStep(flowSteps, p, 'done');
                 });
-                unlistenError = await listen(`chat://error/${s.id}`, (event) => {
-                    messages = [...messages, { role: 'error', content: event.payload?.message || 'Flow error', timestamp: Date.now() }];
-                    finishFlowError();
-                });
                 unlistenNarration = await listen(`chat://narration/${s.id}`, (event) => {
                     flowNarration = [...flowNarration, {
                         message: event.payload?.message || '',
@@ -1437,15 +1467,6 @@
                 });
                 unlistenToolLimit = await listen(`chat://tool-limit/${s.id}`, (event) => {
                     toolLimitPrompts = updatePendingPrompts(toolLimitPrompts, event.payload);
-                    scrollToBottom();
-                });
-                // Tool-approval requests fire in both flow and direct-chat
-                // modes whenever the permission mode is 'manual'.
-                unlistenToolApproval = await listen(`chat://tool-approval/${s.id}`, (event) => {
-                    // Resolution acks ({ id, resolved }) must not clobber the
-                    // pending request — that made the prompt jump to the
-                    // orphan slot at the bottom before snapping back.
-                    toolApprovals = updatePendingPrompts(toolApprovals, event.payload);
                     scrollToBottom();
                 });
                 unlistenPlanQuestions = await listen(`chat://plan-questions/${s.id}`, (event) => {
@@ -1501,6 +1522,7 @@
             // otherwise infer null-only arguments under checkJs.
             const sendMessage = /** @type {(id: string, content: string, server: string | null, flow: string | null, permission: string) => Promise<unknown>} */ (api.sendMessage);
             await sendMessage(s.id, content, run.server, run.flowId, run.permission);
+            return !run.cancelled;
         } catch (e) {
             // A user-initiated stop is expected — no error bubble for it.
             const msg = String(e);
@@ -1531,6 +1553,9 @@
     // Detach event listeners without touching the flow panel state, so a
     // completed flow's panel stays visible (collapsed) above the response.
     function detachRunListeners() {
+        coverageDecisions?.dispose();
+        coverageDecisions = null;
+        coverageRequests = [];
         if (deltaFlushTimer) { clearTimeout(deltaFlushTimer); deltaFlushTimer = null; }
         if (pendingDelta) { streamingContent += pendingDelta; pendingDelta = ''; }
         if (unlistenDelta) { unlistenDelta(); unlistenDelta = null; }
@@ -1559,6 +1584,7 @@
 
     function cleanupListeners() {
         detachRunListeners();
+        coverageAccepted = [];
         flowSteps = [];
         flowNarration = [];
         flowComplete = false;
@@ -1925,7 +1951,9 @@
                 {/if}
             </div>
         {/each}
-        {#if flowSteps.length || flowNarration.length}
+        <CoverageDecisionCards requests={coverageRequests} accepted={coverageAccepted}
+            onDecision={decideCoverage} />
+        {#if flowSteps.length || flowNarration.length || toolLimitPrompts.length || planQuestionRequests.length || planApprovalRequests.length || planFeedbackRequests.length || userConfirmationRequests.length || instructionProposals.length}
             <div class={["flow-progress", { "collapsed": flowComplete && !flowProgressExpanded }]}>
                 <button
                     class={["flow-progress-title", { "clickable": flowComplete }]}
@@ -2212,17 +2240,26 @@
                             {@render instructionProposalPanel(proposal.node_id)}
                         {/each}
                     {/if}
-                    {#if toolApproval && !flowSteps.some(st => st.node_id === toolApproval.node_id)}
+                    {#each toolLimitPrompts.filter(prompt => !flowSteps.some(st => st.node_id === prompt.node_id)) as prompt (prompt.id || prompt.node_id)}
+                        <div class="tool-limit-prompt">
+                            <div class="tool-limit-text">{prompt.node_label || 'Step'} hit its tool-call limit ({prompt.limit} rounds).</div>
+                            <div class="tool-limit-buttons">
+                                <button class="tool-limit-btn" onclick={() => resolveToolLimit(false, prompt)}>End step</button>
+                                <button class="tool-limit-btn tool-limit-extend" onclick={() => resolveToolLimit(true, prompt)}>+ Extend {prompt.limit}</button>
+                            </div>
+                        </div>
+                    {/each}
+                    {#each toolApprovals.filter(prompt => !flowSteps.some(st => st.node_id === prompt.node_id)) as toolApproval (toolApproval.id)}
                         <div class="tool-approval-prompt">
                             <div class="tool-approval-text">
                                 <strong>{toolApproval.node_label || 'The agent'}</strong> wants to {toolApproval.summary || toolApproval.name}
                             </div>
                             <div class="tool-limit-buttons">
-                                <button class="tool-limit-btn" onclick={() => resolveToolApproval(false)}>Deny</button>
-                                <button class="tool-limit-btn tool-limit-extend" onclick={() => resolveToolApproval(true)}>Approve</button>
+                                <button class="tool-limit-btn" onclick={() => resolveToolApproval(false, toolApproval)}>Deny</button>
+                                <button class="tool-limit-btn tool-limit-extend" onclick={() => resolveToolApproval(true, toolApproval)}>Approve</button>
                             </div>
                         </div>
-                    {/if}
+                    {/each}
                     {const orphanNarration = $derived(flowNarration.filter(l => !l.node_id || !flowSteps.some(st => st.node_id === l.node_id)))}
                     {#each orphanNarration as line, li}
                         <div class={line.kind === 'brief' ? 'flow-brief-card' : line.kind === 'loop-warning' ? 'flow-loop-warning' : 'flow-narration'}>
@@ -2249,16 +2286,18 @@
                 <div class="content thinking">Thinking...</div>
             </div>
         {/if}
-        {#if toolApproval && !activeFlow}
+        {#if !flowSteps.length && !flowNarration.length && !toolLimitPrompts.length && !planQuestionRequests.length && !planApprovalRequests.length && !planFeedbackRequests.length && !userConfirmationRequests.length && !instructionProposals.length}
+            {#each toolApprovals as toolApproval (toolApproval.id)}
             <div class="tool-approval-prompt">
                 <div class="tool-approval-text">
                     <strong>The agent</strong> wants to {toolApproval.summary || toolApproval.name}
                 </div>
                 <div class="tool-limit-buttons">
-                    <button class="tool-limit-btn" onclick={() => resolveToolApproval(false)}>Deny</button>
-                    <button class="tool-limit-btn tool-limit-extend" onclick={() => resolveToolApproval(true)}>Approve</button>
+                    <button class="tool-limit-btn" onclick={() => resolveToolApproval(false, toolApproval)}>Deny</button>
+                    <button class="tool-limit-btn tool-limit-extend" onclick={() => resolveToolApproval(true, toolApproval)}>Approve</button>
                 </div>
             </div>
+            {/each}
         {/if}
         {#if toolConflict}
             <div class="tool-conflict-prompt">
@@ -2603,7 +2642,7 @@
             disabled={(!whisperRunning && !recording) || whisperStarting}
             title={recording ? 'Stop recording' : whisperRunning ? 'Speak to text' : app.serverStarting?.Whisper ? 'Waiting for Whisper server to start...' : 'Start the Whisper server first to use voice to text'}
         >{#if recording}⏹{:else if whisperStarting}<span class="spin-icon">◌</span>{:else}🎤{/if}</button>
-        {#if sending}
+        {#if sending || dispatching}
             <button class="stop-btn" onclick={stopChat} title="Stop the AI's response">⏹ Stop</button>
         {:else}
             <button onclick={send} disabled={!input.trim()}>Send</button>
@@ -2664,7 +2703,7 @@
         display: flex;
         align-items: center;
         background: var(--bg-tertiary);
-        border: 1px solid var(--border);
+        border: 1px solid var(--btn-border);
         border-radius: 4px 4px 0 0;
         flex-shrink: 0;
         /* Fixed width so tabs never shift position as more are opened */
@@ -2701,7 +2740,7 @@
     .tab-close:hover { color: var(--error, #f7768e); }
     .tab-rename {
         background: var(--bg);
-        border: 1px solid var(--accent);
+        border: 1px solid var(--btn-border);
         border-radius: 3px;
         color: var(--text);
         font-size: 11px;
@@ -2712,7 +2751,7 @@
     .tab-rename:focus { outline: none; }
     .new-chat {
         background: transparent;
-        border: 1px solid var(--border);
+        border: 1px solid var(--btn-border);
         color: var(--text-muted);
         font-size: 12px;
         padding: 3px 10px;
@@ -2742,7 +2781,7 @@
         align-self: center;
         margin-top: auto;
         background: var(--bg-tertiary);
-        border: 1px solid var(--border);
+        border: 1px solid var(--btn-border);
         border-radius: 999px;
         color: var(--text);
         font-size: 11px;
@@ -2790,7 +2829,7 @@
         align-items: center;
         justify-content: center;
         background: var(--bg-tertiary);
-        border: 1px solid var(--border);
+        border: 1px solid var(--btn-border);
         border-radius: 50%;
         color: var(--text-muted);
         font-size: 9px;
@@ -2829,7 +2868,7 @@
         align-items: center;
         justify-content: center;
         background: var(--bg-tertiary);
-        border: 1px solid var(--border);
+        border: 1px solid var(--btn-border);
         border-radius: 50%;
         color: var(--text-muted);
         font-size: 10px;
@@ -2869,7 +2908,7 @@
         align-items: center;
         justify-content: center;
         background: var(--bg-tertiary);
-        border: 1px solid var(--border);
+        border: 1px solid var(--btn-border);
         border-radius: 50%;
         color: var(--text-muted);
         font-size: 10px;
@@ -2929,7 +2968,7 @@
         display: block;
         margin-top: 6px;
         background: color-mix(in srgb, var(--success) 15%, transparent);
-        border: 1px solid var(--success);
+        border: 1px solid var(--btn-border);
         border-radius: 4px;
         color: var(--success);
         font-size: 11px;
@@ -2951,7 +2990,7 @@
         padding: 6px 10px;
         margin-top: 8px;
         background: var(--bg);
-        border: 1px solid var(--border);
+        border: 1px solid var(--btn-border);
         border-radius: 6px;
     }
     .forward-picker-label {
@@ -2964,7 +3003,7 @@
         min-width: 0;
         background: var(--bg);
         color: var(--text);
-        border: 1px solid var(--border);
+        border: 1px solid var(--btn-border);
         border-radius: 4px;
         font-size: 11px;
         font-family: inherit;
@@ -2973,7 +3012,7 @@
     .forward-picker-go,
     .forward-picker-cancel {
         background: color-mix(in srgb, var(--accent) 15%, transparent);
-        border: 1px solid var(--accent);
+        border: 1px solid var(--btn-border);
         border-radius: 4px;
         color: var(--accent);
         font-size: 11px;
@@ -3253,7 +3292,7 @@
 
     .tool-limit-btn {
         background: var(--bg-secondary);
-        border: 1px solid var(--border);
+        border: 1px solid var(--btn-border);
         border-radius: 4px;
         color: var(--text);
         font-size: 11px;
@@ -3317,7 +3356,7 @@
 
     .plan-option-btn {
         background: var(--bg-secondary);
-        border: 1px solid var(--border);
+        border: 1px solid var(--btn-border);
         border-radius: 4px;
         color: var(--text);
         font-size: 11px;
@@ -3352,7 +3391,7 @@
         width: 100%;
         box-sizing: border-box;
         background: var(--bg-secondary);
-        border: 1px solid var(--border);
+        border: 1px solid var(--btn-border);
         border-radius: 4px;
         color: var(--text);
         font-size: 10px;
@@ -3367,7 +3406,7 @@
     }
     .plan-submit-btn {
         background: color-mix(in srgb, var(--success) 15%, transparent);
-        border: 1px solid var(--success);
+        border: 1px solid var(--btn-border);
         border-radius: 4px;
         color: var(--success);
         font-size: 11px;

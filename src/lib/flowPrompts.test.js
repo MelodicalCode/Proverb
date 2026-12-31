@@ -26,3 +26,8 @@ test('repeated request events update without duplicating and legacy node-only li
     assert.equal(prompts.length, 2);
     assert.equal(prompts[0].limit, 10);
 });
+
+test('partial request updates retain the node routing and usable prompt details', () => {
+    const request = { id: 'request', node_id: 'node', name: 'shell', summary: 'run tests' };
+    assert.deepEqual(updatePendingPrompts([request], { id: 'request', summary: 'retry tests' }), [{ ...request, summary: 'retry tests' }]);
+});

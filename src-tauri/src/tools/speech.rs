@@ -7,30 +7,36 @@ use tauri::Emitter;
 
 const WHISPER_URL: &str = "http://127.0.0.1:8178/inference";
 
-/// Get the configured STT endpoint URL, or fall back to local Whisper.
-fn get_stt_url() -> String {
-    crate::server::load_stt_endpoint()
-        .map(|cfg| format!("{}/audio/transcriptions", cfg.url.trim_end_matches('/')))
-        .unwrap_or_else(|| WHISPER_URL.to_string())
+fn transcription_request(client: &reqwest::blocking::Client, config: Option<crate::server::SttEndpointConfig>, pcm: &[u8]) -> Result<reqwest::blocking::Request, String> {
+    let part = reqwest::blocking::multipart::Part::bytes(pcm_to_wav(pcm))
+        .file_name("chunk.wav").mime_str("audio/wav").map_err(|e| e.to_string())?;
+    let mut form = reqwest::blocking::multipart::Form::new()
+        .part("file", part).text("temperature", "0").text("response_format", "json");
+    let url = if let Some(cfg) = &config {
+        if cfg.model.trim().is_empty() { return Err("STT model is required".into()); }
+        form = form.text("model", cfg.model.trim().to_string());
+        format!("{}/audio/transcriptions", crate::server::stt_base_url(&cfg.url)?)
+    } else { WHISPER_URL.to_string() };
+    let mut request = client.post(url).multipart(form);
+    if let Some(key) = config.as_ref().and_then(|c| c.api_key.as_deref()).map(str::trim).filter(|k| !k.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    request.build().map_err(|e| e.to_string())
 }
 
-/// Get the configured STT API key, if any.
-fn get_stt_api_key() -> Option<String> {
-    crate::server::load_stt_endpoint().and_then(|cfg| cfg.api_key)
-}
-
-/// Get the configured STT model name, if any.
-fn get_stt_model() -> Option<String> {
-    crate::server::load_stt_endpoint().map(|cfg| cfg.model)
-}
 const SAMPLE_RATE: u32 = 16000;
 /// RMS threshold (normalized) above which a 20ms frame counts as speech.
 /// Set high enough to reject background noise (TV, room hum) while still
 /// catching direct speech in front of the mic.
 const SPEECH_RMS: f32 = 0.02;
 /// Consecutive silent frames (of 20ms) that end a speech utterance.
-/// 15 frames = 300ms of silence — short so text appears quickly.
-const SILENCE_FRAMES_TO_END: usize = 15;
+/// 25 frames = 500ms: tolerate natural pauses without splitting every phrase.
+const SILENCE_FRAMES_TO_END: usize = 25;
+const PRE_ROLL_FRAMES: usize = 10;
+
+fn speech_active(rms: f32, already_speaking: bool) -> bool {
+    rms > if already_speaking { SPEECH_RMS * 0.6 } else { SPEECH_RMS }
+}
 /// Minimum speech frames before an utterance is worth transcribing.
 const MIN_SPEECH_FRAMES: usize = 10; // 200ms
 /// Hard cap on utterance length (frames). 600 frames = 12s.
@@ -43,6 +49,33 @@ struct Recording {
 
 static RECORDING: Mutex<Option<Recording>> = Mutex::new(None);
 
+/// Poll capture output so stopping does not depend on the microphone producing data.
+fn read_capture_frame(stdout: &mut std::process::ChildStdout, frame: &mut [u8], stop: &AtomicBool) -> std::io::Result<bool> {
+    let mut filled = 0;
+    while filled < frame.len() {
+        if stop.load(Ordering::Relaxed) { return Ok(false); }
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let mut fd = libc::pollfd { fd: stdout.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+            let ready = unsafe { libc::poll(&mut fd, 1, 100) };
+            if ready < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.kind() == std::io::ErrorKind::Interrupted { continue; }
+                return Err(error);
+            }
+            if ready == 0 { continue; }
+        }
+        match stdout.read(&mut frame[filled..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
 /// Start recording from the default mic. Uses client-side energy VAD to
 /// detect utterances: when you pause for ~500ms after speaking, the
 /// accumulated utterance is sent to Whisper and the result emitted as
@@ -50,11 +83,9 @@ static RECORDING: Mutex<Option<Recording>> = Mutex::new(None);
 /// waiting for fixed time windows.
 #[tauri::command]
 pub async fn start_recording(app: tauri::AppHandle) -> Result<(), String> {
-    {
-        let guard = RECORDING.lock().unwrap();
-        if guard.as_ref().map(|r| !r.stop.load(Ordering::Relaxed)).unwrap_or(false) {
-            return Err("Already recording".into());
-        }
+    let mut recording = RECORDING.lock().unwrap();
+    if recording.as_ref().and_then(|r| r.handle.as_ref()).map(|h| !h.is_finished()).unwrap_or(false) {
+        return Err("Already recording".into());
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -97,29 +128,23 @@ pub async fn start_recording(app: tauri::AppHandle) -> Result<(), String> {
         let mut speech_frames = 0usize;
         let mut silence_run = 0usize;
         let mut in_speech = false;
+        let mut pre_roll = std::collections::VecDeque::<Vec<u8>>::new();
         // Only one transcription in flight; buffer overflow while busy.
         let busy = Arc::new(AtomicBool::new(false));
 
-        'capture: while !stop_clone.load(Ordering::Relaxed) {
-            let mut filled = 0;
-            while filled < frame.len() {
-                match stdout.read(&mut frame[filled..]) {
-                    Ok(0) => break 'capture,
-                    Ok(n) => filled += n,
-                    Err(_) => break 'capture,
-                }
-            }
-            if filled < frame.len() {
-                frame.truncate(filled);
-            }
-
+        while read_capture_frame(&mut stdout, &mut frame, &stop_clone).unwrap_or(false) {
             let rms = frame_rms(&frame);
-            let is_speech = rms > SPEECH_RMS;
+            let is_speech = speech_active(rms, in_speech);
 
             // Emit level for UI feedback while recording
             let _ = app.emit("speech://level", serde_json::json!({ "rms": rms, "noise": 0.0 }));
 
             if is_speech {
+                if !in_speech {
+                    for buffered in pre_roll.drain(..) {
+                        utterance.extend_from_slice(&buffered);
+                    }
+                }
                 in_speech = true;
                 silence_run = 0;
                 speech_frames += 1;
@@ -127,7 +152,12 @@ pub async fn start_recording(app: tauri::AppHandle) -> Result<(), String> {
             } else if in_speech {
                 silence_run += 1;
                 utterance.extend_from_slice(&frame);
-                // End utterance after enough silence, or at max length.
+            } else {
+                pre_roll.push_back(frame.clone());
+                if pre_roll.len() > PRE_ROLL_FRAMES { pre_roll.pop_front(); }
+            }
+            // Continuous speech must also hit the hard cap.
+            if in_speech {
                 if silence_run >= SILENCE_FRAMES_TO_END
                     || utterance.len() >= MAX_UTTERANCE_FRAMES * frame_bytes
                 {
@@ -162,7 +192,7 @@ pub async fn start_recording(app: tauri::AppHandle) -> Result<(), String> {
         let _ = child.wait();
     });
 
-    *RECORDING.lock().unwrap() = Some(Recording { stop, handle: Some(handle) });
+    *recording = Some(Recording { stop, handle: Some(handle) });
     Ok(())
 }
 
@@ -190,61 +220,22 @@ fn frame_rms(frame: &[u8]) -> f32 {
     ((sum_sq / samples as f64).sqrt() / 32768.0) as f32
 }
 
+fn send_transcription(client: &reqwest::blocking::Client, config: Option<crate::server::SttEndpointConfig>, pcm: &[u8]) -> Result<String, String> {
+    let request = transcription_request(client, config, pcm)?;
+    let response = client.execute(request).map_err(|e| format!("STT request failed: {e}"))?;
+    if !response.status().is_success() {
+        return Err(format!("STT endpoint returned HTTP {}", response.status()));
+    }
+    let json: serde_json::Value = response.json().map_err(|e| format!("Bad response from STT endpoint: {e}"))?;
+    let text = json["text"].as_str().ok_or("STT response is missing a text field")?;
+    Ok(clean_text(text))
+}
+
 fn transcribe(client: &reqwest::blocking::Client, app: &tauri::AppHandle, pcm: &[u8]) {
-    let wav = pcm_to_wav(pcm);
-    let url = get_stt_url();
-    let api_key = get_stt_api_key();
-    let model = get_stt_model();
-
-    let Ok(part) = reqwest::blocking::multipart::Part::bytes(wav)
-        .file_name("chunk.wav")
-        .mime_str("audio/wav")
-    else {
-        let _ = app.emit("speech://error", "Failed to build audio payload");
-        return;
-    };
-
-    let mut form = reqwest::blocking::multipart::Form::new()
-        .part("file", part)
-        .text("temperature", "0");
-
-    // Add model field if using a custom endpoint (OpenAI-compatible API requires it).
-    // Clone to owned String so it outlives the borrow.
-    if let Some(m) = model {
-        form = form.text("model", m.clone());
-    }
-
-    let mut request = client.post(&url).multipart(form);
-
-    // Add Authorization header if API key is configured.
-    if let Some(ref key) = api_key {
-        request = request.header("Authorization", format!("Bearer {}", key));
-    }
-
-    let resp = request.send();
-    match resp {
-        Ok(r) if r.status().is_success() => {
-            match r.json::<serde_json::Value>() {
-                Ok(json) => {
-                    let text = json["text"].as_str().unwrap_or("").trim().to_string();
-                    let cleaned = clean_text(&text);
-                    if cleaned.is_empty() {
-                        let _ = app.emit("speech://status", "No speech detected");
-                    } else {
-                        let _ = app.emit("speech://text", &cleaned);
-                    }
-                }
-                Err(e) => {
-                    let _ = app.emit("speech://error", format!("Bad response from STT endpoint: {}", e));
-                }
-            }
-        }
-        Ok(r) => {
-            let _ = app.emit("speech://error", format!("STT endpoint returned HTTP {}", r.status()));
-        }
-        Err(e) => {
-            let _ = app.emit("speech://error", format!("STT request failed: {}", e));
-        }
+    match send_transcription(client, crate::server::load_stt_endpoint(), pcm) {
+        Ok(text) if text.is_empty() => { let _ = app.emit("speech://status", "No speech detected"); }
+        Ok(text) => { let _ = app.emit("speech://text", text); }
+        Err(error) => { let _ = app.emit("speech://error", error); }
     }
 }
 
@@ -404,18 +395,7 @@ pub async fn start_input_level(app: tauri::AppHandle) -> Result<(), String> {
         // Rolling window of recent frame RMS values for noise floor estimate
         let mut recent: Vec<f32> = Vec::new();
 
-        'capture: while !stop_clone.load(Ordering::Relaxed) {
-            let mut filled = 0;
-            while filled < frame.len() {
-                match stdout.read(&mut frame[filled..]) {
-                    Ok(0) => break 'capture,
-                    Ok(n) => filled += n,
-                    Err(_) => break 'capture,
-                }
-            }
-            if filled < frame.len() {
-                frame.truncate(filled);
-            }
+        while read_capture_frame(&mut stdout, &mut frame, &stop_clone).unwrap_or(false) {
             let rms = frame_rms(&frame);
             recent.push(rms);
             if recent.len() > 30 { recent.remove(0); } // ~3s window
@@ -444,4 +424,127 @@ pub async fn stop_input_level() -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod transcription_route_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_capture_can_stop_even_in_a_partial_frame() {
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "printf x; read line"])
+            .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_reader = stop.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let result = read_capture_frame(&mut stdout, &mut [0; 640], &stop_reader);
+            tx.send(result).unwrap();
+        });
+        std::thread::sleep(Duration::from_millis(150));
+        assert!(rx.try_recv().is_err(), "partial frames must not be delivered");
+        stop.store(true, Ordering::Relaxed);
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        // Unblock and reap the fixture even if the regression reappears.
+        let _ = child.kill();
+        let _ = child.wait();
+        reader.join().unwrap();
+        assert!(!result.expect("stop must interrupt a stalled read").unwrap());
+    }
+    use std::io::Write;
+
+    #[test]
+    fn custom_route_sends_authenticated_pcm_wav_multipart_to_local_mock() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut bytes = Vec::new();
+            let mut buffer = [0; 4096];
+            loop {
+                let n = socket.read(&mut buffer).unwrap();
+                assert!(n > 0);
+                bytes.extend_from_slice(&buffer[..n]);
+                if let Some(end) = bytes.windows(4).position(|b| b == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
+                    let size: usize = headers.lines().find_map(|l| l.strip_prefix("content-length: ")).unwrap().parse().unwrap();
+                    if bytes.len() >= end + 4 + size { break; }
+                }
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 16\r\nConnection: close\r\n\r\n{\"text\":\"hello\"}").unwrap();
+            bytes
+        });
+        let client = reqwest::blocking::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+        let pcm = [0, 0, 255, 127, 0, 128];
+        let config = crate::server::SttEndpointConfig {
+            name: "local mock".into(), url: format!("http://{address}/v1/audio/transcriptions/"),
+            api_key: Some(" synthetic-test-token ".into()), model: "test-whisper".into(),
+        };
+        let request = transcription_request(&client, Some(config), &pcm).unwrap();
+        assert_eq!(client.execute(request).unwrap().json::<serde_json::Value>().unwrap()["text"], "hello");
+        let bytes = server.join().unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.starts_with("POST /v1/audio/transcriptions HTTP/1.1"));
+        assert!(text.to_lowercase().contains("authorization: bearer synthetic-test-token\r\n"));
+        assert!(text.contains("name=\"model\"\r\n\r\ntest-whisper"));
+        assert!(text.contains("name=\"response_format\"\r\n\r\njson"));
+        assert!(text.contains("filename=\"chunk.wav\""));
+        let start = bytes.windows(4).position(|b| b == b"RIFF").unwrap();
+        let wav = &bytes[start..start + 44 + pcm.len()];
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(u16::from_le_bytes(wav[20..22].try_into().unwrap()), 1);
+        assert_eq!(u16::from_le_bytes(wav[22..24].try_into().unwrap()), 1);
+        assert_eq!(u32::from_le_bytes(wav[24..28].try_into().unwrap()), 16000);
+        assert_eq!(u16::from_le_bytes(wav[34..36].try_into().unwrap()), 16);
+        assert_eq!(&wav[44..], &pcm);
+    }
+
+    #[test]
+    fn custom_http_and_payload_errors_are_not_silently_accepted_or_retried() {
+        for (status, body, expected) in [("401 Unauthorized", "denied", "HTTP 401"),
+            ("200 OK", "not json", "Bad response"), ("200 OK", "{}", "missing a text field")] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut buffer = [0; 8192];
+                let _ = socket.read(&mut buffer).unwrap();
+                let response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).unwrap();
+            });
+            let client = reqwest::blocking::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap();
+            let config = crate::server::SttEndpointConfig { url: format!("http://{address}/v1"), model: "mock".into(), ..Default::default() };
+            let error = send_transcription(&client, Some(config), &[0, 0]).unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn local_fallback_is_only_used_without_custom_configuration() {
+        let client = reqwest::blocking::Client::new();
+        let local = transcription_request(&client, None, &[0, 0]).unwrap();
+        assert_eq!(local.url().as_str(), WHISPER_URL);
+        assert!(!local.headers().contains_key("authorization"));
+        let invalid = crate::server::SttEndpointConfig { url: "not a URL".into(), model: "test".into(), ..Default::default() };
+        assert!(transcription_request(&client, Some(invalid), &[0, 0]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod voice_detection_tests {
+    use super::*;
+
+    #[test]
+    fn quiet_syllables_continue_speech_without_triggering_idle_recording() {
+        assert!(!speech_active(0.015, false));
+        assert!(speech_active(0.015, true));
+        assert!(!speech_active(0.005, true));
+        assert!(speech_active(0.03, false));
+    }
 }

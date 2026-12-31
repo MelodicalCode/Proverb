@@ -78,6 +78,91 @@
             black: '#1a1a1a', red: '#a33030', green: '#1e6b3a', yellow: '#6b6a1e',
             blue: '#1f4e79', magenta: '#7a3030', cyan: '#2e6b6a', white: '#f0f0f0',
         },
+        'h@x0r': {
+            background: '#031b02', foreground: '#2fd91f', cursor: '#2fd91f', selectionBackground: '#145b11',
+            black: '#031b02', red: '#145b11', green: '#2fd91f', yellow: '#146c11',
+            blue: '#2fd91f', magenta: '#146c11', cyan: '#145b11', white: '#2fd91f',
+        },
+        'red-dark': {
+            background: '#1c1214', foreground: '#f0dcdc', cursor: '#f25c63', selectionBackground: '#4d262c',
+            black: '#170e10', red: '#ff4d57', green: '#7fc98a', yellow: '#e0b45f',
+            blue: '#f25c63', magenta: '#e07a9c', cyan: '#e08a7a', white: '#f0dcdc',
+        },
+        'green-dark': {
+            background: '#121a14', foreground: '#dcedde', cursor: '#4ade80', selectionBackground: '#22402c',
+            black: '#0e1510', red: '#f26d6d', green: '#4ade80', yellow: '#e0c95f',
+            blue: '#4ade80', magenta: '#8adcb0', cyan: '#5fd6b0', white: '#dcedde',
+        },
+        'blue-dark': {
+            background: '#101623', foreground: '#d8e2f2', cursor: '#5b9dff', selectionBackground: '#243a5e',
+            black: '#0c111c', red: '#f26d7d', green: '#63c98a', yellow: '#e0b45f',
+            blue: '#5b9dff', magenta: '#8f9dff', cyan: '#5bc8f2', white: '#d8e2f2',
+        },
+        'purple-dark': {
+            background: '#171223', foreground: '#e4dcf5', cursor: '#b48aff', selectionBackground: '#3a2c5e',
+            black: '#120e1c', red: '#f26d8c', green: '#6ecf92', yellow: '#e0b45f',
+            blue: '#b48aff', magenta: '#d98aff', cyan: '#8ab4f2', white: '#e4dcf5',
+        },
+        'pink-dark': {
+            background: '#1e1219', foreground: '#f2dce8', cursor: '#f472b6', selectionBackground: '#4d2640',
+            black: '#180e14', red: '#fb5f7a', green: '#6ecf92', yellow: '#e0b45f',
+            blue: '#f472b6', magenta: '#f472d0', cyan: '#e08ab4', white: '#f2dce8',
+        },
+        'yellow-dark': {
+            background: '#1c1a10', foreground: '#f0ecd8', cursor: '#facc15', selectionBackground: '#4d4522',
+            black: '#17150c', red: '#f26d6d', green: '#8fce6a', yellow: '#facc15',
+            blue: '#facc15', magenta: '#f2b45f', cyan: '#e0d06a', white: '#f0ecd8',
+        },
+        'orange-dark': {
+            background: '#1c1410', foreground: '#f0e2d8', cursor: '#fb923c', selectionBackground: '#4d3222',
+            black: '#170f0c', red: '#f26d6d', green: '#8fce6a', yellow: '#fbbf24',
+            blue: '#fb923c', magenta: '#f28a8a', cyan: '#f2b45f', white: '#f0e2d8',
+        },
+        'red-light': {
+            background: '#faf0f0', foreground: '#3d1a1e', cursor: '#c22730', selectionBackground: '#e8c4c8',
+            black: '#2a1214', red: '#c22730', green: '#2e7d43', yellow: '#8c5c1a',
+            blue: '#c22730', magenta: '#a33a5e', cyan: '#a35a4a', white: '#5a3a3e',
+        },
+        'green-light': {
+            background: '#f0faf2', foreground: '#1a3d22', cursor: '#1e8e4a', selectionBackground: '#c4e4cc',
+            black: '#122a16', red: '#c23a3a', green: '#1e8e4a', yellow: '#8c6a1a',
+            blue: '#1e8e4a', magenta: '#2a8e66', cyan: '#1a8e70', white: '#3a5e42',
+        },
+        'blue-light': {
+            background: '#f0f4fa', foreground: '#1a2438', cursor: '#2563c2', selectionBackground: '#c4d4ec',
+            black: '#141c2a', red: '#c23a4a', green: '#2e7d43', yellow: '#8c5c1a',
+            blue: '#2563c2', magenta: '#5a5ac2', cyan: '#2a7aa3', white: '#3e4e6a',
+        },
+        'purple-light': {
+            background: '#f5f0fa', foreground: '#2c1a3d', cursor: '#7c3aed', selectionBackground: '#d8c8ec',
+            black: '#1e122a', red: '#c23a5e', green: '#2e7d43', yellow: '#8c5c1a',
+            blue: '#7c3aed', magenta: '#a33ac2', cyan: '#5a6ac2', white: '#4e3e6a',
+        },
+        'pink-light': {
+            background: '#faf0f5', foreground: '#3d1a2c', cursor: '#d43f8d', selectionBackground: '#ecc8dc',
+            black: '#2a121e', red: '#d42a4a', green: '#2e7d43', yellow: '#8c5c1a',
+            blue: '#d43f8d', magenta: '#c23aa3', cyan: '#a35a82', white: '#6a3e56',
+        },
+        'yellow-light': {
+            background: '#faf8f0', foreground: '#3d361a', cursor: '#a3820a', selectionBackground: '#e8e0c0',
+            black: '#2a2612', red: '#c23a3a', green: '#4a7d2a', yellow: '#a3820a',
+            blue: '#a3820a', magenta: '#a36a2a', cyan: '#8a7d2a', white: '#6a5e3a',
+        },
+        'orange-light': {
+            background: '#faf4f0', foreground: '#3d281a', cursor: '#d96a1a', selectionBackground: '#ecd4c0',
+            black: '#2a1c12', red: '#c23a3a', green: '#4a7d2a', yellow: '#a3720a',
+            blue: '#d96a1a', magenta: '#c25a5a', cyan: '#a37a3a', white: '#6a523e',
+        },
+        'minimalist-dark': {
+            background: '#161616', foreground: '#e8e8e8', cursor: '#e8e8e8', selectionBackground: '#333333',
+            black: '#161616', red: '#b0b0b0', green: '#8a8a8a', yellow: '#8a8a8a',
+            blue: '#e8e8e8', magenta: '#8a8a8a', cyan: '#8a8a8a', white: '#e8e8e8',
+        },
+        'minimalist-light': {
+            background: '#f4f4f4', foreground: '#1a1a1a', cursor: '#1a1a1a', selectionBackground: '#d0d0d0',
+            black: '#1a1a1a', red: '#565656', green: '#7a7a7a', yellow: '#7a7a7a',
+            blue: '#1a1a1a', magenta: '#7a7a7a', cyan: '#7a7a7a', white: '#1a1a1a',
+        },
     };
 
     async function open() {

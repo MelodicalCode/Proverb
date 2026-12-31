@@ -7,7 +7,7 @@
     let starting = $state(/** @type {Record<string, boolean>} */ ({}));
     let installing = $state(/** @type {Record<string, boolean>} */ ({}));
     let updating = $state(/** @type {Record<string, boolean>} */ ({}));
-    let installProgress = $state({ server: '', phase: '', message: '' });
+    let installProgress = $state(/** @type {Record<string, { phase: string, message: string }>} */ ({}));
     let pollTimer = null;
     let expanded = $state(/** @type {Record<string, boolean>} */ ({}));
     let collapsed = $state(false);
@@ -285,6 +285,8 @@
 
     // Custom STT endpoint state for Whisper modal
     let sttModal = $state(/** @type {boolean} */ (false));
+    let sttSaved = $state(/** @type {{ name: string, url: string, model: string } | null} */ (null));
+    let sttSaving = $state(false);
     let sttEndpoint = $state(/** @type {{ name: string, url: string, apiKey: string, model: string } | null} */ (null));
     let sttPresetSelected = $state('');
     let sttModels = $state(/** @type {string[]} */ ([]));
@@ -294,11 +296,8 @@
     async function loadSttEndpointConfig() {
         try {
             const cfg = await api.getSttEndpoint();
-            if (cfg) {
-                sttEndpoint = { name: cfg.name, url: cfg.url, apiKey: '', model: cfg.model };
-            } else {
-                sttEndpoint = null;
-            }
+            sttSaved = cfg;
+            sttEndpoint = cfg ? { name: cfg.name, url: cfg.url, apiKey: '', model: cfg.model } : null;
         } catch {
             sttEndpoint = null;
         }
@@ -307,11 +306,12 @@
         sttFetchStatus = '';
     }
 
-    function openSttModal() {
+    async function openSttModal() {
+        await loadSttEndpointConfig();
         sttModal = true;
-        if (!sttEndpoint) {
-            sttEndpoint = { name: '', url: '', apiKey: '', model: '' };
-        }
+        sttEndpoint = sttSaved
+            ? { name: sttSaved.name, url: sttSaved.url, apiKey: '', model: sttSaved.model }
+            : { name: '', url: '', apiKey: '', model: '' };
         sttPresetSelected = '';
         sttModels = [];
         sttFetchStatus = '';
@@ -323,7 +323,7 @@
 
     /** @param {string} presetName */
     function applySttPreset(presetName) {
-        const preset = PROVIDER_PRESETS.find(p => p.name === presetName);
+        const preset = STT_PRESETS.find(p => p.name === presetName);
         if (!preset || !sttEndpoint) return;
         sttEndpoint.url = preset.url;
         if (!sttEndpoint.name.trim()) sttEndpoint.name = preset.name;
@@ -337,17 +337,18 @@
         sttFetching = true;
         sttFetchStatus = '';
         sttModels = [];
+        const draft = sttEndpoint;
+        const url = draft.url.trim();
+        const key = draft.apiKey.trim();
         try {
-            const models = await api.listCustomServerModels(
-                sttEndpoint.url.trim(),
-                sttEndpoint.apiKey.trim() || null,
-            );
+            const models = await api.listCustomServerModels(url, key || null, '__proverb_stt__');
+            if (!sttModal || sttEndpoint !== draft || draft.url.trim() !== url || draft.apiKey.trim() !== key) return;
             sttModels = models;
             sttFetchStatus = `Found ${models.length} models`;
         } catch (e) {
-            sttFetchStatus = 'Fetch failed: ' + e;
+            if (sttModal && sttEndpoint === draft) sttFetchStatus = 'Fetch failed: ' + e;
         }
-        sttFetching = false;
+        finally { sttFetching = false; }
     }
 
     async function saveSttEndpointConfig() {
@@ -359,14 +360,29 @@
             alert('URL and model are required');
             return;
         }
-        await api.saveSttEndpoint({
-            name: sttEndpoint.name.trim() || 'Custom STT',
-            url: sttEndpoint.url.trim(),
-            api_key: sttEndpoint.apiKey.trim() || null,
-            model: sttEndpoint.model.trim(),
-        });
-        await loadSttEndpointConfig();
-        closeSttModal();
+        sttSaving = true;
+        try {
+            await api.saveSttEndpoint({
+                name: sttEndpoint.name.trim() || 'Custom STT',
+                url: sttEndpoint.url.trim(),
+                api_key: sttEndpoint.apiKey.trim() || null,
+                model: sttEndpoint.model.trim(),
+            });
+            await loadSttEndpointConfig();
+            closeSttModal();
+        } catch (e) {
+            sttFetchStatus = 'Save failed: ' + e;
+        } finally { sttSaving = false; }
+    }
+
+    async function useLocalStt() {
+        sttSaving = true;
+        try {
+            await api.saveSttEndpoint(null);
+            await loadSttEndpointConfig();
+            closeSttModal();
+        } catch (e) { sttFetchStatus = 'Save failed: ' + e; }
+        finally { sttSaving = false; }
     }
 
     async function loadBasaltConfigModels() {
@@ -437,6 +453,8 @@
         { name: 'DeepSeek', url: 'https://api.deepseek.com/v1' },
         { name: 'Custom URL', url: '' },
     ];
+    // Only providers with an OpenAI-compatible audio transcription API.
+    const STT_PRESETS = PROVIDER_PRESETS.filter(p => ['OpenAI', 'Groq', 'Custom URL'].includes(p.name));
     let presetSelected = $state('');
     let customModalModels = $state([]); // model ids fetched for the add/edit modal
 
@@ -491,6 +509,8 @@
         customFetching = true;
         customFetchStatus = '';
         customModalModels = [];
+        const draft = customModal;
+        const url = draft.url.trim();
         try {
             // Fetch the full model list via the backend proxy (avoids CORS).
             // When editing an existing server with no typed key, pass the
@@ -500,15 +520,16 @@
                 customModal.apiKey.trim() || null,
                 customModal.id || null,
             );
+            if (customModal !== draft || draft.url.trim() !== url) return;
             // Sort alphabetically (case-insensitive) for easy scanning.
             customModalModels = [...models].sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
             // Auto-select the first model; the user can pick another from the list.
-            customModal.model = models[0];
+            if (!customModal.model) customModal.model = models[0];
             customFetchStatus = `Found ${models.length} model${models.length > 1 ? 's' : ''} — pick one below or keep ${models[0]}`;
         } catch (e) {
-            customFetchStatus = 'Fetch failed: ' + e;
+            if (customModal === draft) customFetchStatus = 'Fetch failed: ' + e;
         }
-        customFetching = false;
+        finally { customFetching = false; }
     }
 
     async function saveCustomConfig() {
@@ -714,6 +735,7 @@
     }
 
     let unlistenProgress = /** @type {(() => void) | null} */ (null);
+    let destroyed = false;
     let unlistenInstall = /** @type {(() => void) | null} */ (null);
 
     onMount(() => {
@@ -725,11 +747,13 @@
             downloadProgress = event.payload;
         }).then(fn => { unlistenProgress = fn; });
         listen('install-progress', (event) => {
-            installProgress = event.payload;
-        }).then(fn => { unlistenInstall = fn; });
+            const progress = event.payload;
+            installProgress[progress.server] = progress;
+        }).then(fn => { if (destroyed) fn(); else unlistenInstall = fn; });
     });
 
     onDestroy(() => {
+        destroyed = true;
         if (pollTimer) clearInterval(pollTimer);
         for (const t of Object.values(logTimers)) clearInterval(t);
         if (unlistenProgress) unlistenProgress();
@@ -738,14 +762,15 @@
 
     /** @param {string} name */
     async function installServer(name) {
+        if (installing[name] || updating[name]) return;
         installing[name] = true;
-        installProgress = { server: name, phase: 'starting', message: 'Starting install...' };
+        installProgress[name] = { phase: 'starting', message: 'Starting install...' };
         try {
             const result = await api.installServer(name);
-            installProgress = { server: name, phase: 'done', message: result };
+            installProgress[name] = { phase: 'done', message: result };
             await refresh();
         } catch (e) {
-            installProgress = { server: name, phase: 'error', message: String(e) };
+            installProgress[name] = { phase: 'error', message: String(e) };
             alert('Install failed: ' + e);
         }
         installing[name] = false;
@@ -753,14 +778,15 @@
 
     /** @param {string} name */
     async function updateServer(name) {
+        if (installing[name] || updating[name]) return;
         updating[name] = true;
-        installProgress = { server: name, phase: 'updating', message: 'Starting update...' };
+        installProgress[name] = { phase: 'updating', message: 'Starting update...' };
         try {
             const result = await api.updateServer(name);
-            installProgress = { server: name, phase: 'done', message: result };
+            installProgress[name] = { phase: 'done', message: result };
             await refresh();
         } catch (e) {
-            installProgress = { server: name, phase: 'error', message: String(e) };
+            installProgress[name] = { phase: 'error', message: String(e) };
             alert('Update failed: ' + e);
         }
         updating[name] = false;
@@ -841,11 +867,11 @@
                     {/if}
                 </div>
                 <div class="server-actions">
-                    {#if server.installed !== false}
+                    {#if server.installed !== false || server.name === 'Whisper'}
                     <button
                         class="swap-btn"
                         title="Switch model"
-                        disabled={switching[server.name]}
+                        disabled={switching[server.name] || installing[server.name] || updating[server.name]}
                         onclick={(e) => { e.stopPropagation(); openModelModal(server.name); }}
                     >
                         ⇄
@@ -854,7 +880,7 @@
                     {#if server.installed === false}
                     <button
                         onclick={(e) => { e.stopPropagation(); installServer(server.name); }}
-                        disabled={installing[server.name]}
+                        disabled={installing[server.name] || updating[server.name]}
                         class="start"
                     >
                         {installing[server.name] ? '...' : 'Install'}
@@ -862,7 +888,7 @@
                     {:else if server.update_available}
                     <button
                         onclick={(e) => { e.stopPropagation(); updateServer(server.name); }}
-                        disabled={updating[server.name]}
+                        disabled={updating[server.name] || installing[server.name] || starting[server.name] || server.running}
                         class="start"
                     >
                         {updating[server.name] ? '...' : 'Update'}
@@ -878,9 +904,9 @@
                     {/if}
                 </div>
             </div>
-            {#if installing[server.name]}
+            {#if installing[server.name] || updating[server.name] || installProgress[server.name]?.phase === 'error'}
                 <div class="install-progress">
-                    <div class="install-progress-msg">{installProgress.message}</div>
+                    <div class="install-progress-msg">{installProgress[server.name]?.message}</div>
                 </div>
             {:else if loading[server.name]}
                 <div class="loading-bar">
@@ -1158,10 +1184,10 @@
                         <span class="stt-section-title">Custom speech-to-text endpoint</span>
                         <button class="modal-add" title="Add custom STT endpoint" onclick={openSttModal}>+</button>
                     </div>
-                    {#if sttEndpoint}
+                    {#if sttSaved}
                         <div class="stt-endpoint-info">
-                            <span class="stt-endpoint-name">{sttEndpoint.name}</span>
-                            <span class="stt-endpoint-model">{sttEndpoint.model}</span>
+                            <span class="stt-endpoint-name">{sttSaved.name}</span>
+                            <span class="stt-endpoint-model">{sttSaved.model}</span>
                         </div>
                     {:else}
                         <div class="stt-endpoint-empty">No custom endpoint configured. Using local Whisper.</div>
@@ -1278,7 +1304,7 @@
                         onchange={(e) => { sttPresetSelected = e.currentTarget.value; applySttPreset(e.currentTarget.value); }}
                     >
                         <option value="">Choose a provider…</option>
-                        {#each PROVIDER_PRESETS as preset (preset.name)}
+                        {#each STT_PRESETS as preset (preset.name)}
                             <option value={preset.name}>{preset.name}</option>
                         {/each}
                     </select>
@@ -1293,7 +1319,7 @@
                 </div>
                 <div class="config-row" title="Optional API key">
                     <label for="stt-api-key">API key</label>
-                    <input id="stt-api-key" type="password" placeholder="Optional" bind:value={sttEndpoint.apiKey} />
+                    <input id="stt-api-key" type="password" placeholder="Leave blank to keep the saved key" bind:value={sttEndpoint.apiKey} />
                 </div>
                 <div class="config-row" title="Model name for transcription">
                     <label for="stt-model">Model</label>
@@ -1329,7 +1355,8 @@
             <div class="modal-actions">
                 <div class="modal-actions-right">
                     <button class="modal-cancel" onclick={closeSttModal}>Cancel</button>
-                    <button class="modal-confirm" onclick={saveSttEndpointConfig}>Save</button>
+                    <button class="modal-cancel" disabled={sttSaving} onclick={useLocalStt}>Use local Whisper</button>
+                    <button class="modal-confirm" disabled={sttSaving} onclick={saveSttEndpointConfig}>{sttSaving ? 'Saving...' : 'Save'}</button>
                 </div>
             </div>
         </div>

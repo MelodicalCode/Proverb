@@ -93,6 +93,8 @@ export const api = {
     stopChat: (sessionId) => invoke('stop_chat', { sessionId }),
     resolveToolLimitPrompt: (flowId, extend, requestId = null) => invoke('resolve_tool_limit_prompt', { flowId, extend, requestId }),
     resolveToolApproval: (id, approve) => invoke('resolve_tool_approval', { id, approve }),
+    /** @param {string} requestId @param {string} choice @param {number | null} [threshold] @param {number | null} [extraAttempts] */
+    resolveCoverageDecision: (requestId, choice, threshold = null, extraAttempts = null) => invoke('resolve_coverage_decision', { requestId, choice, threshold, extraAttempts }),
     /** @param {string} sessionId @param {'manual'|'assisted'|'allow_all'} mode */
     setToolPermission: (sessionId, mode) => invoke('set_tool_permission', { sessionId, mode }),
     setChatDisabledTools: (sessionId, disabled) => invoke('set_chat_disabled_tools', { sessionId, disabled }),
@@ -179,6 +181,8 @@ export const api = {
     /** @param {string} repoPath @param {string} branch @param {string | null} [base] */
     gitCreateBranch: (repoPath, branch, base = null) => invoke('git_create_branch', { repoPath, branch, base }),
     gitListRemoteBranches: (repoPath) => invoke('git_list_remote_branches', { repoPath }),
+    /** @returns {Promise<string>} */
+    getHomeDir: () => invoke('get_home_dir'),
     listSubdirectories: (path) => invoke('list_subdirectories', { path }),
     gitCloneRepo: (sshUrl, destDir) => invoke('git_clone_repo', { sshUrl, destDir }),
     gitGraphLog: (repoPath, limit) => invoke('git_graph_log', { repoPath, limit }),

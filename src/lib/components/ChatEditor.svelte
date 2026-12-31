@@ -147,7 +147,7 @@
         overflow-y: auto;
         padding: 8px 12px;
         border-radius: 6px;
-        border: 1px solid var(--border);
+        border: 1px solid var(--btn-border);
         background: var(--bg);
         color: var(--text);
         font-family: inherit;

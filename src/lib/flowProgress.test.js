@@ -80,3 +80,11 @@ test('review retries update the same ID without duplicate keyed rows or losing b
     assert.equal(step.response, 'retry');
     assert.equal(steps.find(s => s.node_id === 'b').status, 'pending');
 });
+
+test('test fallback recovery edges never create phantom parallel branches', () => {
+    const nodes = ['start', 'dev', 'test', 'finish'].map(id => ({ id, label: id, type: id === 'start' ? 'input' : id === 'finish' ? 'output' : id === 'test' ? 'test' : 'step' }));
+    const edges = [{ from: 'start', to: 'dev' }, { from: 'dev', to: 'test' }, { from: 'test', to: 'dev', fallback: true }, { from: 'test', to: 'finish' }];
+    const progress = buildFlowProgress({ nodes, edges });
+    assert.deepEqual(progress.map(n => n.id), ['start', 'dev', 'test', 'finish']);
+    assert.ok(progress.every(n => n.parallel_group === null));
+});

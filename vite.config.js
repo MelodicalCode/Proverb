@@ -16,7 +16,9 @@ export default defineConfig(() => ({
       output: {
         codeSplitting: {
           groups: [
-            { name: 'editor', test: /node_modules\/(?:@tiptap|@tiptap-community|prosemirror-|svelte-tiptap)/, maxSize: 350_000 },
+            // Keep the editor's circular dependencies in one chunk so WebKit
+            // does not evaluate ProseMirror history before PluginKey exists.
+            { name: 'editor', test: /node_modules\/(?:@tiptap|@tiptap-community|prosemirror-|svelte-tiptap)/ },
             { name: 'terminal', test: /node_modules\/@xterm\// },
             { name: 'highlight', test: /node_modules\/highlight\.js\// },
           ],

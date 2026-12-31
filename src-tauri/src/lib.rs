@@ -10,11 +10,55 @@ mod automation;
 mod terminal;
 mod canvas;
 mod flow_runner;
+mod coverage;
+#[cfg(all(test, target_os = "linux"))]
+mod diagnose_integration_tests;
+#[cfg(all(test, target_os = "linux"))]
+mod pipeline_integration_tests;
+mod desktop;
+mod window_state;
 
 use tauri::Manager;
 
+/// Set up panic logging to capture Rust panics in production.
+fn setup_panic_logger() {
+    std::panic::set_hook(Box::new(|panic_info| {
+        let location = panic_info.location()
+            .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+            .unwrap_or_else(|| "unknown".to_string());
+
+        let message = if let Some(s) = panic_info.payload().downcast_ref::<&str>() {
+            *s
+        } else if let Some(s) = panic_info.payload().downcast_ref::<String>() {
+            s.as_str()
+        } else {
+            "unknown panic"
+        };
+
+        let log_line = format!(
+            "[PANIC] {} at {}\n",
+            message, location
+        );
+
+        // Write to log file in app data directory
+        if let Some(data_dir) = dirs::data_dir() {
+            let log_dir = data_dir.join("proverb").join("logs");
+            let _ = std::fs::create_dir_all(&log_dir);
+            let log_file = log_dir.join(format!("panic-{}.log", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+            let _ = std::fs::write(&log_file, &log_line);
+        }
+
+        // Also print to stderr for dev mode
+        eprintln!("{}", log_line);
+    }));
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    setup_panic_logger();
+    #[cfg(target_os = "linux")]
+    let desktop_integration = desktop::integrate_appimage();
+
     let session_state = std::sync::Arc::new(session::SessionState::new().expect("failed to init session db"));
     // Register the session store process-wide so the flow runner's tool engine
     // (search_chat_history) can read chat history without Tauri state.
@@ -29,54 +73,29 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
-            // Restore the persisted window size (if any) so the app reopens
-            // at the size the user last resized it to.
-            if let Some([w, h]) = server::load_settings().window_size {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.set_size(tauri::LogicalSize::new(w, h));
-                }
+        .plugin(tauri_plugin_log::Builder::new()
+            .target(tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir {
+                file_name: Some("proverb".to_string()),
+            }))
+            .target(tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Webview))
+            .level(log::LevelFilter::Info)
+            .build())
+        .setup(move |app| {
+            log::info!("Proverb app starting up");
+            #[cfg(target_os = "linux")]
+            if let Err(error) = desktop_integration {
+                log::warn!("Could not integrate AppImage desktop icon: {error}");
             }
 
-            // Persist the window size when the user finishes resizing. The
-            // event fires continuously during a drag, so only write after the
-            // size has been stable for a moment (debounce).
-            {
-                use std::sync::{Arc, Mutex};
-                use std::time::Instant;
-                use tauri::Listener;
-                let app_handle = app.handle().clone();
-                let last_write: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-                let last_write_cb = last_write.clone();
-                let listen_handle = app_handle.clone();
-                // listen_any: the resize event is emitted to the window
-                // target, which a plain app-level listen would miss.
-                listen_handle.listen_any("tauri://resize", move |_| {
-                    // Debounce: skip writes that happen <300ms after the last.
-                    if let Ok(mut guard) = last_write_cb.lock() {
-                        if let Some(t) = *guard {
-                            if t.elapsed().as_millis() < 300 {
-                                return;
-                            }
-                        }
-                        *guard = Some(Instant::now());
-                    }
-                    if let Some(win) = app_handle.get_webview_window("main") {
-                        if let Ok(size) = win.inner_size() {
-                            let mut settings = server::load_settings();
-                            settings.window_size = Some([size.width as f64, size.height as f64]);
-                            if let Some(path) = dirs::data_dir()
-                                .map(|d| d.join("proverb").join("settings.json"))
-                            {
-                                let _ = std::fs::write(
-                                    path,
-                                    serde_json::to_string_pretty(&settings).unwrap_or_default(),
-                                );
-                            }
-                        }
-                    }
-                });
+            // Set the window icon explicitly so the title bar / taskbar shows
+            // the app icon even in dev mode (where the bundled icon may not
+            // be picked up by the window manager).
+            if let Some(win) = app.get_webview_window("main") {
+                if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png")) {
+                    let _ = win.set_icon(icon);
+                }
             }
+            window_state::install(app)?;
 
             // Dev-only: Tauri webviews on Linux don't get browser-style
             // reload shortcuts (Ctrl+R / F5), so register them explicitly.
@@ -106,6 +125,9 @@ pub fn run() {
                 .build(),
         )
         .invoke_handler(tauri::generate_handler![
+            tools::browser::browser_readiness,
+            tools::browser::setup_browser_dependencies,
+            tools::browser::cancel_browser_setup,
             // Session commands
             session::create_session,
             session::list_sessions,
@@ -179,6 +201,7 @@ pub fn run() {
             flow_runner::stop_flow,
             flow_runner::stop_chat,
             flow_runner::resolve_tool_limit_prompt,
+            flow_runner::coverage_gate::resolve_coverage_decision,
             flow_runner::resolve_tool_approval,
             flow_runner::set_tool_permission,
             flow_runner::set_chat_disabled_tools,
@@ -230,6 +253,7 @@ pub fn run() {
             git::git_fetch_branches,
             git::git_create_branch,
             git::git_list_remote_branches,
+            git::get_home_dir,
             git::list_subdirectories,
             git::git_clone_repo,
             git::git_graph_log,

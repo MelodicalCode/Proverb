@@ -1,6 +1,7 @@
 <script>
     import { onMount, onDestroy } from 'svelte';
     import { listen } from '@tauri-apps/api/event';
+    import { getVersion } from '@tauri-apps/api/app';
     import StatusBar from '$lib/components/StatusBar.svelte';
     import PerfMonitor from '$lib/components/PerfMonitor.svelte';
     import ChatPanel from '$lib/components/ChatPanel.svelte';
@@ -8,6 +9,7 @@
     import ServerPanel from '$lib/components/ServerPanel.svelte';
     import GitPanel from '$lib/components/GitPanel.svelte';
     import AgentCanvas from '$lib/components/AgentCanvas.svelte';
+    import BrowserSetup from '$lib/components/BrowserSetup.svelte';
     import { api } from '$lib/api/tauri.js';
     import { state as app } from '$lib/stores/app.svelte.js';
 
@@ -39,6 +41,7 @@
     // Dev mode: leave servers Proverb started running when the app exits,
     // so an external dev session can take over without restarting them.
     let devMode = $state(false);
+    let appVersion = $state('');
     app.toggleTerminal = () => { app.terminalOpen = !app.terminalOpen; };
 
     // ---- Color schemes ----------------------------------------------------
@@ -62,42 +65,6 @@
                 '--text': '#343b58', '--text-muted': '#7982a3', '--border': '#b4b5b9',
                 '--accent': '#34548a', '--success': '#385f0d', '--warning': '#8c5c1a', '--error': '#c6436e',
                 '--grid': '#d0d1d6',
-            },
-        },
-        'dracula': {
-            label: 'Dracula',
-            vars: {
-                '--bg': '#282a36', '--bg-secondary': '#21222c', '--bg-tertiary': '#343746',
-                '--text': '#f8f8f2', '--text-muted': '#6272a4', '--border': '#44475a',
-                '--accent': '#bd93f9', '--success': '#50fa7b', '--warning': '#f1fa8c', '--error': '#ff5555',
-                '--grid': '#313340',
-            },
-        },
-        'nord': {
-            label: 'Nord',
-            vars: {
-                '--bg': '#2e3440', '--bg-secondary': '#272c36', '--bg-tertiary': '#3b4252',
-                '--text': '#eceff4', '--text-muted': '#616e88', '--border': '#4c566a',
-                '--accent': '#88c0d0', '--success': '#a3be8c', '--warning': '#ebcb8b', '--error': '#bf616a',
-                '--grid': '#353b48',
-            },
-        },
-        'gruvbox': {
-            label: 'Gruvbox',
-            vars: {
-                '--bg': '#282828', '--bg-secondary': '#1d2021', '--bg-tertiary': '#3c3836',
-                '--text': '#ebdbb2', '--text-muted': '#a89984', '--border': '#504945',
-                '--accent': '#83a598', '--success': '#b8bb26', '--warning': '#fabd2f', '--error': '#fb4934',
-                '--grid': '#303030',
-            },
-        },
-        'monokai-pro': {
-            label: 'Monokai Pro',
-            vars: {
-                '--bg': '#2d2a2e', '--bg-secondary': '#221f22', '--bg-tertiary': '#403e41',
-                '--text': '#fcfcfa', '--text-muted': '#939293', '--border': '#575b61',
-                '--accent': '#ffd866', '--success': '#a9dc76', '--warning': '#fc9867', '--error': '#ff6188',
-                '--grid': '#363337',
             },
         },
         'solarized-dark': {
@@ -138,6 +105,28 @@
                 '--grid': '#ececef',
             },
         },
+        'minimalist-dark': {
+            label: 'Minimalist Dark',
+            vars: {
+                '--bg': '#161616', '--bg-secondary': '#161616', '--bg-tertiary': '#161616',
+                '--text': '#e8e8e8', '--text-muted': '#8a8a8a', '--border': '#333333',
+                '--accent': '#e8e8e8', '--success': '#8a8a8a', '--warning': '#8a8a8a', '--error': '#b0b0b0',
+                '--grid': '#161616',
+                // Button/control borders blend into the surface; only the
+                // layout segment lines (tabs, editor, status bar) stay visible.
+                '--btn-border': '#161616',
+            },
+        },
+        'minimalist-light': {
+            label: 'Minimalist Light',
+            vars: {
+                '--bg': '#f4f4f4', '--bg-secondary': '#f4f4f4', '--bg-tertiary': '#f4f4f4',
+                '--text': '#1a1a1a', '--text-muted': '#7a7a7a', '--border': '#d0d0d0',
+                '--accent': '#1a1a1a', '--success': '#7a7a7a', '--warning': '#7a7a7a', '--error': '#565656',
+                '--grid': '#f4f4f4',
+                '--btn-border': '#f4f4f4',
+            },
+        },
         // Mirrors the user's VS Code "Default High Contrast" setup: pure black
         // surfaces, #dddddd borders everywhere, and the semantic-token palette
         // from their settings.json (teal variables, blue parameters, yellow
@@ -166,21 +155,205 @@
                 '--grid': '#d8d8d8',
             },
         },
-    };
+        // Hue-themed profiles, interleaved dark/light per hue so the
+        // picker alternates Red Dark, Red Light, Green Dark, Green Light, ...
+        // Dark: neutral surfaces tinted toward the hue, hue as accent.
+        // Light: near-white tinted surfaces with darkened accents.
+        'red-dark': {
+            label: 'Red Dark',
+            vars: {
+                '--bg': '#1c1214', '--bg-secondary': '#170e10', '--bg-tertiary': '#2a1a1e',
+                '--text': '#f0dcdc', '--text-muted': '#8f6a6d', '--border': '#3d262a',
+                '--accent': '#f25c63', '--success': '#7fc98a', '--warning': '#e0b45f', '--error': '#ff4d57',
+                '--grid': '#241619',
+            },
+        },
+        'red-light': {
+            label: 'Red Light',
+            vars: {
+                '--bg': '#faf0f0', '--bg-secondary': '#f2e4e4', '--bg-tertiary': '#e8d4d4',
+                '--text': '#3d1a1e', '--text-muted': '#8f5a60', '--border': '#d4b4b8',
+                '--accent': '#c22730', '--success': '#2e7d43', '--warning': '#8c5c1a', '--error': '#c22730',
+                '--grid': '#eedcdc',
+            },
+        },
+        'green-dark': {
+            label: 'Green Dark',
+            vars: {
+                '--bg': '#121a14', '--bg-secondary': '#0e1510', '--bg-tertiary': '#1a2a1e',
+                '--text': '#dcedde', '--text-muted': '#6d8f74', '--border': '#263d2c',
+                '--accent': '#4ade80', '--success': '#4ade80', '--warning': '#e0c95f', '--error': '#f26d6d',
+                '--grid': '#16241a',
+            },
+        },
+        'green-light': {
+            label: 'Green Light',
+            vars: {
+                '--bg': '#f0faf2', '--bg-secondary': '#e4f2e7', '--bg-tertiary': '#d4e8d8',
+                '--text': '#1a3d22', '--text-muted': '#5a8f66', '--border': '#b4d4bc',
+                '--accent': '#1e8e4a', '--success': '#1e8e4a', '--warning': '#8c6a1a', '--error': '#c23a3a',
+                '--grid': '#dceddf',
+            },
+        },
+        'blue-dark': {
+            label: 'Blue Dark',
+            vars: {
+                '--bg': '#101623', '--bg-secondary': '#0c111c', '--bg-tertiary': '#182236',
+                '--text': '#d8e2f2', '--text-muted': '#68799c', '--border': '#24324d',
+                '--accent': '#5b9dff', '--success': '#63c98a', '--warning': '#e0b45f', '--error': '#f26d7d',
+                '--grid': '#141d2e',
+            },
+        },
+        'blue-light': {
+            label: 'Blue Light',
+            vars: {
+                '--bg': '#f0f4fa', '--bg-secondary': '#e4eaf4', '--bg-tertiary': '#d4ddec',
+                '--text': '#1a2438', '--text-muted': '#5a6f94', '--border': '#b4c4dc',
+                '--accent': '#2563c2', '--success': '#2e7d43', '--warning': '#8c5c1a', '--error': '#c23a4a',
+                '--grid': '#dce4f0',
+            },
+        },
+        'purple-dark': {
+            label: 'Purple Dark',
+            vars: {
+                '--bg': '#171223', '--bg-secondary': '#120e1c', '--bg-tertiary': '#231a36',
+                '--text': '#e4dcf5', '--text-muted': '#82729e', '--border': '#352a4d',
+                '--accent': '#b48aff', '--success': '#6ecf92', '--warning': '#e0b45f', '--error': '#f26d8c',
+                '--grid': '#1d162e',
+            },
+        },
+        'purple-light': {
+            label: 'Purple Light',
+            vars: {
+                '--bg': '#f5f0fa', '--bg-secondary': '#ece4f4', '--bg-tertiary': '#dfd4ec',
+                '--text': '#2c1a3d', '--text-muted': '#7a5a94', '--border': '#c8b4dc',
+                '--accent': '#7c3aed', '--success': '#2e7d43', '--warning': '#8c5c1a', '--error': '#c23a5e',
+                '--grid': '#e6dcf0',
+            },
+        },
+        'pink-dark': {
+            label: 'Pink Dark',
+            vars: {
+                '--bg': '#1e1219', '--bg-secondary': '#180e14', '--bg-tertiary': '#2d1a25',
+                '--text': '#f2dce8', '--text-muted': '#9c6f88', '--border': '#402634',
+                '--accent': '#f472b6', '--success': '#6ecf92', '--warning': '#e0b45f', '--error': '#fb5f7a',
+                '--grid': '#271620',
+            },
+        },
+        'pink-light': {
+            label: 'Pink Light',
+            vars: {
+                '--bg': '#faf0f5', '--bg-secondary': '#f2e4ec', '--bg-tertiary': '#e8d4e0',
+                '--text': '#3d1a2c', '--text-muted': '#945a78', '--border': '#dcb4c8',
+                '--accent': '#d43f8d', '--success': '#2e7d43', '--warning': '#8c5c1a', '--error': '#d42a4a',
+                '--grid': '#eedce6',
+            },
+        },
+        'yellow-dark': {
+            label: 'Yellow Dark',
+            vars: {
+                '--bg': '#1c1a10', '--bg-secondary': '#17150c', '--bg-tertiary': '#2a2718',
+                '--text': '#f0ecd8', '--text-muted': '#8f8a63', '--border': '#3d3924',
+                '--accent': '#facc15', '--success': '#8fce6a', '--warning': '#facc15', '--error': '#f26d6d',
+                '--grid': '#242114',
+            },
+        },
+        'yellow-light': {
+            label: 'Yellow Light',
+            vars: {
+                '--bg': '#faf8f0', '--bg-secondary': '#f2eee0', '--bg-tertiary': '#e8e2d0',
+                '--text': '#3d361a', '--text-muted': '#8f8256', '--border': '#d8ccaa',
+                '--accent': '#a3820a', '--success': '#4a7d2a', '--warning': '#a3820a', '--error': '#c23a3a',
+                '--grid': '#eee8d8',
+            },
+        },
+        'orange-dark': {
+            label: 'Orange Dark',
+            vars: {
+                '--bg': '#1c1410', '--bg-secondary': '#170f0c', '--bg-tertiary': '#2a1e16',
+                '--text': '#f0e2d8', '--text-muted': '#8f7a63', '--border': '#3d2e22',
+                '--accent': '#fb923c', '--success': '#8fce6a', '--warning': '#fbbf24', '--error': '#f26d6d',
+                '--grid': '#241a13',
+            },
+        },
+        'orange-light': {
+            label: 'Orange Light',
+            vars: {
+                '--bg': '#faf4f0', '--bg-secondary': '#f2eae2', '--bg-tertiary': '#e8dcd0',
+                '--text': '#3d281a', '--text-muted': '#94725a', '--border': '#dcc4b0',
+                '--accent': '#d96a1a', '--success': '#4a7d2a', '--warning': '#a3720a', '--error': '#c23a3a',
+                '--grid': '#eee2d8',
+            },
+        },
+        'dracula': {
+            label: 'Dracula',
+            vars: {
+                '--bg': '#282a36', '--bg-secondary': '#21222c', '--bg-tertiary': '#343746',
+                '--text': '#f8f8f2', '--text-muted': '#6272a4', '--border': '#44475a',
+                '--accent': '#bd93f9', '--success': '#50fa7b', '--warning': '#f1fa8c', '--error': '#ff5555',
+                '--grid': '#313340',
+            },
+        },
+        'nord': {
+            label: 'Nord',
+            vars: {
+                '--bg': '#2e3440', '--bg-secondary': '#272c36', '--bg-tertiary': '#3b4252',
+                '--text': '#eceff4', '--text-muted': '#616e88', '--border': '#4c566a',
+                '--accent': '#88c0d0', '--success': '#a3be8c', '--warning': '#ebcb8b', '--error': '#bf616a',
+                '--grid': '#353b48',
+            },
+        },
+        'gruvbox': {
+            label: 'Gruvbox',
+            vars: {
+                '--bg': '#282828', '--bg-secondary': '#1d2021', '--bg-tertiary': '#3c3836',
+                '--text': '#ebdbb2', '--text-muted': '#a89984', '--border': '#504945',
+                '--accent': '#83a598', '--success': '#b8bb26', '--warning': '#fabd2f', '--error': '#fb4934',
+                '--grid': '#303030',
+            },
+        },
+        'monokai-pro': {
+            label: 'Monokai Pro',
+            vars: {
+                '--bg': '#2d2a2e', '--bg-secondary': '#221f22', '--bg-tertiary': '#403e41',
+                '--text': '#fcfcfa', '--text-muted': '#939293', '--border': '#575b61',
+                '--accent': '#ffd866', '--success': '#a9dc76', '--warning': '#fc9867', '--error': '#ff6188',
+                '--grid': '#363337',
+            },
+        },
+        // High Contrast Dark re-skinned as a classic Fallout-style green
+        // phosphor terminal: black surfaces, muted green tokens.
+        'h@x0r': {
+            label: 'h@x0r',
+            vars: {
+                '--bg': '#031b02', '--bg-secondary': '#031b02', '--bg-tertiary': '#073605',
+                '--text': '#2fd91f', '--text-muted': '#145b11', '--border': '#146c11',
+                '--accent': '#2fd91f', '--success': '#2fd91f', '--warning': '#146c11', '--error': '#145b11',
+                // Canvas grid: darkest step of the palette.
+                '--grid': '#0e4e0b',
+            },
+        },
+        // Minimalist profiles: every surface (backgrounds, bubbles, buttons,
+        // round controls) shares one flat color so the UI reads as a single
+        // slab; only the thin separation/segmentation lines and text carry
+        // any contrast.
+   };
 
-    function applyColorScheme(name) {
+   function applyColorScheme(name) {
         const scheme = COLOR_SCHEMES[name] || COLOR_SCHEMES['tokyo-night'];
         const root = document.documentElement;
         // Clear previous scheme's vars first so profiles without an override
         // (e.g. --grid) fall back to the :root default instead of inheriting.
-        for (const prop of Object.keys(COLOR_SCHEMES['tokyo-night'].vars).concat(['--grid'])) {
+        for (const prop of Object.keys(COLOR_SCHEMES['tokyo-night'].vars).concat(['--grid', '--btn-border'])) {
             root.style.removeProperty(prop);
         }
         for (const [prop, value] of Object.entries(scheme.vars)) {
             root.style.setProperty(prop, value);
         }
         // Let components that hardcode color-scheme (scrollbars, form controls) adapt.
-        const lightSchemes = ['light', 'high-contrast-light', 'solarized-light', 'tokyo-day'];
+        const lightSchemes = ['light', 'high-contrast-light', 'solarized-light', 'tokyo-day',
+            'red-light', 'green-light', 'blue-light', 'purple-light', 'pink-light', 'yellow-light', 'orange-light',
+            'minimalist-light'];
         root.style.colorScheme = lightSchemes.includes(name) ? 'light' : 'dark';
         // Expose the scheme name as an attribute so components can scope
         // scheme-specific overrides (e.g. the user chat bubble in high contrast).
@@ -356,6 +529,12 @@
     });
 
     onMount(async () => {
+        try {
+            appVersion = await getVersion();
+            const { getCurrentWindow } = await import('@tauri-apps/api/window');
+            await getCurrentWindow().setTitle(`Proverb v${appVersion}`);
+        } catch (e) { /* keep default title */ }
+
         // Apply the saved color scheme as early as possible so the app doesn't
         // flash the default palette before the settings modal is opened.
         try {
@@ -451,6 +630,7 @@
     <div class="settings-overlay" onclick={() => settingsOpen = false} role="presentation">
         <div class="settings-modal" onclick={(e) => e.stopPropagation()} onkeydown={(e) => { e.stopPropagation(); if (e.key === 'Escape') settingsOpen = false; }} role="dialog" aria-modal="true" aria-label="Settings" tabindex="-1">
             <h4>Settings</h4>
+            <BrowserSetup />
             <div class="settings-section">
                 <label for="settings-voice-input"
                     class="settings-label tip-target"
@@ -632,6 +812,10 @@
         --success: #9ece6a;
         --warning: #e0af68;
         --error: #f7768e;
+        /* Button/control border color. Defaults to --border; minimalist
+           schemes override it to match the background so controls have no
+           visible outline while segment lines (--border) remain. */
+        --btn-border: var(--border);
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
         font-size: 14px;
         color: var(--text);
@@ -843,8 +1027,8 @@
         border: 1px solid var(--border);
         border-radius: 8px;
         padding: 20px;
-        min-width: 360px;
-        max-width: 450px;
+        min-width: 385px;
+        max-width: 475px;
         /* Always 20% inset from top and bottom; scroll when content is
            taller than that. */
         max-height: 60vh;
@@ -906,7 +1090,7 @@
     }
     .settings-refresh {
         background: var(--bg-tertiary);
-        border: 1px solid var(--border);
+        border: 1px solid var(--btn-border);
         color: var(--text);
         padding: 4px 10px;
         border-radius: 4px;
@@ -930,7 +1114,7 @@
         cursor: pointer;
         padding: 8px 10px;
         background: var(--bg-tertiary);
-        border: 1px solid var(--border);
+        border: 1px solid var(--btn-border);
         border-radius: 6px;
         transition: border-color 0.15s, background 0.15s;
     }
